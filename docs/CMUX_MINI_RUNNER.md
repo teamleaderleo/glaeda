@@ -1669,6 +1669,24 @@ free let the listener take the next seed the moment the fill got the lock, and t
 to back, so the fill never finished. The hold is bounded per holder by `GATE_YIELDER_MAX_HOLD_S` (20 min, then waived
 for `GATE_WAITER_WAIVE_S`; 0 turns it off). Pool runners and the nightly slot still listen through a yielding holder.
 
+### Nothing else beside the nightly (`NIGHTLY_ALONE`)
+
+Leo, 2026-11-12: "Nothing else on it: no light jobs on that machine during a nightly", and "THE WHOLE POINT IS
+'WHEN IT'S IDLE'". A dedicated builder (every runner.dedicated entry: the nightly-only and trusted nightly runners)
+holds nothing in the capacity ledger, so the pool runners beside it never saw it: on ultra2 at 2026-11-13 06:57Z the
+nightly's `build-nightly-app` ran on its nightly-only-xl runner while four pool runners there ran PR jobs and the idle
+catch-up ran too, at load 53. Now, while a dedicated builder on a Mac has a `Runner.Worker`:
+
+- every other runner's listener gate there (`Gate.nightly_alone`) stops an idle listener, and a busy one as its job
+  ends (`JOB_END_FREEZE`), so GitHub hands the job to another Mac; it listens again once the builder's job ends;
+- `job-started` waits `NIGHTLY_ALONE_WAIT_S` (15 min) at most for that job to end, the backstop for a job handed over
+  in the gap, then admits with a note (a busy Mac makes a job slower, never fails it);
+- `glaeda-idle-warm` starts no catch-up or fuzz run, and stops a running catch-up.
+
+The nightly's own runners never wait: a dedicated runner, the nightly slot, the trusted signing runner, and any
+nightly-tier or signing job. A job already running when the builder starts finishes; nothing is preempted. A process
+table the gate cannot read holds nothing there (`job-started` still waits); `glaeda-idle-warm` counts it as busy.
+
 ### A LAN relay for an owner-only runner (`lanRelay`)
 
 macOS Local Network privacy refuses a LAN connection from every process under a runner, Apple's `/usr/bin/ssh` and
