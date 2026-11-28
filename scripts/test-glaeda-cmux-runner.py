@@ -7787,6 +7787,13 @@ time.sleep(60)
         for runner in runners:  # the apply's relabel of every busy runner is no host drain
             mark(runner, time.time() + 600, by=hook.APPLY_DRAIN_BY)
         self.assertEqual(self.fits(), ["light", "isolated"], "apply markers on every runner are relabels")
+        for runner in runners:  # cmux-ci's lend drain clears the mini for a fleet step: no host drain (CMUX_CI_DRAIN_BY)
+            mark(runner, time.time() + 600, by=hook.CMUX_CI_DRAIN_BY)
+        self.assertEqual(self.fits(), ["light", "isolated"], "cmux-ci lend drain markers on every runner are no host drain")
+        mark(runners[1], time.time() + 600, reason="paused by cmux-ci cua-driver blind")
+        self.assertEqual(self.fits(), ["light", "isolated"], "a lend drain beside one hand-marked slot is no host drain")
+        for runner in runners:
+            mark(runner, time.time() - 1)
         mark(runners[0], time.time() + 600)
         self.assertEqual(self.fits(), ["light", "isolated"], "one runner hand-drained is not a host drain")
         mark(runners[1], time.time() + 600)

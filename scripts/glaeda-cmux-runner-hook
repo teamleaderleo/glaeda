@@ -4031,6 +4031,14 @@ def measure_drain_overdue(doc: dict[str, Any], now: float) -> bool:
 # while every runner works). Runner dirs are the installer's names (HOST_DRAIN_RUNNER_DIR); a stray copy is no runner.
 APPLY_DRAIN_BY = "glaeda-cmux-runner --apply"
 HOST_DRAIN_RUNNER_DIR = re.compile(r"actions-runner-glaeda(?:-(\d+|[a-z][a-z0-9-]*))?")
+# cmux-ci's lend drain (CMUX_CI_DRAIN_BY, MEASURE_DRAIN_SLOT) pauses a lent mini's PR runners so a fleet step can
+# take the mini: it is no hand drain either, and must not stop the very step it clears room for. 2026-11-28 13:3xZ:
+# cmux28, cmux29 and cmux33 were held for simulator steps (bc44f333, ca68cd06, ...) queued 3 h; the worker's
+# runner pause marked every runner but the nightly slot, and that slot carried a cua-driver hand marker (or the mini
+# had none), so every runner drained, `fits` answered [] and the controller read "ledger has no simulator room" on
+# idle minis (CPU 1-4%). The hold then gave the host back with its step still queued. The controller's lend drain
+# already keeps other work off (host_waiters for a measurement, simulator_priority for a sim hold), so its markers
+# count as an undrained runner here (host_drain).
 
 
 def host_drain(home: Path, now: float) -> str | None:
@@ -4044,7 +4052,7 @@ def host_drain(home: Path, now: float) -> str | None:
     first = None
     for runner in runners:
         doc = runner_drain_doc(runner, now)
-        if doc is None or doc.get("by") == APPLY_DRAIN_BY:
+        if doc is None or doc.get("by") in (APPLY_DRAIN_BY, CMUX_CI_DRAIN_BY):
             return None
         first = first or str(doc.get("reason") or "a hand drain")[:200]
     return f"host draining: all {len(runners)} runners are draining for {first}" if first else None
