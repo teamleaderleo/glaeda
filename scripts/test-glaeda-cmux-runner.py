@@ -4931,6 +4931,11 @@ class HookTest(unittest.TestCase):
                 self.assertEqual(hook.job_class(job, "manaflow-ai/cmux", workflow="cmux-next-post-merge.yml"),
                                  (klass, False))
                 self.assertNotIn("persistent-dd", hook.CLASS_COST[klass][1])
+        # cmux swift-linux-packages.yml's Mac fallback reruns Linux failures in its workspace: no persistent-dd wait
+        # (2026-11-28: three feat-cmux-next runs cancelled at its 40-min timeout in that wait).
+        self.assertEqual(hook.job_class("mac-fallback", "manaflow-ai/cmux", workflow="swift-linux-packages.yml"),
+                         ("isolated", False))
+        self.assertNotIn("persistent-dd", hook.CLASS_COST["isolated"][1])
         # The iOS fast verdict (cmux pr-pipeline.yml `ios-fast`) under its dispatch caller too.
         self.assertEqual(hook.job_class("ios-fast", "manaflow-ai/cmux", workflow="ios-fast-verdict-dispatch.yml"),
                          ("simulator-step", False))

@@ -608,6 +608,13 @@ WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds
                         **{(caller, job): klass for caller in STEP_TABLE_CALLERS
                            for job, klass in (("mac", "isolated"), ("mac-fallback", "isolated"),
                                               ("ios", "simulator-step"))},
+                        # cmux swift-linux-packages.yml `mac-fallback`: reruns on a Mac the packages that failed on
+                        # Linux (package-test-lane.sh suite; each package's .build and the FFI xcframework stay in the
+                        # workspace, no canonical root or kept DerivedData). As an unknown job it was a compile and
+                        # sat its whole 40-min timeout in "Set up runner" for persistent-dd behind readback jobs on
+                        # cmux11s-mac-mini-glaeda-5/6, cancelling three feat-cmux-next runs in a row (cmux runs
+                        # 46163879438, 46170277921, 46176651336, 2026-11-28).
+                        ("swift-linux-packages.yml", "mac-fallback"): "isolated",
                         # `ios-fast` (the iOS fast verdict: xcodebuild build-for-testing of the changed kit and app
                         # targets, then their tests in one booted simulator) under both its callers. As an unknown
                         # job it was a compile (5 units, persistent-dd and a canonical root), so a busy mini turned
