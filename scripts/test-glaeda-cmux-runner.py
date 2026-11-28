@@ -22602,7 +22602,13 @@ class FleetLabelsModuleTest(unittest.TestCase):
         manifest["hardware"] = {"m4pro-48": {"acceptance": {"xcode_build": "17F113"}}}
         member, _ = fleet_labels.member_labels(manifest, "mini-std", lambda app: True)
         self.assertEqual(member["xcodeApps"], ["/Applications/Xcode_26.6.app", "/Applications/Xcode_27.2.app"])
-        self.assertEqual(member["labels"], newest["labels"], "only the pool Xcode moves; labels keep manifest order")
+        # POOL_LABEL_FOLLOWS_XCODE (2026-11-28): the pool label follows the pool Xcode too, so a 26.6 receipt never
+        # advertises glaeda-std-xcode-27.2; the xcode-<v> labels still list every ready app in manifest order.
+        self.assertEqual([l for l in member["labels"] if not l.startswith("glaeda-std-xcode-")],
+                         [l for l in newest["labels"] if not l.startswith("glaeda-std-xcode-")])
+        self.assertIn("glaeda-std-xcode-27.2", newest["labels"])
+        self.assertIn("glaeda-std-xcode-26.6", member["labels"])
+        self.assertNotIn("glaeda-std-xcode-27.2", member["labels"])
         ctx = mock.Mock(python=sys.executable, hook_dir=HOOK.parent, runner_dir=Path("/tmp/r"), org="manaflow-ai",
                         repo=None, min_free_gib=0, capacity_units=4, labels=["glaeda-mini"], session_runner=False,
                         member=member)
