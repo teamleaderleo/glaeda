@@ -96,6 +96,12 @@ struct Stats {
     /// Forwarded writes retried after a transient failure (each retry that
     /// then succeeded is a write the marker check no longer loses).
     up_write_retries: AtomicU64,
+    /// Forwarded writes' wait for a slot: total and longest, in millis, and
+    /// waits that gave up because the queue stopped moving. A long wait with
+    /// no stall is a slow store the build waited out; a stall voids the marker.
+    up_write_queue_ms: AtomicU64,
+    up_write_queue_max_ms: AtomicU64,
+    up_write_queue_stalls: AtomicU64,
     /// Fetched objects whose recomputed ID did not match (answered as misses).
     up_cas_verify_fail: AtomicU64,
     /// Closure prefetches: calls, objects kept, bytes kept.
@@ -197,6 +203,12 @@ enum PrefetchOutcome {
 }
 
 impl Stats {
+    /// Count one forwarded write's wait for a slot.
+    fn note_write_queue_wait(&self, waited_ms: u64) {
+        self.up_write_queue_ms.fetch_add(waited_ms, Relaxed);
+        self.up_write_queue_max_ms.fetch_max(waited_ms, Relaxed);
+    }
+
     fn line(&self) -> String {
         let fields = [
             ("cas_put", &self.cas_put),
@@ -230,6 +242,9 @@ impl Stats {
             ("up_errors", &self.up_errors),
             ("up_skipped", &self.up_skipped),
             ("up_write_retries", &self.up_write_retries),
+            ("up_write_queue_ms", &self.up_write_queue_ms),
+            ("up_write_queue_max_ms", &self.up_write_queue_max_ms),
+            ("up_write_queue_stalls", &self.up_write_queue_stalls),
             ("up_cas_verify_fail", &self.up_cas_verify_fail),
             ("up_prefetch_calls", &self.up_prefetch_calls),
             ("up_prefetched", &self.up_prefetched),
@@ -449,10 +464,65 @@ fn retryable_write(e: &Status) -> bool {
 /// milliseconds (cmux15 catch-up fills, 2026-11-27: 12 "Timeout expired"
 /// writes in one fill, store errors 0). A write now waits here, where waiting
 /// costs no deadline, and its 30 s starts when it is sent.
+///
+/// The wait has no fixed deadline: it ends only when the queue stops moving.
+/// A 30 s cap on the wait itself failed every write that queued behind a
+/// slow store, though each was sent and stored fine once its turn came
+/// (cmux15 next-release fill, 2026-11-28: 7002 writes failed "waiting for a
+/// write slot", store errors 0, calls averaging 1 s with 32 in flight, so
+/// a burst of a few thousand puts waited minutes). A write now fails here
+/// only after no forwarded write finished for UPSTREAM_WRITE_STALL, or when
+/// the store became unreachable while it waited.
 const UPSTREAM_WRITES: usize = 32;
-const UPSTREAM_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const UPSTREAM_WRITE_STALL: std::time::Duration = std::time::Duration::from_secs(60);
 static UPSTREAM_WRITE_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(UPSTREAM_WRITES));
+/// Unix millis when a forwarded write last finished (either way): the
+/// write queue's progress, which bounds a wait for a slot.
+static UPSTREAM_WRITE_PROGRESS_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Why a wait for a write slot ended without one.
+#[derive(Debug, PartialEq, Eq)]
+enum SlotWait {
+    /// No forwarded write finished for the stall bound.
+    Stalled,
+    /// The semaphore was closed.
+    Closed,
+    /// The store became unreachable while this write waited.
+    StoreDown,
+}
+
+/// Wait for a write slot while the queue moves: poll every `tick`, and give
+/// up only when no write finished for `stall` (`progress` is the last
+/// finish, in unix millis) or `down()` says the store cannot be reached.
+async fn acquire_write_slot<'a>(
+    slots: &'a tokio::sync::Semaphore,
+    progress: &AtomicU64,
+    stall: std::time::Duration,
+    tick: std::time::Duration,
+    down: impl Fn() -> bool,
+) -> Result<(tokio::sync::SemaphorePermit<'a>, u64), SlotWait> {
+    let started = now_ms();
+    // A write that arrives at an idle queue counts its own start as progress.
+    progress.fetch_max(started, Relaxed);
+    let acquire = slots.acquire();
+    tokio::pin!(acquire);
+    loop {
+        match tokio::time::timeout(tick, &mut acquire).await {
+            Ok(Ok(permit)) => return Ok((permit, now_ms().saturating_sub(started))),
+            Ok(Err(_)) => return Err(SlotWait::Closed),
+            Err(_) => {
+                if down() {
+                    return Err(SlotWait::StoreDown);
+                }
+                let idle = now_ms().saturating_sub(progress.load(Relaxed));
+                if idle >= stall.as_millis() as u64 {
+                    return Err(SlotWait::Stalled);
+                }
+            }
+        }
+    }
+}
 
 /// A lookup, which degrades to a local miss; a write fails the marker.
 const fn is_read(operation: UpstreamOperation) -> bool {
@@ -817,8 +887,8 @@ impl Store {
         }
     }
 
-    /// Forward one write: wait for a write slot (no deadline runs while it
-    /// waits), send it, and retry a transient failure (a timeout or an
+    /// Forward one write: wait for a write slot (while the queue moves; see
+    /// UPSTREAM_WRITE_STALL), send it, and retry a transient failure (a timeout or an
     /// unavailable store) up to WRITE_ATTEMPTS tries in all, so one slow or
     /// dropped answer does not void the marker. The slot is taken per try and
     /// released before the pause, so a backing-off write holds no slot.
@@ -832,17 +902,34 @@ impl Store {
     {
         let mut attempt = 1;
         loop {
-            let wait = tokio::time::timeout(UPSTREAM_WRITE_WAIT, UPSTREAM_WRITE_SLOTS.acquire());
+            let wait = acquire_write_slot(
+                &UPSTREAM_WRITE_SLOTS,
+                &UPSTREAM_WRITE_PROGRESS_MS,
+                UPSTREAM_WRITE_STALL,
+                std::time::Duration::from_secs(1),
+                || now_ms() < self.upstream_down_until.load(Relaxed),
+            );
             let slot = match wait.await {
-                Ok(Ok(slot)) => slot,
-                Ok(Err(_)) => return Err(Status::unavailable("write slots closed")),
-                Err(_) => {
+                Ok((slot, waited_ms)) => {
+                    self.stats.note_write_queue_wait(waited_ms);
+                    slot
+                }
+                Err(SlotWait::Closed) => return Err(Status::unavailable("write slots closed")),
+                Err(SlotWait::StoreDown) => {
+                    // Not a new failure: the one that opened the backoff counted.
+                    self.stats.up_skipped.fetch_add(1, Relaxed);
+                    self.stats.record_skip(operation);
+                    return Err(Status::unavailable("fleet store unavailable (backing off)"));
+                }
+                Err(SlotWait::Stalled) => {
+                    self.stats.up_write_queue_stalls.fetch_add(1, Relaxed);
                     return Err(Status::deadline_exceeded(
-                        "Timeout expired waiting for a write slot",
+                        "write queue stalled: no forwarded write finished in 60 s",
                     ));
                 }
             };
             let result = self.stats.upstream(operation, call()).await;
+            UPSTREAM_WRITE_PROGRESS_MS.fetch_max(now_ms(), Relaxed);
             drop(slot);
             match result {
                 Err(e) if attempt < WRITE_ATTEMPTS && retryable_write(&e) => {
@@ -2111,6 +2198,52 @@ mod tests {
         for operation in UpstreamOperation::all() {
             assert!(store.upstream_backing_off(operation), "{}", operation.name());
         }
+    }
+
+    #[tokio::test]
+    async fn a_write_waits_out_a_slow_queue_instead_of_failing_at_a_fixed_deadline() {
+        // One slot, held 300 ms by a write that keeps finishing: a 100 ms
+        // stall bound never trips while the holder makes progress.
+        let slots = tokio::sync::Semaphore::new(1);
+        let progress = AtomicU64::new(0);
+        let held = slots.acquire().await.unwrap();
+        let tick = Duration::from_millis(20);
+        let stall = Duration::from_millis(100);
+        let waiter = acquire_write_slot(&slots, &progress, stall, tick, || false);
+        let holder = async {
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                progress.fetch_max(now_ms(), Relaxed);
+            }
+            drop(held);
+        };
+        let (got, ()) = tokio::join!(waiter, holder);
+        let (_permit, waited) = got.expect("a moving queue never fails the wait");
+        assert!(waited >= 250, "waited {waited} ms, longer than the stall bound");
+    }
+
+    #[tokio::test]
+    async fn a_write_fails_when_the_queue_stops_moving_or_the_store_goes_down() {
+        let slots = tokio::sync::Semaphore::new(1);
+        let _held = slots.acquire().await.unwrap();
+        let (tick, stall) = (Duration::from_millis(10), Duration::from_millis(60));
+        let progress = AtomicU64::new(0);
+        let r = acquire_write_slot(&slots, &progress, stall, tick, || false).await;
+        assert_eq!(r.err(), Some(SlotWait::Stalled));
+        let progress = AtomicU64::new(0);
+        let r = acquire_write_slot(&slots, &progress, Duration::from_secs(60), tick, || true).await;
+        assert_eq!(r.err(), Some(SlotWait::StoreDown));
+    }
+
+    #[test]
+    fn write_queue_waits_are_reported_in_stats() {
+        let stats = Stats::default();
+        stats.note_write_queue_wait(40);
+        stats.note_write_queue_wait(900);
+        let line = stats.line();
+        assert!(line.contains("\"up_write_queue_ms\":940"));
+        assert!(line.contains("\"up_write_queue_max_ms\":900"));
+        assert!(line.contains("\"up_write_queue_stalls\":0"));
     }
 
     #[tokio::test]

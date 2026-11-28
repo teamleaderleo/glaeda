@@ -27192,6 +27192,45 @@ class StaleDataTest(Base):
         self.assertEqual(len(timeouts), 2)
         self.assertIn("GET pulls/9: no answer in its 25s share, twice", str(stop.exception))
 
+    def test_a_broker_get_is_told_its_share_so_a_busy_broker_is_named(self) -> None:
+        """A lane VM, 2026-11-28 06:00-10:00Z: lane-gh, unbounded, waited out the broker's "admission queue full"
+        answers until the 25 s share killed it, so 48 land refreshes said only "no answer in its 25s share, twice". Its
+        deadline is now inside the share (deadline_env), so its last answer (the busy refusal) reaches the refresh,
+        which holds."""
+        seen = []
+        busy = {"ok": False, "error": "busy: admission queue full (the broker is CPU-bound); nothing was started, "
+                                      "retry after 2s"}
+
+        def fake(argv, timeout=None, input_text=None, env=None):
+            seen.append(timeout)
+            return subprocess.CompletedProcess(argv, 1, json.dumps(busy), "")
+        with mock.patch.object(gg, "run_bounded", fake):
+            send = gg.broker_transport(["/home/cmux/.local/bin/lane-gh", "call", "get"], lambda: time.monotonic() + 60)
+            status, _, body = send("GET", "https://api.github.com/repos/o/r/pulls/9", {}, None)
+        self.assertEqual(seen[0], gg.DIRECT_GET_SHARE)
+        told = gg.deadline_env(gg.direct_env(), gg.DIRECT_GET_SHARE)["LANE_GH_DEADLINE_S"]
+        self.assertEqual(float(told), gg.DIRECT_GET_SHARE - gg.LANE_GH_ANSWER_MARGIN)  # run_bounded's env
+        self.assertEqual(gg.deadline_env({"LANE_GH_DEADLINE_S": "7"}, 25)["LANE_GH_DEADLINE_S"], "7")  # never later
+        self.assertEqual(gg.deadline_env({}, 8)["LANE_GH_DEADLINE_S"], "6")  # a short bound keeps 3/4 of itself
+        said = json.loads(body)["message"]
+        self.assertEqual(status, 502)
+        self.assertIn("direct: busy: admission queue full", said)
+        self.assertTrue(gg.LAND_REFRESH_BROKER.search(said))
+
+    def test_a_broker_get_that_ends_at_its_deadline_keeps_its_reason(self) -> None:
+        """lane-gh at its deadline closes with "unknown, not failed"; the line before it says why."""
+        err = ("lane-gh: broker at /run/b.sock: no answer in 19.9s (reading the answer ran past it)\n"
+               "lane-gh: unknown, not failed: the request was sent and may have applied\n")
+
+        def fake(argv, timeout=None, input_text=None, env=None):
+            return subprocess.CompletedProcess(argv, 124, "", err)
+        with mock.patch.object(gg, "run_bounded", fake):
+            send = gg.broker_transport(["lane-gh", "call", "get"], lambda: time.monotonic() + 60)
+            with self.assertRaises(gg.WatchError) as stop:
+                send("GET", "https://api.github.com/repos/o/r/pulls/9", {}, None)
+        self.assertIn("no answer in 19.9s", str(stop.exception))
+        self.assertTrue(gg.LAND_REFRESH_BROKER.search(str(stop.exception)))
+
     def test_a_direct_read_never_writes_the_daemons_rest_spend(self) -> None:
         """The client's Daemon read rest-spend.json at construction; charging a REST read wrote that old copy back over
         the minutes the daemon counted since."""
@@ -30608,6 +30647,44 @@ class LandTest(Base):
         self.assertEqual([c for c in self.w.calls if c[0] == "/fake/lane-gh" and c[1:3] == ["call", "land_handoff"]],
                          [])
         self.assertEqual((e["state"], e["labelSent"]["head"]), ("waiting", LA))
+
+    EDIT_PULSE = ("gh pr edit 1 -R o/r --remove-label ready-to-land && "
+                  "gh pr edit 1 -R o/r --add-label ready-to-land")
+
+    def test_the_brokers_pr_edit_pulse_a_lane_vm_names_is_the_same_pulse(self):
+        # land_judge on a lane VM names its cycle in the broker's `gh pr edit` form (gh api POST is refused there): the
+        # same off-then-on, once per head, through the broker's pr_edit and never handed off.
+        self.broker = True
+        self.pr(LA)
+        self.land()
+        pending = lambda: refusal("land_tier_pending", LA, {"kind": "command", "text": self.EDIT_PULSE},
+                                  self.EDIT_PULSE, "land-judge: refused: cmux/land-tier added again at " + LA)
+        self.w.answers.append(pending())
+        e = self.tick()
+        self.assertEqual(self.w.gh_calls("pr", "edit"), [
+            ["pr", "edit", "1", "-R", "o/r", "--remove-label", "ready-to-land"],
+            ["pr", "edit", "1", "-R", "o/r", "--add-label", "ready-to-land"]])
+        self.assertEqual(self.handoffs(), [])
+        self.assertEqual((e["state"], e["labelSent"]["head"], e["labelSent"]["pulse"]), ("waiting", LA, True))
+        for _ in range(3):
+            self.w.answers.append(pending())
+        for _ in range(3):
+            e = self.tick(gg.NUDGE_MIN * 3 + 1)
+        self.assertEqual(len(self.w.gh_calls("pr", "edit")), 2)
+        self.broker = False
+
+    def test_only_the_pr_edit_pulse_of_this_prs_own_ready_to_land_is_a_pulse(self):
+        act = gg.land_action({"ok": False, "code": "land_tier_pending", "repo": "o/r", "number": "1",
+                              "next": self.EDIT_PULSE, "action": {"v": 1, "kind": "command", "text": self.EDIT_PULSE,
+                                                                  "repo": "o/r", "number": 1}}, LA)
+        self.assertEqual((act["kind"], act["label"], act["pulse"]), ("label", "ready-to-land", True))
+        for text in (self.EDIT_PULSE.replace("edit 1 ", "edit 2 "), self.EDIT_PULSE.replace("o/r", "x/y"),
+                     self.EDIT_PULSE.replace("ready-to-land", "full-ci"), self.EDIT_PULSE + " && true",
+                     self.EDIT_PULSE.replace("--add-label ready-to-land", "--add-label hold"),
+                     "gh pr edit 1 -R o/r --add-label ready-to-land && gh pr edit 1 -R o/r --remove-label ready-to-land"):
+            act = gg.land_action({"ok": False, "code": "land_tier_pending", "repo": "o/r", "number": "1", "next": text,
+                                  "action": {"v": 1, "kind": "command", "text": text, "repo": "o/r", "number": 1}}, LA)
+            self.assertEqual(act["kind"], "command", text)
 
     def test_the_relabel_pulse_never_touches_a_teammates_label(self):
         self.pr(LA)
@@ -38216,7 +38293,7 @@ class LandTest(Base):
         # "lease acquisition requires a lane session" from the broker's pr_edit.
         self.broker = True
         self.pr(LA)
-        self.assertEqual(gg.LAND_HANDOFF_BROKER_ONLY, {"land_tier_pending", "full_tier_label"})
+        self.assertEqual(gg.LAND_HANDOFF_BROKER_ONLY, {"full_tier_label"})
         with mock.patch.object(gg, "policy_host", lambda: "host"):
             self.land(requester="host/lane")
             self.w.answers.append(refusal("full_tier_label", LA, {"kind": "stop"},
@@ -38277,6 +38354,40 @@ class LandTest(Base):
                 "land-judge: refused: compile_missing: no compile receipt: awaiting_land")}, {}, LA), "")
         self.broker = False
         self.assertEqual(self.q.unjudgeable_here(e, {"code": "compile_missing", "reason": self.LABEL_REFUSED}, {}, LA), "")
+
+    TIER_REMOVE_REFUSED = ("land-judge: refused: cmux/land-tier added again at " + LA + ": a push after the label ran "
+                           "the cheap tier. This lane VM's broker cannot take ready-to-land off (lane-gh call pr_edit "
+                           "o/r: refused: label ready-to-land may not be removed); the broker host's land queue cycles it")
+
+    def test_a_land_tier_stop_on_a_lane_vm_is_cycled_here_unless_the_broker_refused_the_label(self):
+        # 2026-11-28: the lane-gh broker lets a lane take ready-to-land off its own PR, so land_judge on a lane VM cycles
+        # the label itself; every land_tier_pending used to go to the broker host's queue, where 6 of 11 such hand-offs
+        # in one night waited on a person to cycle it. Only a cycle whose label write the broker refused is handed off.
+        self.broker = True
+        e = {"state": "waiting"}
+        with mock.patch.object(gg, "policy_host", lambda: "host"):
+            self.assertEqual(self.q.unjudgeable_here(e, {"code": "land_tier_pending", "reason": (
+                "land-judge: refused: cmux/land-tier is pending on the cheap tier")}, {}, LA), "")
+            for why in (self.TIER_REMOVE_REFUSED,
+                        "land-judge: refused: x. Could not add full-ci through this lane VM's broker: refused",
+                        "land-judge: refused: x. Took full-ci off but could not add it back: HTTP 502"):
+                self.assertTrue(self.q.unjudgeable_here(e, {"code": "land_tier_pending", "reason": why}, {}, LA), why)
+            self.assertEqual(self.q.unjudgeable_here(e, {"code": "ci", "reason": self.TIER_REMOVE_REFUSED}, {}, LA), "")
+        self.broker = False
+        self.assertEqual(self.q.unjudgeable_here(
+            e, {"code": "land_tier_pending", "reason": self.TIER_REMOVE_REFUSED}, {}, LA), "")
+
+    def test_a_land_tier_stop_whose_label_remove_the_broker_refused_hands_the_land_to_the_broker_host(self):
+        self.broker = True
+        self.pr(LA)
+        with mock.patch.object(gg, "policy_host", lambda: "host"):
+            self.land(requester="host/lane")
+            self.w.answers.append(refusal("land_tier_pending", LA, {"kind": "stop"}, reason=self.TIER_REMOVE_REFUSED))
+            e = self.tick()
+        [call] = self.handoffs()
+        self.assertEqual(json.loads(call[4]), {"number": 1, "sha": LA, "requester": "host/lane"})
+        self.assertEqual(e["state"], "forwarded")
+        self.broker = False
 
     def test_a_tool_error_naming_no_broker_refusal_or_off_a_lane_vm_stays_a_stop_here(self):
         self.broker = True
