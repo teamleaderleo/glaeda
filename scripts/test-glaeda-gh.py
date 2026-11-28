@@ -44144,6 +44144,24 @@ class LandTest(Base):
         e["refresh"] = {}
         self.assertFalse(self.q.refresh_due(e, self.w.cache[self.KEY]))  # a fresh copy: no read
 
+    def test_an_upstream_ws_check_wait_is_read_though_the_feed_is_quiet(self):
+        """teamleaderleo/leo-workspace#14869, 2026-11-28: ws-check green 19:21:56Z, its lane VM row judged again
+        only at 19:44:59Z: a ws_check_missing wait's copy was not re-read on an upstream host while the feed was quiet,
+        and a commit status never reaches the feed. A checks_running wait still trusts the quiet feed."""
+        self.pr(LA)
+        self.upstream = True
+        self.q = self.queue()
+        self.q.now = self.t
+        self.w.cache[self.KEY]["dataAt"] = self.t - gg.LAND_REFRESH_AFTER - 1
+        e = {"key": self.KEY, "state": "waiting", "wait": {"kind": "pr"}, "explain": {"code": "checks_running"},
+             "refresh": {"at": self.t - gg.LAND_REFRESH_AFTER - 1}}
+        with mock.patch.object(self.q, "feed_quiet", return_value=True):
+            self.assertFalse(self.q.refresh_due(e, self.w.cache[self.KEY]))  # the feed carries its runs
+            e["explain"] = {"code": "ws_check_missing"}
+            self.assertTrue(self.q.refresh_due(e, self.w.cache[self.KEY]))  # a status: read for, not waited out
+            e["refresh"] = {"at": self.t - 5}
+            self.assertFalse(self.q.refresh_due(e, self.w.cache[self.KEY]))  # read just now: paced
+
     def test_a_due_entry_on_a_host_with_its_own_login_reads_a_stale_copy_itself(self):
         """2026-11-22 01:00Z: a PR green and requested pinned three times sat on a copy 81 then 117 min old
         on a host with its own login (the nudge only marked it waited in a pass hours behind), so every judgment

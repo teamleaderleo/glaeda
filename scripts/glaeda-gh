@@ -25264,7 +25264,14 @@ class LandQueue:
                   and not (_finite(last) and last >= asked))
         if not before and self.now - at < LAND_REFRESH_AFTER:
             return False  # fresh
-        urgent = e["state"] == "queued" or (e.get("wait") or {}).get("kind") == "head_change"
+        # LAND_STATUS_WAIT on an upstream host too: the ws-check post the row waits for reaches no feed, so a quiet
+        # feed is no reason to skip the read, and it is read as soon as a pushed head is (LAND_REFRESH_AFTER). Before,
+        # only a host with its own login read for it (checks_wait below); a lane VM's row slept on the feed-quiet skip
+        # to LAND_FEED_QUIET_MAX from its copy, then LAND_REFRESH_EVERY: teamleaderleo/leo-workspace#14869, ws-check
+        # green 19:21:56Z, judged again 19:44:59Z (fp_moved); one lane VM, 24 h to 2026-11-28 19:45Z: 7 of the
+        # 15 rows merged after a ws_check_missing wait merged more than 5 min after green (5.0-23.0 min).
+        status_wait = e["state"] == "waiting" and (e.get("explain") or {}).get("code") in LAND_STATUS_WAIT
+        urgent = e["state"] == "queued" or (e.get("wait") or {}).get("kind") == "head_change" or status_wait
         own = not self.reads_upstream()
         every = LAND_OWN_REFRESH_AFTER if own else LAND_REFRESH_AFTER if urgent else LAND_REFRESH_EVERY
         owed = isinstance(e.get("refreshDeferred"), (int, float)) and not isinstance(e.get("refreshDeferred"), bool)
@@ -25291,7 +25298,8 @@ class LandQueue:
             if (not stale_request and not checks_wait and not owed) \
                     or (len(self.own_refreshed) >= LAND_OWN_REFRESH_MAX and not before and not owed):
                 return False  # a held conflict stop's one read is the request's own, past the host cap
-        if not before and not checks_wait and self.now - at < LAND_FEED_QUIET_MAX and self.feed_quiet(e["key"], "", at):
+        if not before and not checks_wait and not (status_wait and not own) \
+                and self.now - at < LAND_FEED_QUIET_MAX and self.feed_quiet(e["key"], "", at):
             if e.get("feedNoRefresh") != at:  # counted once per copy not re-read, not per pass
                 e["feedNoRefresh"] = at
                 self.count("feed_norefresh")
