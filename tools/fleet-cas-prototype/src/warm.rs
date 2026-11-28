@@ -175,7 +175,10 @@ async fn warm(
         .connect_timeout(std::time::Duration::from_secs(2))
         .timeout(std::time::Duration::from_secs(30))
         .http2_keep_alive_interval(std::time::Duration::from_secs(10))
-        .keep_alive_timeout(std::time::Duration::from_secs(5))
+        // The same bound as the node's upstream channel (#3153): a busy store
+        // answers a ping late while it takes large puts, and 5 s dropped the
+        // connection and every fetch on it mid-warm.
+        .keep_alive_timeout(std::time::Duration::from_secs(20))
         .keep_alive_while_idle(true)
         .connect()
         .await?;
