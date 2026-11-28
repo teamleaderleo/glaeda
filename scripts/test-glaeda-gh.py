@@ -31031,10 +31031,33 @@ class LandTest(Base):
         self.assertEqual(self.w.gh_calls("api", "-X", "PUT"), [["api", "-X", "PUT", "repos/o/r/pulls/1/update-branch",
                                                                 "-f", f"expected_head_sha={LA}"]])
         self.assertEqual((e["state"], e["wait"]["kind"], e["wait"]["before"]), ("waiting", "head_change", LA))
-        self.assertEqual(e["reruns"], {f"{LA}|5": 1})  # counted against LAND_RERUN_CAP as the rerun was
+        # LAND_STALE_ROUTE_ONCE: no rerun was sent, so none counts toward LAND_RERUN_CAP; the route is noted once
+        self.assertEqual(e.get("reruns") or {}, {})
+        self.assertEqual(e["staleRoutes"], {f"{LA}|5": 1})
         stale = [h for h in e["history"] if h["event"] == "stale_replay"]
         self.assertEqual(len(stale), 1)
         self.assertIn("scripts/ci/api_call_log/env.sh", stale[0]["why"])
+
+    def test_stale_replays_whose_base_merge_is_refused_are_no_reruns_toward_the_cap(self):
+        # LAND_STALE_ROUTE_ONCE: manaflow-ai/cmux#64744 at 4416fffda5a0 stopped "rerun_failed_cap: run 46154047362 was
+        # rerun 3 times" after three stale_replays whose base merges the broker refused; the run stayed at attempt 1
+        self.pr(LA, checks=[("ci", "COMPLETED", "CANCELLED")])
+        self.land()
+        self.stale_api(5, [".github/nightly-step-coverage.json"])
+        self.w.gh_rc["update"] = 1
+        self.w.gh_err["update"] = ("refused: PR #1: no base merge now: the head is already a base merge, "
+                                   "made at most once per head")
+        for i in range(3):  # three stale judgments at one head, each base merge refused
+            self.w.answers.append(refusal("cancelled", LA, {"kind": "rerun_failed", "runs": [5]}))
+            e = self.tick(60)
+        sent = self.w.gh_calls("run", "rerun")
+        updates = [c for c in self.w.gh_calls("api", "-X", "PUT") if "update-branch" in " ".join(c)]
+        self.assertEqual(len(updates), 1, updates)  # the stale route once, then the run's own merge
+        self.assertEqual(sent[:1], [["run", "rerun", "5", "--failed", "-R", "o/r"]])
+        self.assertNotEqual((e.get("stop") or {}).get("code"), "rerun_failed_cap", e.get("stop"))
+        self.assertEqual(e["reruns"], {f"{LA}|5": len(sent)})  # only the reruns sent count
+        self.assertLess(len(sent), gg.LAND_RERUN_CAP)
+        self.assertEqual(len([h for h in e["history"] if h["event"] == "stale_replay"]), 1)
 
     def assert_rerun_as_before(self) -> None:
         self.pr(LA, checks=[("ci", "COMPLETED", "CANCELLED")])

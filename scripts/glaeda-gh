@@ -17626,6 +17626,12 @@ LAND_TRAIN_HOLDER = re.compile(r"\b([\w.-]+/[\w.-]+#\d+) \(label [\w.-]+, head (
 # reported as cancelled) be rerun dozens of times (review of glaeda#2174, F2). The next names it and stops
 # "rerun_failed_cap". A new head starts the count again.
 LAND_RERUN_CAP = 3
+# LAND_STALE_ROUTE_ONCE: only a rerun actually sent counts toward LAND_RERUN_CAP. A stale_replay (STALE_REPLAY_BEHIND's
+# comment) sends no rerun: it takes a pinned base merge instead, once per (head, run) (e["staleRoutes"]). When that
+# merge brings no new head (the broker refused it: "no base merge now: the head is already a base merge"), the next
+# judgment reruns the run on its own merge commit anyway, and that rerun counts. Before, each stale_replay counted as a
+# rerun: manaflow-ai/cmux#64744 at 4416fffda5a0 (2026-11-28 13:47-14:03Z) stopped "rerun_failed_cap: run 46154047362
+# was rerun 3 times", three stale_replays whose base merges the broker refused, while that run stayed at attempt 1.
 # A rerun of a pull_request run (`--failed`, one job, the whole run) keeps the run's merge commit: refs/pull/N/merge as
 # GitHub built it when the run was created, never a fresh one. A red the base fixed after that merge is replayed and
 # fails again (2026-11-22: cmux run 44964926915 attempt 3, 02:42Z, re-tested a 00:05Z merge that lacked base fix
@@ -27441,8 +27447,11 @@ class LandQueue:
                               "no gh-quota shim to rerun through" if runs else "rerun_failed named no run",
                               land_trim(answer.get("next")))
                 return
-            # STALE_REPLAY_BEHIND's and LAND_STALE_MERGE_KEY's comments: stale at any head is a base merge
-            stale = {r: why for r in runs if (why := self.stale_replay(e, gh, r))}
+            # STALE_REPLAY_BEHIND's and LAND_STALE_MERGE_KEY's comments: stale at any head is a base merge, taken once per
+            # (head, run) (LAND_STALE_ROUTE_ONCE): routed before at this head, the run is rerun on its own merge anyway
+            routed = e.get("staleRoutes") or {}
+            stale = {r: why for r in runs
+                     if not routed.get(f"{head}|{r}") and (why := self.stale_replay(e, gh, r))}
             checks: list = []
             with self.lock:
                 self.check(e)  # a newer land since this judgment: its count is never written onto the new entry
@@ -27457,10 +27466,13 @@ class LandQueue:
                               f"{land_reason(answer.get('reason'))}",
                               f"gh run view {capped[0]} -R {repo}")
                     return
-                for r in runs:  # counted before the send: a restart mid-send counts it
-                    sent[f"{head}|{r}"] = int(sent.get(f"{head}|{r}") or 0) + 1
-                e["reruns"] = sent
+                if not stale:  # LAND_STALE_ROUTE_ONCE: only a rerun sent counts; counted before the send (a restart
+                    for r in runs:  # mid-send counts it)
+                        sent[f"{head}|{r}"] = int(sent.get(f"{head}|{r}") or 0) + 1
+                    e["reruns"] = sent
                 if stale:  # a rerun replays a merge the base has moved past: a pinned base merge instead
+                    e["staleRoutes"] = {**{k: v for k, v in routed.items() if k.startswith(f"{head}|")},
+                                        **{f"{head}|{r}": 1 for r in stale}}
                     for r, why in stale.items():
                         self.history(e, "stale_replay", run=r, head=head[:12], why=land_trim(why, 200))
                     self.count("stale_replay")
