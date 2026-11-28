@@ -39178,6 +39178,11 @@ class LandTest(Base):
         host = mock.patch.object(gg, "policy_host", lambda: "host")
         host.start()
         self.addCleanup(host.stop)
+        # these rows' timings (resend, give-up, stalled) are the far host's merge-train ones: the 1 h judgment bound
+        # (LAND_FORWARD_JUDGMENT_BOUND) has its own test, test_a_judgment_hand_off_is_taken_back_within_its_hour
+        bound = mock.patch.object(gg, "LAND_FORWARD_JUDGMENT_BOUND", gg.LAND_FORWARD_HELD_BOUND)
+        bound.start()
+        self.addCleanup(bound.stop)
         self.pr(LA)
         gg.land_request("land", "o/r#1", [], "host/lane", **({"sha": sha} if sha else {}))
         self.w.answers.append(refusal("unreadable", LA, {"kind": "retry"}, reason=self.UNREAD))
