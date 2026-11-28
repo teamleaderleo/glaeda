@@ -17054,6 +17054,69 @@ class GateTest(unittest.TestCase):
         self.diag(MID_ACQUIRE_DIAG + ACQUIRE_FAILED)
         self.assertEqual(hook.listener_request_at(self.runner), (None, None))
 
+    # ACK_BEFORE_DONE, cmux27 glaeda-1 2026-11-28 22:05:56Z (cmux job 141133057128 "not acquired"): GitHub handed
+    # the next request as the last job completed, so its acknowledge precedes the last job's "Worker finished" line
+    ACK_BEFORE_DONE_DIAG = (
+        "[2026-11-28 22:01:10Z INFO JobDispatcher] Job request 0 for plan p job "
+        "b2476520-1111-5222-8333-944455556666 received.\n"
+        "[2026-11-28 22:05:56Z INFO BrokerMessageListener] Acknowledging runner request "
+        "'3e3531b2-814a-585d-848d-eddb59ef8e44'.\n"
+        "[2026-11-28 22:05:56Z INFO ProcessInvokerWrapper] Finished process 4011 with exit code 100\n"
+        "[2026-11-28 22:05:56Z INFO JobDispatcher] Worker finished for job b2476520-1111-5222-8333-944455556666. "
+        "Code: 100\n"
+        "[2026-11-28 22:05:56Z INFO JobDispatcher] finish job request for job b2476520-1111-5222-8333-944455556666 "
+        "with result: Succeeded\n")
+
+    def test_a_request_acknowledged_before_the_last_jobs_end_is_still_taken(self) -> None:
+        self.diag(self.ACK_BEFORE_DONE_DIAG)
+        self.assertEqual(hook.listener_request(self.runner), "3e3531b2-814a-585d-848d-eddb59ef8e44",
+                         "the last job's end does not close the next request")
+        self.assertFalse(hook.listener_job_ended(self.runner, "3e3531b2-814a-585d-848d-eddb59ef8e44"))
+        self.assertTrue(hook.listener_job_ended(self.runner, "b2476520-1111-5222-8333-944455556666"))
+        self.diag(self.ACK_BEFORE_DONE_DIAG + "[x INFO JobDispatcher] Worker finished for job "
+                  "3e3531b2-814a-585d-848d-eddb59ef8e44. Code: 0\n")
+        self.assertIsNone(hook.listener_request(self.runner), "a done line naming the request still closes it")
+
+    def test_a_job_end_stop_keeps_a_listener_handed_the_next_job(self) -> None:
+        self.diag(self.ACK_BEFORE_DONE_DIAG)
+        gate = self.started_gate()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(gate.stop("only 6 of 15 capacity units on this mini are free",
+                                       "b2476520-1111-5222-8333-944455556666"))
+        self.assert_listening()
+        self.assertIsNone(gate.stop_deadline)
+
+    def test_a_job_end_stop_waits_for_the_jobs_end_line_then_stops(self) -> None:
+        old = "b2476520-1111-5222-8333-944455556666"
+        self.diag(f"[2026-11-28 22:01:10Z INFO JobDispatcher] Job request 0 for plan p job {old} received.\n")
+        gate = self.started_gate()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(gate.stop("full", old), "JOB_END_SETTLE: its end is not in the trace yet")
+            self.assert_listening()
+            gate.settle_since = time.monotonic() - hook.GATE_JOB_END_SETTLE_S - 1
+            self.assertTrue(gate.stop("full", old), "past the bound it is stopped as before")
+        self.assertIsNotNone(gate.child.wait(timeout=10))
+        gate = self.started_gate()
+        self.diag(f"[x INFO JobDispatcher] Job request 0 for plan p job {old} received.\n"
+                  f"[x INFO JobDispatcher] Worker finished for job {old}. Code: 0\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(gate.stop("full", old), "an ended job with nothing acknowledged after it stops at once")
+        self.assertIsNotNone(gate.child.wait(timeout=10))
+
+    def test_a_stop_that_loses_an_acknowledge_is_named_once(self) -> None:
+        log = self.diag("")
+        gate = self.started_gate()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(gate.stop("full"))
+            self.assertIsNotNone(gate.child.wait(timeout=10))
+            log.write_text("[x INFO BrokerMessageListener] Acknowledging runner request 'f90e347f-aaaa'.\n"
+                           "[x WARN BrokerMessageListener] Best-effort acknowledge failed for request 'f90e347f-aaaa'\n")
+            for _ in range(3):
+                gate.step()
+        self.assertEqual(out.getvalue().count("LOST_ACK: the stop"), 1, out.getvalue())
+        self.assertIn("cancelled job request f90e347f-aaaa", out.getvalue())
+
     def test_listener_restarts_keep_the_last_ones(self) -> None:
         with mock.patch.object(hook, "GATE_RESTARTS_KEEP", 3):
             for n in range(5):
