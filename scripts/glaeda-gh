@@ -43,6 +43,9 @@ glaeda-gh: one shared GitHub CI watcher for every agent session on this machine.
                                                         account's reading and the hard reserve; then this
                                                         host's daemon: REST and GraphQL quota as last seen
     glaeda-gh read < REQUEST                            cached entries for an upstream client (upstream.json)
+    glaeda-gh watch [TARGET...] [--since V] [--timeout S] [--json]   the change feed: with no --since, the current
+                                                        version and each PR's state/CI/review; with --since V, the
+                                                        events after V (blocks on the local file, no GitHub read)
     glaeda-gh restart [--force]                         restart a down or hung daemon, once for every session
     glaeda-gh gh ARG...                                 one `gh` call, brokered: served from the cache when it
                                                         can be, refused when it reads local source through the
@@ -1427,6 +1430,12 @@ READ_SECONDS_MIN_READS = 10
 READ_SECONDS_WINDOW = 900.0
 REST_CHECK_PAGES = 5  # check-run pages (100 each) one PR read over REST takes at most
 REST_STATUS_PAGES = 2  # commit-status pages (100 each) likewise
+# The check-run pages (100 each) a complete controller rollup serves a REST head read (rollup_head_parts): none is a
+# GitHub request, so REST_CHECK_PAGES does not bound them. 2026-11-28 10:29-12:29Z: manaflow-ai/cmux heads carry ~689
+# check runs, past REST_CHECK_PAGES * 100, so every lane VM's PR read refused the rollup that held all of them and
+# paged 5 check-run pages and the status from GitHub (glaeda-upstream: check-runs 401, status 144 broker reads in 2 h)
+# for a list that still came out truncated.
+ROLLUP_CHECK_PAGES = 30
 REST_RUN_PAGES = 2  # a commit's workflow-run pages (100 each) likewise: without its run a check has no workflow
 REST_STEPS_MAX = 10  # step reads (a run's job-list page or one job) one PR read over REST makes at most
 REST_JOB_PAGES = 3  # pages (100 jobs each) of one run's job list a step lookup reads before it reads the job alone
@@ -5749,7 +5758,7 @@ def rollup_head_parts(doc: object, sha: str, root: str) -> dict[str, dict] | Non
     runs = doc["check_runs"].get("check_runs")
     listed = doc["status"].get("statuses")
     if doc["check_runs"].get("total_count") != len(runs) or doc["status"].get("total_count") != len(listed) \
-            or len(runs) > REST_CHECK_PAGES * 100 or len(listed) > 100:
+            or len(runs) > ROLLUP_CHECK_PAGES * 100 or len(listed) > 100:
         return None
     if any(not isinstance(r, dict) or not isinstance(r.get("id"), int) or isinstance(r.get("id"), bool) for r in runs):
         return None
@@ -12006,15 +12015,20 @@ class Daemon:
         now = time.time()  # requests carry wall-clock times, whatever clock a tick was given
         pending, touch = 0, {}
         for path in sorted(d.glob("*.json")):
-            rid = path.stem
+            rid, req = path.stem, None
             try:
                 req = read_json(path)
                 decided = self.serve_wait(d, rid, req, now, touch)
             except OSError:  # a full disk, say: the request stays, and the next tick tries again
                 pending += 1
                 continue
-            except Exception:  # noqa: BLE001  a request that cannot be ruled on must not stop the others
-                drop_wait(rid)  # its blocker sees the FIFO gone and hands the wait back (BLOCKER)
+            except Exception as error:  # noqa: BLE001  a request that cannot be ruled on must not stop the others
+                # Handed back, not dropped: its blocker sees the FIFO gone and execs resume_wait, which finds the
+                # request and its reason and rules on the rest of the wait itself (poll_wait). Dropped here before,
+                # silently: gcp-agent-lane-2, 2026-11-28 12:16-12:29Z, glaeda#3193's shadowed feed_view raised in
+                # wait_starved's own_feed_quiet for every upstream wait 120 s old, and each one's blocker exited 3
+                # "this wait's request is gone; run the wait again" at its next look, with no row saying why.
+                hand_back_wait(d, rid, req, f"the daemon could not rule on this wait: {describe_at(error)}")
                 continue
             if decided is None:
                 pending += 1
@@ -12075,11 +12089,15 @@ class Daemon:
 
     def serve_wait(self, d: Path, rid: str, req: Any, now: float, touch: dict[str, bool]) -> bool | None:
         """One request: None while pending, else whether its blocker was woken. Raises on a bad one."""
-        if (isinstance(req, dict) and req.get("stale") is not None and waiter_alive(req.get("pid"))
-                and now <= wait_deadline(req) + WAITS_LEFTOVER):
-            return None  # handed back (below): its blocker takes it to resume_wait within WAITS_CHECK
+        if (isinstance(req, dict) and (req.get("stale") is not None or req.get("handedBack") is not None)
+                and waiter_alive(req.get("pid")) and now <= wait_deadline(req) + WAITS_LEFTOVER):
+            return None  # handed back (below, hand_back_wait): its blocker takes it to resume_wait within WAITS_CHECK
         if (not isinstance(req, dict) or not waiter_alive(req.get("pid")) or not (d / f"{rid}.fifo").exists()
                 or now > wait_deadline(req) + WAITS_LEFTOVER):
+            if isinstance(req, dict) and waiter_alive(req.get("pid")):
+                # a live blocker's request is never removed without a row saying why (WaitDropReasonTest)
+                log({"event": "wait-dropped", "rid": rid, "key": req.get("key"), "pid": req.get("pid"),
+                     "why": "no FIFO" if not (d / f"{rid}.fifo").exists() else "past its deadline"})
             drop_wait(rid)
             return False
         if req.get("code") is None:
@@ -12651,6 +12669,8 @@ class Daemon:
                 if churn_events(churn, self.now):
                     entry["churn"] = churn
             write_json(cache, entry)
+            if key.startswith("pr:") and "data" in fields:
+                change_feed_note(key, (base or {}).get("data"), entry.get("data"), self.now)  # glaeda-gh watch
         if key.startswith("pr:") and "data" in fields:
             if self.land_queue is not None:
                 if key in self.land_queue.entries and land_fingerprint(base) != land_fingerprint(entry):
@@ -14417,7 +14437,7 @@ class Daemon:
             return {}
         path = check_runs_path(root, sha)
         listed: list = []
-        for page in range(1, REST_CHECK_PAGES + 1):
+        for page in range(1, ROLLUP_CHECK_PAGES + 1):  # (the kept pages: a controller rollup's can pass REST_CHECK_PAGES)
             kept = old.get(path if page == 1 else f"{path}&page={page}")
             if not isinstance(kept, dict) or not isinstance(kept.get("doc"), dict):
                 break
@@ -14806,8 +14826,13 @@ class Daemon:
         if not runs_kept:  # read (or confirmed by a 304) now: runs_unchanged's bound counts from here
             parts[path] = {**parts[path], "at": min(self.now, self.resume_from)}
         listed = list(checks.get("check_runs") or [])
-        for page in range(2, min(REST_CHECK_PAGES, -(-(checks.get("total_count") or 0) // 100)) + 1):
-            listed += run_page(f"{path}&page={page}").get("check_runs") or []
+        pages = -(-(checks.get("total_count") or 0) // 100)
+        # kept pages past REST_CHECK_PAGES are a controller rollup's (ROLLUP_CHECK_PAGES); a GitHub read kept none
+        for page in range(2, min(ROLLUP_CHECK_PAGES if runs_kept else REST_CHECK_PAGES, pages) + 1):
+            page_path = f"{path}&page={page}"
+            if runs_kept and page > REST_CHECK_PAGES and page_path not in old:
+                break
+            listed += run_page(page_path).get("check_runs") or []
         checks = {"total_count": checks.get("total_count"), "check_runs": listed}
         statuses: list[dict] = []
         total = 0
@@ -19612,6 +19637,180 @@ def land_check_fingerprint(cache: dict | None) -> str:
     return land_fingerprint(cache)
 
 
+# The change feed (cmuxterm-hq goals/writes-over-reads.md, `glaeda-gh watch`). An agent waiting on a PR polled it:
+# a PR view every two minutes, or `status pr` again after every wake, and each read is a read call whether or not
+# anything moved (2026-11-28 10:48-12:07Z, one agent lane: 39 ticks over two PRs, 78 PR reads, 39 per landed PR,
+# for two merges glaeda-land pushed to the session anyway). The daemon already sees every change when it stores a read, so every
+# store that changes what a waiter acts on appends one line to events.jsonl, numbered by a version that only grows
+# (the Kubernetes resourceVersion shape): `watch --since V` answers the lines after V for the PRs named, and blocks
+# on the local file (no GitHub read) until there is one. Three kinds: pr_state (state, merge commit, head, draft, a
+# conflict), ci_status (the rollup, the red checks by name, how many are still running), review (reviewDecision).
+CHANGE_FEED_FILE = "events.jsonl"
+CHANGE_FEED_KEEP = 4000  # lines kept; past twice this the oldest are dropped (a --since older than the first kept says so)
+CHANGE_FEED_POLL = 1.0  # seconds between stats of the file while a watch blocks
+CHANGE_FEED_RENEW = 60.0  # a blocked watch renews its interest this often, so the daemon keeps reading what it watches
+
+
+def change_feed_path() -> Path:
+    return BASE / CHANGE_FEED_FILE
+
+
+def change_feed_view(data: Any) -> dict:
+    """What a waiter acts on in one PR entry's data, by kind; {} for no data."""
+    if not isinstance(data, dict) or not data:
+        return {}
+    checks = [c for c in data.get("checks") or [] if isinstance(c, dict)]
+    red = sorted({str(c.get("name") or "") for c in checks
+                  if str(c.get("conclusion") or "").upper() in LAND_RED_CONCLUSIONS})
+    running = sum(1 for c in checks if str(c.get("status") or "").upper() != "COMPLETED")
+    merge = data.get("mergeCommit") if isinstance(data.get("mergeCommit"), dict) else {}
+    return {"pr_state": {"state": data.get("state"), "merged": bool(data.get("merged")),
+                         "mergeCommit": merge.get("oid"), "head": data.get("headRefOid"),
+                         "draft": bool(data.get("isDraft")), "conflicting": data.get("mergeable") == "CONFLICTING"},
+            "ci_status": {"state": data.get("checkState"), "red": red, "running": running, "total": len(checks)},
+            "review": {"decision": data.get("reviewDecision")}}
+
+
+def change_feed_changes(old: Any, new: Any) -> list:
+    """(kind, was, now) for each kind whose view moved between two entries' data; nothing when NEW has no data."""
+    was, now = change_feed_view(old), change_feed_view(new)
+    if not now:
+        return []
+    return [(kind, was.get(kind) or {}, view) for kind, view in now.items() if was.get(kind) != view]
+
+
+def change_feed_version(path: Path | None = None) -> int:
+    """The newest version written (0 for none): the last line's v."""
+    path = path or change_feed_path()
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 65536))
+            lines = handle.read().splitlines()
+    except OSError:
+        return 0
+    for line in reversed(lines):
+        try:
+            v = json.loads(line).get("v")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(v, int):
+            return v
+    return 0
+
+
+def change_feed_note(key: str, old: Any, new: Any, at: float) -> int:
+    """Append one line per moved kind for KEY's store; the version of the last line written, else 0. Never raises:
+    the feed is a view of the store, and a full disk under it must not fail the store."""
+    changes = change_feed_changes(old, new)
+    if not changes:
+        return 0
+    path = change_feed_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with bounded_lock(path.with_name(CHANGE_FEED_FILE + ".lock")) as held:
+            if not held:
+                return 0
+            v = change_feed_version(path)
+            lines = []
+            for kind, was, now in changes:
+                v += 1
+                lines.append(json.dumps({"v": v, "at": at, "key": key, "kind": kind, "was": was, "now": now},
+                                        sort_keys=True))
+            with path.open("a") as handle:
+                handle.write("\n".join(lines) + "\n")
+            if path.stat().st_size > CHANGE_FEED_KEEP * 2 * 300:
+                kept = path.read_text().splitlines()
+                if len(kept) > CHANGE_FEED_KEEP * 2:
+                    stable_replace(path, ("\n".join(kept[-CHANGE_FEED_KEEP:]) + "\n").encode())
+            return v
+    except OSError:
+        return 0
+
+
+def change_feed_read(since: int, keys: set | None, path: Path | None = None) -> tuple:
+    """(events after SINCE for KEYS (all when None), the newest version, whether SINCE predates the kept lines)."""
+    path = path or change_feed_path()
+    try:
+        text = path.read_text()
+    except OSError:
+        return [], 0, False
+    out, first, newest = [], None, 0
+    for line in text.splitlines():
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        v = doc.get("v") if isinstance(doc, dict) else None
+        if not isinstance(v, int):
+            continue
+        first = v if first is None else first
+        newest = max(newest, v)
+        if v > since and (keys is None or doc.get("key") in keys):
+            out.append(doc)
+    return out, newest, first is not None and since > 0 and since + 1 < first
+
+
+def change_feed_line(doc: dict) -> str:
+    was = doc.get("was") or {}
+    moved = [f"{k} {was.get(k)!r}->{v!r}" for k, v in sorted((doc.get("now") or {}).items()) if was.get(k) != v]
+    return f"v={doc['v']} {doc['key']} {doc['kind']}: " + ", ".join(moved)
+
+
+def cmd_watch(targets: list, since: int | None, timeout: float, as_json: bool) -> int:
+    """`watch` with no --since lists: the current version and each PR's view from the cache. With --since V it
+    answers the events after V for those PRs, blocking (on the local file, renewing interest) until there is one or
+    TIMEOUT passes with none (EXIT_TIMEOUT). Either way it ends naming the version to pass as the next --since."""
+    keys = {parse_key("pr", t) for t in targets} or None
+    for key in sorted(keys or ()):
+        register(key)
+    if since is None:
+        version = change_feed_version()
+        views = {key: change_feed_view((read_cache(key) or {}).get("data")) for key in sorted(keys or ())}
+        if as_json:
+            print(json.dumps({"version": version, "prs": views}, sort_keys=True))
+        else:
+            for key, view in views.items():
+                print(f"{key}: " + ("; ".join(f"{kind} {view[kind]}" for kind in view) if view else "not read yet"))
+            print(f"version {version} (next: glaeda-gh watch {' '.join(targets)} --since {version})")
+        return EXIT_OK
+    began = renewed = time.monotonic()
+    stamp: Any = ()
+    while True:
+        try:
+            st = change_feed_path().stat()
+            seen = (st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            seen = None
+        if seen != stamp:
+            stamp = seen
+            events, _newest, gap = change_feed_read(since, keys)
+            if events or gap:
+                version = max([since] + [e["v"] for e in events])
+                if as_json:
+                    print(json.dumps({"version": version, "events": events, "gap": gap}, sort_keys=True))
+                else:
+                    if gap:
+                        print(f"glaeda-gh: --since {since} is older than the kept feed: list again with no --since")
+                    for doc in events:
+                        print(change_feed_line(doc))
+                    print(f"version {version}")
+                return EXIT_OK
+        left = timeout - (time.monotonic() - began)
+        if left <= 0:
+            if as_json:
+                print(json.dumps({"version": since, "events": [], "gap": False, "ended_by": "timeout"}))
+            else:
+                print(f"no change in {timeout:g} s; version {since}")
+            return EXIT_TIMEOUT
+        if time.monotonic() - renewed >= CHANGE_FEED_RENEW:
+            for key in sorted(keys or ()):
+                register(key)
+            renewed = time.monotonic()
+        time.sleep(min(CHANGE_FEED_POLL, left))
+
+
 def land_wait_shape(cache: dict | None, head: str) -> tuple[str, int]:
     """What a wait on the checks at HEAD waits for, as its stuck bound keys progress (LAND_WAIT_STUCK's comment): a
     fingerprint of the checks CACHE shows unfinished at HEAD, by name and status, and how many checks its read held.
@@ -21809,7 +22008,8 @@ class LandQueue:
             # LAND_FORWARD_QUIET_HELD's comment: the far queue holds it open and tells its outcome itself
             if not e.get("forwardQuietHeld"):
                 e["forwardQuietHeld"] = {"at": self.now, "since": since, "to": to}
-                self.history(e, "forward_quiet_held", to=to, waited=round(self.now - since))
+                self.history(e, "forward_quiet_held", to=to, waited=round(self.now - since),
+                             held=land_far_hold_words(e.get("forwardHeld") or {}, to))
                 self.save(e)
                 log({"event": "land-forward-quiet-held", "key": key, "to": to, "waited": round(self.now - since),
                      "held": (e.get("forwardHeld") or {}).get("state")})
@@ -21926,7 +22126,7 @@ class LandQueue:
             return
         if st in LAND_FORWARD_OPEN and st != "requested":
             e.update(state=LAND_FORWARDED, stop=None, forwardFirst=self.now,
-                     forwardHeld={"at": float(answer.get("at") or self.now), "state": st})
+                     forwardHeld=land_far_hold(answer, row, st, self.now))
             self.history(e, "forward_far_rearmed", to=host, far=st)
             log({"event": "land-forward-far-rearmed", "key": e["key"], "to": host, "far": st})
             self.save(e)
@@ -22411,7 +22611,7 @@ class LandQueue:
         if st == "queued" and self.forward_stalled(e, row or {}, host, since, executor):
             return True
         if st in LAND_FORWARD_OPEN:
-            e["forwardHeld"] = {"at": float(answer.get("at") or self.now), "state": st}
+            e["forwardHeld"] = land_far_hold(answer, row, st, self.now)
             e.pop("forwardMissing", None)
             self.save(e)
             return True
@@ -30598,6 +30798,11 @@ def land_line(e: dict, now: float, latch: Any = LAND_LATCH_READ, queue: dict | N
         bits.append(f"handed to {e.get('forwardedTo') or 'another host'} {max(0.0, now - float(fb['at'])) / 3600:.1f} h ago"
                     + (f", held {far} there" if far else "")
                     + (f"; {'stops' if taken else 'taken back'} {utc_when(due, now)}"))
+    if e["state"] == LAND_FORWARDED and isinstance(e.get("forwardHeld"), dict):
+        # why the far queue holds it (land_far_hold): its refusal code, or mergeable and not yet taken. Before, only
+        # "waiting": lw#14525 sat 31 min forwarded while already mergeable, then passed land-judge here and merged by
+        # hand (2026-11-28), and nothing on either host said what cmux-cp-1 was waiting on.
+        bits.append(land_far_hold_words(e["forwardHeld"], str(e.get("forwardedTo") or "the far host")))
     if _finite(back.get("at")) and e["state"] != "stopped":
         bits.append(f"taken back from {back.get('from')} {utc_when(float(back['at']), now)} after "
                     f"{float(back.get('held') or 0) / 3600:.1f} h held {back.get('far') or 'open'} there")
@@ -31807,6 +32012,41 @@ def land_serve_one(req: Any) -> tuple[str | None, str]:
 LAND_OUTCOMES_MAX = 500  # keys per `land serve` outcomes request (forward_ask sends one per far host per pass)
 
 
+def land_outcome_judged(e: dict) -> dict | None:
+    """An open row's last land_judge verdict, the reason a forwarding host's hold reads (land_far_hold): its refusal
+    code, the step it named, whether it named a merge (mergeable, not yet taken), the merge train's status, when."""
+    x = e.get("explain") if isinstance(e.get("explain"), dict) else None
+    if not x or e.get("state") in ("merged", "stopped", "cancelled"):
+        return None
+    act = x.get("action") if isinstance(x.get("action"), dict) else {}
+    train = str(act.get("train") or "") or ("board" if act.get("board_train") else "")
+    return {"code": str(x.get("code") or ""), "step": str(act.get("kind") or ""), "ok": bool(x.get("ok")),
+            "head": str(x.get("head") or "")[:12], "train": train, "at": float(x.get("at") or 0)}
+
+
+def land_far_hold(answer: dict, row: dict | None, st: str, now: float) -> dict:
+    """A forwardHeld record: the far host's answer holding a forwarded row open, with that row's last verdict
+    (land_outcome_judged) as its reason. An older far host sends none: code "" and said so (land_far_hold_words)."""
+    j = (row or {}).get("judged") if isinstance((row or {}).get("judged"), dict) else {}
+    return {"at": float(answer.get("at") or now), "state": st, "code": str(j.get("code") or ""),
+            "step": str(j.get("step") or ""), "mergeable": bool(j.get("ok")) and j.get("step") == "merge",
+            "train": str(j.get("train") or ""), "judged": bool(j)}
+
+
+def land_far_hold_words(held: dict, host: str) -> str:
+    """What a forwarded row's far hold says in `land status`: "held at HOST: CODE" (its step, and the merge train's
+    status when one holds it), "mergeable at HOST, not yet taken", or why there is no reason to say."""
+    if held.get("mergeable"):
+        return f"mergeable at {host}, not yet taken"
+    if held.get("code"):
+        step = f" (step {held['step']}" + (f", merge train {held['train']}" if held.get("train") else "") + ")" \
+            if held.get("step") else ""
+        return f"held at {host}: {held['code']}{step}"
+    if held.get("judged") is False and "judged" in held:
+        return f"held at {host}: {held.get('state') or 'open'}, not yet judged there"
+    return f"held at {host}: {held.get('state') or 'open'} (its release sends no verdict)"
+
+
 def land_outcome_row(e: Any) -> dict | None:
     """The part of a land row a forwarding host needs to end its own: state, stop, merge commit, when."""
     if not isinstance(e, dict) or e.get("state") not in LAND_STATES:
@@ -31814,7 +32054,7 @@ def land_outcome_row(e: Any) -> dict | None:
     stop = e.get("stop") if isinstance(e.get("stop"), dict) else {}
     return {"state": e["state"], "updated": float(e.get("updated") or 0), "created": float(e.get("created") or 0),
             "mergeSha": str(e.get("mergeSha") or ""), "requestId": str(e.get("requestId") or ""),
-            "forwardedTo": str(e.get("forwardedTo") or ""),
+            "forwardedTo": str(e.get("forwardedTo") or ""), "judged": land_outcome_judged(e),
             "stop": {"code": str(stop.get("code") or ""), "reason": land_trim(str(stop.get("reason") or ""), 300),
                      "next": land_trim(str(stop.get("next") or ""), 200)} if stop else None}
 
@@ -37304,6 +37544,10 @@ def block(rid: str, left: float, req: dict | None = None) -> None:
     sys.stderr.flush()
     # BLOCKER reads these from its environment: os.environ, which execv hands on (the process is replaced)
     os.environ.pop("GLAEDA_WAIT_PROGRESS", None)
+    os.environ.pop(WAIT_CARRIED_ENV, None)
+    carried = carried_wait_text(req)
+    if carried is not None:
+        os.environ[WAIT_CARRIED_ENV] = carried  # what resume_wait rules on if the request file is gone
     if req is not None:
         began, timeout = float(req["began"]), float(req["timeout"])
         # LEFT runs to the no-change deadline as it stands now (wait_deadline); a change the daemon sees moves it,
@@ -37316,6 +37560,33 @@ def block(rid: str, left: float, req: dict | None = None) -> None:
     os.execv(BASH, [BASH, "-c", BLOCKER, "glaeda-gh-wait", os.fspath(d / f"{rid}.fifo"), os.fspath(d / f"{rid}.out"),
                     str(max(1, int(left + 0.999))), os.fspath(d / ".served"), str(WAITS_CHECK),
                     *self_argv(), "wait-resume", rid])
+
+
+# The blocker's own copy of its request, in its environment (block): bash's exec hands it to wait-resume. A request
+# file removed under a live blocker -- by a daemon that raised on it, a sweep, a person -- left resume_wait nothing
+# to rule on, so a wait with most of its time left exited 3 "run the wait again" (gcp-agent-lane-2, 2026-11-28).
+WAIT_CARRIED_ENV = "GLAEDA_WAIT_REQUEST"
+WAIT_CARRIED_MAX = 64 * 1024  # under Linux's MAX_ARG_STRLEN (128 KiB) for one environment string
+
+
+def carried_wait_text(req: dict | None) -> str | None:
+    """REQ as the blocker carries it: whole, without the daemon's bookkeeping, and short enough for one environment
+    string (the changes it saw are left out first; its deadline then counts from the last one it kept)."""
+    if not wait_request_whole(req):
+        return None
+    keep = {k: v for k, v in req.items() if k not in ("progress", "stale", "handedBack", "code", "touched")}
+    text = json.dumps(keep, sort_keys=True)
+    if len(text) > WAIT_CARRIED_MAX and isinstance(keep.get("moved"), dict):
+        keep["moved"] = {k: v for k, v in keep["moved"].items() if k != "facts"}
+        text = json.dumps(keep, sort_keys=True)
+    return text if len(text) <= WAIT_CARRIED_MAX else None
+
+
+def carried_wait() -> dict | None:
+    with contextlib.suppress(ValueError, TypeError):
+        req = json.loads(os.environ.get(WAIT_CARRIED_ENV) or "null")
+        return req if wait_request_whole(req) else None
+    return None
 
 
 def resume_wait(rid: str) -> int:
@@ -37333,16 +37604,31 @@ def resume_wait(rid: str) -> int:
         drop_wait(rid)
         return code
     req = read_json(d / f"{rid}.json")
-    if not isinstance(req, dict) or not all(k in req for k in ("key", "kind", "began", "timeout", "until", "grace")):
+    if not wait_request_whole(req):
         drop_wait(rid)
-        say_waiting("glaeda-gh: this wait's request is gone; run the wait again")
-        say_waiting("next: glaeda-gh wait --help")
-        return EXIT_DOWN
+        req = carried_wait()
+        if req is None:  # a blocker from before WAIT_CARRIED_ENV, or a request too large to carry
+            say_waiting("glaeda-gh: this wait's request is gone; run the wait again")
+            say_waiting("next: glaeda-gh wait --help")
+            return EXIT_DOWN
+        # Not blocked on the daemon again: whatever removed the request may remove the next one. This process rules
+        # on the rest of the wait itself, from when it began; the daemon's log says why (a wait-dropped row).
+        say_waiting(f"glaeda-gh: the daemon no longer holds this wait's request; ruling on {key_name(req['key'])} "
+                    "here for the rest of the wait (if the daemon removed it, its log's wait-dropped row says why)")
+        return poll_wait_said(req)
+    if req.get("handedBack") is not None:
+        say_waiting(f"glaeda-gh: {req['handedBack']}; ruling on {key_name(req['key'])} here for the rest of the wait")
     left = wait_deadline(req) - time.time()  # moved by every change the daemon saw (wait_progress_mark)
-    if left > 0 and serving_waits() and req.get("stale") is None:  # (a stale one was handed back on purpose)
+    if left > 0 and serving_waits() and req.get("stale") is None and req.get("handedBack") is None:
+        # (a stale or handed-back one was handed back on purpose)
         register(req["key"], bool(req.get("jobs")), waited=True, began=float(req["began"]))
         block(rid, left, req)
     drop_wait(rid)
+    return poll_wait_said(req)
+
+
+def poll_wait_said(req: dict) -> int:
+    """poll_wait for a wait handed back to Python, saying a refusal in --json's form when the request asked for it."""
     try:
         return poll_wait(req)
     except WatchError as error:
@@ -37378,6 +37664,37 @@ def wake_waiter(fifo: Path, code: int) -> bool:
         return False
     finally:
         os.close(fd)
+
+
+WAIT_REQUEST_KEYS = ("key", "kind", "began", "timeout", "until", "grace")  # what resume_wait needs to rule on a wait
+
+
+def wait_request_whole(req: Any) -> bool:
+    return isinstance(req, dict) and all(k in req for k in WAIT_REQUEST_KEYS)
+
+
+def hand_back_wait(d: Path, rid: str, req: Any, why: str) -> None:
+    """The daemon will not rule on request RID (it raised on it): hand it back to its blocker, with WHY, instead of
+    dropping it. The request stays with "handedBack" set and the FIFO goes, so the blocker execs resume_wait within
+    WAITS_CHECK, which says WHY and rules on the rest of the wait itself (poll_wait). A request nobody can rule on (not
+    whole, or its blocker gone) is dropped -- and every live blocker's request removed here leaves a log row."""
+    try:
+        alive = isinstance(req, dict) and waiter_alive(req.get("pid"))
+    except Exception:  # noqa: BLE001  what raised may be this check itself: the request is kept for its blocker
+        alive = isinstance(req, dict)
+    row = {"rid": rid, "key": req.get("key") if isinstance(req, dict) else None, "why": why}
+    if alive and wait_request_whole(req):
+        try:
+            write_json(d / f"{rid}.json", {**req, "handedBack": why})
+        except Exception as error:  # noqa: BLE001  the blocker still carries its request (GLAEDA_WAIT_REQUEST)
+            row["why"] = f"{why}; and the hand-back could not be written: {describe(error)}"
+        else:
+            with contextlib.suppress(OSError):
+                (d / f"{rid}.fifo").unlink()
+            log({"event": "wait-handed-back", **row})
+            return
+    log({"event": "wait-dropped", **row, "whole": wait_request_whole(req), "alive": alive})
+    drop_wait(rid)
 
 
 def drop_wait(rid: str) -> None:
@@ -46174,6 +46491,13 @@ def parser() -> argparse.ArgumentParser:
     ld.add_argument("--max", dest="max_wait", type=seconds, default=None, metavar="S",
                     help=f"with --wait: the hard ceiling from the start (default {WAIT_MAX_TIMES}x --wait)")
     ld.add_argument("--json", action="store_true")
+    wa = sub.add_parser("watch", help="the change feed: PR state, CI and review changes after a version, written "
+                        "by the daemon's own stores, instead of polling a PR")
+    wa.add_argument("targets", nargs="*", metavar="TARGET", help="PRs (OWNER/REPO#N, a URL, a bare N); none: all")
+    wa.add_argument("--since", type=int, default=None, metavar="V",
+                    help="the events after version V (block until one); omitted: the current version and views")
+    wa.add_argument("--timeout", "--wait", dest="timeout", type=seconds, default=1800.0, help="with --since: give up after S with no event")
+    wa.add_argument("--json", action="store_true")
     r = sub.add_parser("restart", help="restart a down or hung daemon once, however many sessions ask at the same time")
     r.add_argument("--force", action="store_true", help="restart even if it looks healthy or was just restarted")
     return p
@@ -47201,6 +47525,8 @@ def main(argv: list[str] | None = None) -> int:
                               fields=parse_fields(args.field))
         if args.command == "runners":
             return cmd_runners(args.scope, args.label, args.json)
+        if args.command == "watch":
+            return cmd_watch(args.targets, args.since, args.timeout, args.json)
         if args.command == "restart":
             return cmd_restart(args.force)
         if args.command == "land":
