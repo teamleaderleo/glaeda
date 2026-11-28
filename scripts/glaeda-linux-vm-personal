@@ -55,7 +55,7 @@ _LOADER = importlib.machinery.SourceFileLoader("glaeda_linux_vm_base", str(REPO 
 _SPEC = importlib.util.spec_from_loader(_LOADER.name, _LOADER)
 assert _SPEC
 base = importlib.util.module_from_spec(_SPEC)
-sys.modules.setdefault(_LOADER.name, base)
+sys.modules[_LOADER.name] = base
 _LOADER.exec_module(base)
 Refused, Failed, tail, now = base.Refused, base.Failed, base.tail, base.now
 
