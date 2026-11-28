@@ -397,9 +397,11 @@ _EVICT_RANK = 1  # 0: this run is one the floor needs (floor_evict_wait_until), 
 _EVICT_HALTS = 0  # the yield check's calls while holding: the first (before the first deletion) never yields
 _MEASURE_BUDGET_REACHED = False
 _REFRESH_PROGRESS_KNOWN: dict[str, int] | None = None
-# A timed-out walk is left unsized and protected.  Do not relaunch the same
-# pathological walk on every scheduled pass; the next pass after the cooldown
-# retries it with fresh evidence.
+# A timed-out walk is left unsized and is not relaunched on every scheduled pass; the next pass after the cooldown
+# retries it with fresh evidence.  Unsized is not "skip": a candidate whose walk timed out (or is on that cooldown)
+# is still judged by age, ownership and every hold below, with its size unknown (size_unknown_bytes).  Under load 50-75
+# on a freestyle slot (fs-agent-lane-12, forum/1097, 2026-11-28) every candidate's 30 s walk timed out, every one was
+# dropped before judging, and the 15 min pressure pass freed 0 bytes at 97% full.
 TIMEOUT_COOLDOWN_S = 30 * 60
 TIMEOUT_STATE = HOME / ".cache/glaeda-disk/timeout-paths.json"
 _TIMED_OUT_PATHS: dict[str, float] = {}
@@ -6717,6 +6719,8 @@ class Item:
     # Every item that stays says why (hold_record): what holds it, its last use, its family's window and whether it is
     # stale (idle past that window), so a dry run's "blocked" total is a list of reasons, never a bare verdict
     hold: dict[str, Any] | None = None
+    # its du walk timed out (size_timed_out): `bytes` is the family floor, a lower bound, never a measurement
+    bytes_unknown: bool = False
 
 
 @dataclass
@@ -6900,6 +6904,28 @@ def _measurement_path_allowed(path: Path) -> bool:
     # stat module does not define it on every SDK, so probe the platform value when present.
     dataless = getattr(stat, "UF_DATALESS", 0)
     return not bool(getattr(st, "st_flags", 0) & dataless)
+
+
+SIZE_UNKNOWN_REASON = (f"size unknown: its du walk timed out ({DU_TIMEOUT_S}s) or is on its {TIMEOUT_COOLDOWN_S // 60} min "
+                       "retry cooldown; judged by age and holds, counted at its family floor")
+
+
+def size_unknown_bytes(floor: int) -> int:
+    """The bytes a candidate with an unknown size counts as: its family floor (a walk that outran DU_TIMEOUT_S is
+    not a small tree), at least one byte, so it orders after measured candidates of its tier and never reads as 0."""
+    return max(1, int(floor))
+
+
+def size_timed_out(fam: Family, path: Path) -> bool:
+    """A candidate whose size is unknown because its walk timed out, not because it was never walked (a spent
+    budget) or is not measurable: it is still judged (_survey).  Only a tree on its family root's filesystem: du
+    is -x, so a timeout on another mount (a hung remote filesystem) stays unsized and is not deleted through."""
+    try:
+        if not os.path.lexists(path) or not _measurement_on_timeout_cooldown(path):
+            return False
+        return os.lstat(path).st_dev == os.stat(fam.root).st_dev
+    except OSError:
+        return False
 
 
 def _measurement_on_timeout_cooldown(path: Path) -> bool:
@@ -13501,9 +13527,11 @@ def _survey(families, idle_hours, min_bytes, known, evidence, defer_bulk=False,
     global _REFRESH_PROGRESS_KNOWN
     if _REFRESH_PROGRESS_KNOWN is not None:
         _REFRESH_PROGRESS_KNOWN = dict(known)
-    work = [(fam, path) for fam, path in work if str(path) in known]
-    sizes = [known[str(path)] for _, path in work]
+    unknown = {str(path) for fam, path in work if str(path) not in known and size_timed_out(fam, path)}
+    work = [(fam, path) for fam, path in work if str(path) in known or str(path) in unknown]
     floors = [min_bytes if fam.min_bytes is None else fam.min_bytes for fam, _ in work]
+    sizes = [known[str(path)] if str(path) not in unknown else size_unknown_bytes(floor)
+             for (_, path), floor in zip(work, floors)]
     judge_deadline = deadline if judge_deadline is None else judge_deadline
     if judge_deadline is None:
         idles: list[float | None] = [(now - item_mtime(fam, path)) / 3600
@@ -13698,8 +13726,10 @@ def _survey(families, idle_hours, min_bytes, known, evidence, defer_bulk=False,
             reasons.append(f"a checkout of build-worker step {steps}, which ended (its step directory is gone)")
         if policy_note:
             reasons.append(policy_note)
+        if sp in unknown:
+            reasons.append(SIZE_UNKNOWN_REASON)
         fields = (fam.id, sp, size, round(idle, 1), verdict, reasons, jobs,
-                  platform_label(fam), hold_record(fam, verdict, reasons, idle, window, due))
+                  platform_label(fam), hold_record(fam, verdict, reasons, idle, window, due), sp in unknown)
         items.append(WebUpdateArchiveItem(*fields, identity=web_archives[path])
                      if fam.id == WEB_UPDATE_ARCHIVES else Item(*fields))
     items.sort(key=lambda i: i.bytes, reverse=True)
@@ -17025,7 +17055,7 @@ def apply(items: list[Item], families: dict[str, Family], receipt: Path,
             outcome = "blocked:uncommitted" if dirty else "blocked:mount" if mounted else "blocked:bundle-failed"
             i.reasons.append(bundled[0])
             if not dirty and not mounted:
-                remember_bundle_failure(i.path, item_mtime(fam, p), bundled[0], i.bytes)
+                remember_bundle_failure(i.path, item_mtime(fam, p), bundled[0], None if i.bytes_unknown else i.bytes)
                 RUN.setdefault("bundle_failed", []).append(i.path)
                 print(f"glaeda-disk: ALERT: kept {i.path}: bundling its unpushed git work failed: {bundled[0]}",
                       file=sys.stderr)

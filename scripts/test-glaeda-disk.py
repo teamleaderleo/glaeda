@@ -419,6 +419,59 @@ class GlaedaDiskTest(unittest.TestCase):
         finally:
             gd.HOME = saved_home
 
+    def _sleeping_du(self) -> None:
+        """A real `du` on PATH that outlives a 1 s DU_TIMEOUT_S, as every walk did at load 50-75 (forum/1097)."""
+        bindir = self.root.parent / f"{self.root.name}-bin"
+        bindir.mkdir()
+        self.addCleanup(shutil.rmtree, bindir, True)
+        (bindir / "du").write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+        (bindir / "du").chmod(0o755)
+        saved_state, saved_paths = gd.TIMEOUT_STATE, dict(gd._TIMED_OUT_PATHS)
+        gd.TIMEOUT_STATE = self.root.parent / f"{self.root.name}-timeouts.json"
+        gd._TIMED_OUT_PATHS.clear()
+        self.addCleanup(lambda: (gd.TIMEOUT_STATE.unlink(missing_ok=True), setattr(gd, "TIMEOUT_STATE", saved_state),
+                                  gd._TIMED_OUT_PATHS.clear(), gd._TIMED_OUT_PATHS.update(saved_paths)))
+        for patch in (mock.patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ.get('PATH', '')}"}),
+                      mock.patch.object(gd, "DU_TIMEOUT_S", 1),
+                      mock.patch.object(gd, "eviction_activity", return_value=None)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_timed_out_walk_is_judged_with_its_size_unknown_and_freed(self) -> None:
+        """A du that times out leaves the size unknown, not the candidate skipped: an idle tree is still reclaimable,
+        and an apply deletes it (bytes freed), where it used to be dropped before judging and the pass freed 0."""
+        old, recent = make(self.root / "old", mib=4), make(self.root / "recent", mib=4, age_hours=0)
+        self._sleeping_du()
+        items = {Path(i.path).name: i for i in gd.survey([self.fam], 24, 1 << 20)}
+        self.assertEqual({k: v.verdict for k, v in items.items()}, {"old": "reclaimable", "recent": "recent"})
+        self.assertTrue(items["old"].bytes_unknown)
+        self.assertEqual(items["old"].bytes, 1 << 20)  # the floor, a lower bound
+        self.assertIn(gd.SIZE_UNKNOWN_REASON, items["old"].reasons)
+        receipt = self.root.parent / f"{self.root.name}-receipt.jsonl"
+        self.addCleanup(lambda: receipt.unlink(missing_ok=True))
+        released = gd.apply([items["old"]], {self.fam.id: self.fam}, receipt, None, 24)
+        self.assertFalse(old.exists())
+        self.assertTrue(recent.exists())
+        self.assertGreater(released, 0)
+        # its cooldown re-walks nothing, and the next pass still judges the tree
+        with mock.patch.object(gd, "_du_output") as du:
+            again = gd.survey([self.fam], 24, 0)
+        du.assert_not_called()
+        self.assertEqual([(Path(i.path).name, i.verdict, i.bytes_unknown) for i in again], [("recent", "recent", True)])
+
+    def test_an_unwalked_or_failed_size_still_stays_out(self) -> None:
+        """Only a timeout makes a size unknown: a walk that failed or never ran (a spent budget) keeps the candidate
+        unsized and unjudged, and a timed-out tree on another filesystem than its family root stays out too."""
+        old = make(self.root / "old")
+        with mock.patch.object(gd, "du_bytes", return_value=None):
+            self.assertEqual(gd.survey([self.fam], 24, 0), [])
+        self._sleeping_du()
+        real_stat, st = os.stat, os.stat(self.root)
+        moved = os.stat_result((st.st_mode, st.st_ino, st.st_dev + 1, *tuple(st)[3:]))  # the root on another device
+        with mock.patch.object(gd.os, "stat", side_effect=lambda p, *a, **k: moved if Path(p) == self.root
+                               else real_stat(p, *a, **k)):
+            self.assertEqual(gd.survey([self.fam], 24, 0), [])
+
     def test_timed_out_bulk_walk_does_not_cache_zero_sizes(self) -> None:
         self.fam = gd.Family("user-tmp", self.root, True, "scratch", bulk_sizes=True)
         make(self.root / "a", mib=2)
