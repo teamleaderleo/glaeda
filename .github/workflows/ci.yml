@@ -75,7 +75,7 @@ jobs:
         id: scope
         env:
           EVENT: ${{ github.event_name }}
-          FULL: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || ((contains(github.event.pull_request.labels.*.name, 'ready-to-land') || contains(github.event.pull_request.labels.*.name, 'full-ci')) && ((github.event.action == 'labeled' && (github.event.label.name == 'ready-to-land' || github.event.label.name == 'full-ci')) || (github.event.action != 'labeled' && vars.CI_LAND_TIER_AT_ASK == '0')))) }}
+          FULL: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || ((contains(github.event.pull_request.labels.*.name, 'ready-to-land') || contains(github.event.pull_request.labels.*.name, 'full-ci')) && ((github.event.action == 'labeled' && (github.event.label.name == 'ready-to-land' || github.event.label.name == 'full-ci')) || (github.event.action != 'labeled' && format('{0}', vars.CI_LAND_TIER_AT_ASK) == '0')))) }}
         run: |
           if test "$EVENT" != pull_request; then
             printf 'rust=true\ngo=true\nfleet_cas=false\ncode=true\nrunner=true\ngh=true\nfull=true\n' >> "$GITHUB_OUTPUT"
@@ -177,7 +177,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.event.pull_request.head.sha }}
-          FULL: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || ((contains(github.event.pull_request.labels.*.name, 'ready-to-land') || contains(github.event.pull_request.labels.*.name, 'full-ci')) && ((github.event.action == 'labeled' && (github.event.label.name == 'ready-to-land' || github.event.label.name == 'full-ci')) || (github.event.action != 'labeled' && vars.CI_LAND_TIER_AT_ASK == '0')))) }}
+          FULL: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || ((contains(github.event.pull_request.labels.*.name, 'ready-to-land') || contains(github.event.pull_request.labels.*.name, 'full-ci')) && ((github.event.action == 'labeled' && (github.event.label.name == 'ready-to-land' || github.event.label.name == 'full-ci')) || (github.event.action != 'labeled' && format('{0}', vars.CI_LAND_TIER_AT_ASK) == '0')))) }}
         run: |
           set -euo pipefail
           if [ "$FULL" = "true" ]; then
