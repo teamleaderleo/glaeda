@@ -12,6 +12,7 @@ import errno
 import fcntl
 import importlib.machinery
 import importlib.util
+import inspect
 import io
 import hashlib
 import json
@@ -5833,8 +5834,8 @@ class BalanceTest(Base):
         self.gh.protected = ["ci-status", "lint"]
         before = self.gh.rest_remaining
         self.daemon.tick(NOW + gg.CYCLE + gg.IDLE_BACKOFF_MAX)  # the PRs' next read (idle backoff), past the TTL
-        for path in shared:
-            self.assertEqual(asked().count(path), 2, path)
+        for path in shared:  # the workflow list is kept REST_WORKFLOWS_TTL: every run's workflow_id is in it
+            self.assertEqual(asked().count(path), 1 if path.startswith("actions/workflows") else 2, path)
         self.assertEqual(before - self.gh.rest_remaining, 1)  # the branch's 200; the rest answered 304
         for n in range(1, 6):
             self.assertEqual(gg.read_cache(f"pr:o/r#{n}")["data"]["requiredMissing"], ["ci-status", "lint"], n)
@@ -13916,6 +13917,116 @@ class WaitLandEndedTest(WaitPrNotMergedTest):
             self.assertIn("PR still OPEN, not merged", text, until)
 
 
+class WaitRequestKeptTest(Base):
+    """gcp-agent-lane-2, 2026-11-28 12:18Z and 12:23Z: `glaeda-gh wait pr manaflow-ai/cmux#64582 --sha SHA --until done`
+    said one "still waiting ... 120s" line, then "this wait's request is gone; run the wait again" and exited 3, an
+    hour's wait with 57 minutes left. The daemon (glaeda#3193) raised in serve_wait on every upstream wait 120 s old --
+    a second `def feed_view` shadowed the one wait_starved's own_feed_quiet called -- and serve_waits' except arm
+    dropped the request with no row saying why. Class detectors, not that case: whatever removes a live waiter's
+    request, the wait carries on while time remains (test_a_wait_whose_request_is_removed_carries_on); and whatever
+    serve_wait calls that raises, the daemon keeps the request or records why it removed it
+    (test_no_callee_of_serve_wait_drops_a_live_request_silently)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        gg.BASE.mkdir(parents=True)
+        self.lock = open(gg.BASE / "daemon.lock", "a+")
+        fcntl.flock(self.lock, fcntl.LOCK_EX)  # stands in for a running daemon
+        self.addCleanup(self.lock.close)
+        gg.write_json(gg.BASE / "daemon.json", {"at": time.time(), "heartbeat": 30, "waits": gg.WAITS_CONTRACT})
+
+    def put(self, key: str, data: dict | None, at: float | None = None) -> None:
+        at = time.time() if at is None else at
+        gg.write_json(gg.cache_dir() / gg.file_name(key), {"key": key, "fetchedAt": at, "dataAt": at if data else None,
+                                                          "data": data, "error": None})
+
+    def live_request(self, number: int, began: float) -> tuple[str, int]:
+        rid = gg.write_wait_request("pr", f"o/r#{number}", "merged", 3600, False, False, None, True, gg.RESCUE_GRACE,
+                                    os.getpid(), began=began)
+        reader = os.open(gg.waits_dir() / f"{rid}.fifo", os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        return rid, reader
+
+    def test_a_wait_whose_request_is_removed_carries_on(self) -> None:
+        rid, _ = self.live_request(11, began=time.time() - 180)
+        req = gg.read_json(gg.waits_dir() / f"{rid}.json")
+        handed: dict[str, str] = {}
+
+        class Execed(Exception):
+            pass
+
+        def execv(path: str, argv: list[str]) -> None:  # the blocker: what bash's exec hands wait-resume
+            handed.update(os.environ)
+            raise Execed
+
+        with mock.patch.object(gg.os, "execv", side_effect=execv), mock.patch.dict(os.environ), \
+                contextlib.suppress(Execed), contextlib.redirect_stderr(io.StringIO()):
+            gg.block(rid, gg.wait_deadline(req) - time.time(), req)
+        self.assertTrue(handed, "block did not exec the blocker")
+        gg.drop_wait(rid)  # removed under the live blocker: a daemon that raised on it, a sweep, a person
+
+        self.gh.prs[("o", "r", 11)] = pr_node(11, state="MERGED", rollup="SUCCESS", checks=[check_run("a")])
+        real = gg.Daemon
+        direct = lambda **kw: real(transport=self.gh, token=lambda: TOKEN, controller=None, upstream=None)  # noqa: E731
+        said, out = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, handed, clear=True), mock.patch.object(gg, "Daemon", side_effect=direct), \
+                mock.patch.object(gg, "block") as block, self.diagnostics_in(said), contextlib.redirect_stdout(out):
+            code = gg.resume_wait(rid)
+        block.assert_not_called()
+        self.assertNotIn("request is gone", said.getvalue())
+        self.assertEqual(code, gg.EXIT_OK, "a wait with 57 minutes left exited on its request being removed:\n"
+                         + said.getvalue() + out.getvalue())
+        self.assertIn("MERGED", out.getvalue())
+
+    # serve_wait's callees that are not how a drop is reported: log and drop_wait are the report; get is dict.get
+    NOT_RAISED = {"log", "drop_wait", "get"}
+
+    def test_no_callee_of_serve_wait_drops_a_live_request_silently(self) -> None:
+        code = gg.Daemon.serve_wait.__code__
+        module = sorted(n for n in code.co_names if n not in self.NOT_RAISED
+                        and inspect.isfunction(getattr(gg, n, None)) and getattr(gg, n).__module__ == gg.__name__)
+        methods = sorted(n for n in code.co_names if n not in self.NOT_RAISED
+                         and inspect.isfunction(getattr(gg.Daemon, n, None)))
+        self.assertIn("wait_starved", module)  # glaeda#3193's raise came from under it
+        reached = []
+        for owner, name in [(gg, n) for n in module] + [(gg.Daemon, n) for n in methods]:
+            with self.subTest(callee=name):
+                number = 100 + len(reached) + len(module) + len(methods)
+                for stray in gg.waits_dir().glob("*"):
+                    stray.unlink()
+                rid, _ = self.live_request(number, began=time.time() - 200)
+                # pending, and past UPSTREAM_DIRECT_AFTER: the path the 12:18Z wait took
+                self.put(f"pr:o/r#{number}", gg.parse_pr(pr_node(number, checks=[check_run("a", status="IN_PROGRESS",
+                                                                                           conclusion=None)])))
+                rows: list[dict] = []
+                raised: list[str] = []
+                real = getattr(owner, name)
+
+                def from_serve_wait(*args, real=real, name=name, **kwargs):  # raises where serve_wait calls it only
+                    if sys._getframe(1).f_code is code:
+                        raised.append(name)
+                        raise RuntimeError(f"{name} raised (WaitRequestKeptTest)")
+                    return real(*args, **kwargs)
+
+                with mock.patch.object(owner, name, from_serve_wait), \
+                        mock.patch.object(gg, "log", side_effect=rows.append):
+                    self.daemon.serve_waits()
+                if not raised:
+                    continue
+                reached.append(name)
+                kept = gg.read_json(gg.waits_dir() / f"{rid}.json")
+                why = [r for r in rows if r.get("rid") == rid and r.get("event") == "wait-dropped" and r.get("why")]
+                woken = (gg.waits_dir() / f"{rid}.out").exists()
+                self.assertTrue(isinstance(kept, dict) or why or woken,
+                                f"the daemon removed a live waiter's request when {name} raised, with no row saying "
+                                f"why: log rows {rows}")
+                if isinstance(kept, dict) and not woken:
+                    self.assertTrue(kept.get("handedBack") or kept.get("stale") or
+                                    (gg.waits_dir() / f"{rid}.fifo").exists(),
+                                    f"{name} raised: the request stayed with neither its FIFO nor a hand-back")
+        self.assertIn("wait_starved", reached, f"the pending path was not reached; reached {reached}")
+
+
 class WaitSubscriptionTest(Base):
     """2026-10-21, app-efficiency: 89 `glaeda-gh wait` processes held 1.6 GB on cosmic-gray, a whole
     interpreter per waiter re-reading the cache every 3 s. A `wait pr|run` is now a request the daemon
@@ -15277,26 +15388,48 @@ class BrokerRouteTest(BrokerBase):
 
     def test_jq_and_template_are_passed_through(self) -> None:
         self.cache_pr(7, {"state": "OPEN"})
-        for shape in (["-q", ".state"], ["--jq", ".state"], ["--template", "{{.state}}"]):
+        for shape in (["-q", ".state | ascii_downcase"], ["--jq", '.state+"x"'], ["--template", "{{.state}}"]):
             with self.subTest(shape=shape):
                 _code, out, _err, passed = self.run_gh(["pr", "view", "7", "-R", "o/r", "--json", "state", *shape])
                 self.assertEqual(out, "")
                 self.assertIsNotNone(passed)
 
     def test_a_jq_read_is_counted_but_never_served(self) -> None:
-        """broker_plan's decision for `--jq`: the key, so cmd_gh counts it toward a watch, and no
-        answer. Every other extra flag, and a `--jq` gh would reject, still gets no key."""
+        """broker_plan's decision for a `--jq` filter other than `.FIELD` (BROKER_JQ_FIELD): the key, so cmd_gh
+        counts it toward a watch, and no answer. Every other extra flag, and a `--jq` gh would reject, still gets
+        no key."""
         key = self.cache_pr(7, {"state": "OPEN", "title": "a fix"})
         now = time.time()
         base = ["pr", "view", "7", "-R", "o/r", "--json", "state,title"]
-        for shape in (["--jq", ".state"], ["--jq=.state"], ["-q", ".state"], ["-q.state"],
-                      ["--jq", ".state", "-q", ".title"]):
+        for shape in (["--jq", ".state | ascii_downcase"], ['--jq=.state+" "+.title'], ["-q", ".state.x"],
+                      ["-q.body"], ["--jq", ".state", "-q", ".title"], ["--jq", ".[]"]):
             with self.subTest(shape=shape):
                 self.assertEqual(gg.broker_plan([*base, *shape], now), ("pass", None, key))
         self.assertEqual(gg.broker_plan(["pr", "view", "https://github.com/o/r/pull/7", "--json", "state",
-                                         "--jq", ".state"], now), ("pass", None, key))
+                                         "--jq", ".state | length"], now), ("pass", None, key))
         self.assertEqual(gg.broker_plan(["run", "view", "12", "-R", "o/r", "--json", "status,conclusion",
-                                         "-q", ".status"], now), ("pass", None, "run:o/r/12"))
+                                         "-q", ".status+.conclusion"], now), ("pass", None, "run:o/r/12"))
+
+    def test_a_jq_read_of_one_field_is_served_as_gh_prints_it(self) -> None:
+        """BROKER_JQ_FIELD: the waiter loop `gh pr view N --json state -q .state` is answered from the daemon's
+        copy, in gh's shape: a string bare, a bool or a number as JSON. A stale copy, a null and a tty still go to
+        gh (the 50 reads per landed PR this saves: cmuxterm-hq goals/writes-over-reads.md)."""
+        key = self.cache_pr(7, {"state": "MERGED", "title": "a fix", "isDraft": False, "number": 7, "mergedAt": None})
+        now = time.time()
+        base = ["pr", "view", "7", "-R", "o/r"]
+        for args, line in (([*base, "--json", "state", "-q", ".state"], "MERGED"),
+                           ([*base, "--json", "state", "--jq", ".state"], "MERGED"),
+                           ([*base, "--json=state,title", "--jq=.title"], "a fix"),
+                           ([*base, "--json", "state", "-q.state"], "MERGED"),
+                           ([*base, "--json", "isDraft", "-q", ".isDraft"], "false"),
+                           ([*base, "--json", "number", "-q", ".number"], "7")):
+            with self.subTest(args=args):
+                self.assertEqual(gg.broker_plan(args, now), ("serve", line, key))
+        self.assertEqual(gg.broker_plan([*base, "--json", "mergedAt", "-q", ".mergedAt"], now), ("pass", None, key))
+        _code, out, _err, passed = self.run_gh([*base, "--json", "state", "-q", ".state"])
+        self.assertEqual((out, passed), ("MERGED\n", None))
+        self.cache_pr(7, {"state": "OPEN"}, age=gg.BROKER_MAX_AGE + 5)
+        self.assertEqual(gg.broker_plan([*base, "--json", "state", "-q", ".state"], time.time()), ("pass", None, key))
         for args in ([*base, "--template", "{{.state}}"], [*base, "--jq", ".state", "--template", "x"],
                      [*base, "--jq", ".state", "--web"], [*base, "--jq"], [*base, "-q"],
                      [*base, "--jq", ".state", "--repo"],
@@ -26736,8 +26869,9 @@ class StaleDataTest(Base):
         print(f"\ntwo direct reads of one PR through the broker: {len(served)} GETs ({served})")
         # past the TTL the next read asks them again
         later = time.time() + gg.REST_REPO_PART_TTL + 1
-        self.assertEqual([p for p in gg.direct_parts_load(later) if "/rules/branches/" not in p], [])
-        self.assertEqual(len(gg.direct_parts_load(later)), 1, "the base's rulesets are kept DIRECT_RULES_TTL")
+        self.assertEqual(sorted(p.split("/o/r/", 1)[1].split("/", 1)[0] for p in gg.direct_parts_load(later)),
+                         ["actions", "rules"], "the rulesets (DIRECT_RULES_TTL) and workflows (REST_WORKFLOWS_TTL) stay")
+        self.assertEqual(len(gg.direct_parts_load(time.time() + gg.REST_WORKFLOWS_TTL + 1)), 1)
         self.assertEqual(gg.direct_parts_load(time.time() + gg.DIRECT_RULES_TTL + 1), {})
         self.assertEqual(len(gg.direct_parts_load(time.time())), 2)
         # a read ten minutes later (a lane VM's next) sends no rules request
@@ -26748,7 +26882,7 @@ class StaleDataTest(Base):
             self.assertIsNone(gg.direct_read({"key": "pr:o/r#9", "kind": "pr", "jobs": False,
                                               "began": time.time() - 700}))
         self.assertEqual([p for p in served if p.startswith("rules/branches/")], [], served)
-        self.assertEqual(len([p for p in served if p.startswith("actions/workflows")]), 1, served)
+        self.assertEqual([p for p in served if p.startswith("actions/workflows")], [], served)
 
     def test_concurrent_direct_part_saves_keep_every_answer(self) -> None:
         """Waits and land workers on one host end together; each saved by writing back the file it had read before the
@@ -29114,6 +29248,27 @@ class LandTest(Base):
         message = f"glaeda land: {self.q.url(self.q.entries[self.KEY])} merged at {'f' * 40}"
         self.assertEqual(sent[-2:], [message, message])
 
+    def test_an_own_merge_writes_merged_into_the_pr_cache_entry(self):
+        # LAND_MERGE_SETTLES_CACHE (hq#37725, 2026-11-28): the queue's own merge tells the cache, so the entry read
+        # before the merge does not keep saying OPEN to every status, wait and brokered `gh pr view` after the notice.
+        settled: list[tuple] = []
+        self.q.settle = lambda key, sha, at: settled.append((key, sha, at))
+        self.pr(LA)
+        self.land()
+        self.w.answers.append(ok_answer(LA))
+        self.tick()
+        self.assertEqual(settled, [(self.KEY, "f" * 40, self.t)])
+        # The daemon's side writes it over the on-disk entry, with no GitHub read; one already MERGED stays as read.
+        self.store_pr({"state": "OPEN", "headRefOid": LA, "mergeCommit": None, "mergedAt": None}, at=self.t - 90)
+        self.daemon.now = self.t
+        self.daemon.land_settle(self.KEY, "f" * 40, self.t)
+        c = gg.read_cache(self.KEY)
+        self.assertEqual((c["data"]["state"], c["data"]["mergeCommit"], c["dataAt"], c["via"]),
+                         ("MERGED", {"oid": "f" * 40}, self.t, "land-merge"))
+        self.assertTrue(c["data"]["mergedAt"].endswith("Z"))
+        self.daemon.land_settle(self.KEY, "e" * 40, self.t + 5)
+        self.assertEqual(gg.read_cache(self.KEY)["data"]["mergeCommit"], {"oid": "f" * 40})
+
     def test_a_land_merged_notice_is_a_result_that_wakes_within_a_minute(self):
         # LAND_MERGED_CLASS: its own merge asks nothing of the requester, so it is a result, never a [blocker]
         # (lw#11661 and #11593, 2026-11-26), and --within still wakes an idle lane within a minute.
@@ -31142,6 +31297,52 @@ class LandTest(Base):
                 e = self.tick()
                 self.assertEqual(self.w.gh_calls("run", "rerun"), [])
                 self.assertEqual((e["state"], (e.get("stop") or {}).get("code")), ("stopped", "own_red"))
+
+    # manaflow-ai/cmux#65070 (2026-11-28, runs 46169461335 and 46175191011): an advisory job's red that printed only
+    # GitHub's API rate-limit ref, read "infra, not a verdict", stopped own_red ("the refusal names no unexcused job")
+    # three times. It takes the same one rerun as a setup refusal.
+    INFRA = ("land-judge: refused: base_red_excuse.py exit 1 at {head}: not excused: infra, not a verdict: "
+             "'Native/OptChat/optchat-chief' is infra, not a verdict (job 141072176076: its failed steps printed only "
+             "GitHub's API rate-limit ref); it is never this PR's own red and needs a re-run, like a cancelled job")
+
+    def test_an_infra_red_is_rerun_once_with_no_path_rule_then_merged(self):
+        self.w.files = ["Native/OptChat/optchat-chief/src/hub.rs"]
+        self.pr_red(True)
+        self.land()
+        self.w.answers.append(self.sigterm(self.INFRA))
+        e = self.tick()
+        self.assertEqual(self.w.gh_calls("run", "rerun"), [["run", "rerun", str(self.RUN), "--failed", "-R", "o/r"]])
+        self.assertEqual((e["state"], e["wait"]["kind"]), ("waiting", "pr"), e.get("history"))
+        self.assertIn("infra, not a verdict", json.dumps(e["history"]))
+        self.pr_red(False)
+        self.w.answers.append(ok_answer(LA))
+        self.tick()
+        self.assert_merged_at(LA)
+
+    def test_an_infra_red_again_after_its_rerun_stops_own_red(self):
+        self.pr_red(True)
+        self.land()
+        self.w.answers.append(self.sigterm(self.INFRA))
+        self.tick()
+        self.pr_red(True, running=True)
+        self.tick()
+        self.pr_red(True)
+        self.w.answers.append(self.sigterm(self.INFRA))
+        e = self.tick()
+        self.assertEqual(len(self.w.gh_calls("run", "rerun")), 1)
+        self.assertEqual((e["state"], (e.get("stop") or {}).get("code")), ("stopped", "own_red"), e.get("history"))
+        self.assertIn("already rerun once", json.dumps(e["history"]))
+
+    def test_a_deadline_infra_with_no_job_name_is_no_rerun(self):
+        text = ("land-judge: refused: base_red_excuse.py exit 1 at {head}: not excused: infra, not a verdict: "
+                "ran past its 600 s deadline")
+        self.w.files = ["Native/OptChat/optchat-chief/src/hub.rs"]
+        self.pr_red(True)
+        self.land()
+        self.w.answers.append(self.sigterm(text))
+        e = self.tick()
+        self.assertEqual(self.w.gh_calls("run", "rerun"), [])
+        self.assertEqual((e["state"], (e.get("stop") or {}).get("code")), ("stopped", "own_red"))
 
     def test_a_refused_rerun_stops_own_red_and_is_never_sent_again(self):
         self.unrelated_world(["webviews/src/a.ts"])
@@ -37728,6 +37929,77 @@ class LandTest(Base):
         self.w.answers.append(ok_answer(merged))
         e = self.tick()
         self.assertEqual((e["state"], e.get("stop"), e["pinSha"]), ("merged", None, merged))
+
+    def test_a_conflict_only_in_rebuilt_files_waits_for_the_catch_up_and_follows_it(self):
+        """manaflow-ai/cmux#63286, #63680, #64485, #64459, 2026-11-28: conflicts only in SDK manifests and generated
+        bindings (merge=cmux-generated-v1) stopped as a person's conflict while the base's generated catch-up pushed
+        the base merge and regenerated files. Such a conflict now waits for that push (LAND_REBUILT_WAIT), pushes
+        nothing itself, and lands the catch-up's head."""
+        head, base = self.union_origin(attrs="goals/*.md merge=cmux-generated-v1\n")
+        e = self.judge_conflict_tick(head)
+        self.assertEqual((e["state"], e["wait"]["kind"], e["wait"]["before"]), ("waiting", "head_change", head),
+                         e.get("stop"))
+        self.assertEqual(self.origin_git("rev-parse", "refs/heads/lane/x"), head)  # nothing pushed here
+        self.assertEqual([h["event"] for h in e["history"] if h["event"] in ("rebuilt_wait", "union_merge_skipped")],
+                         ["rebuilt_wait"])
+        e = self.tick(gg.LAND_HEAD_TIMEOUT + 1)  # past the plain head wait: still waiting for the catch-up
+        self.assertEqual((e["state"], e["wait"]["kind"]), ("waiting", "head_change"), e.get("stop"))
+        # the catch-up's base merge, the rebuilt files taken as the base's
+        caught = self.origin_git("commit-tree", f"{base}^{{tree}}", "-p", head, "-p", base, "-m", "catch-up")
+        self.origin_git("update-ref", "refs/heads/lane/x", caught)
+        self.w.set_pr(self.KEY, {**land_pr(caught, parent=head), "headRefName": "lane/x", "baseRefName": "main"},
+                      self.t)
+        self.w.answers.append(ok_answer(caught))
+        self.w.api[f"repos/o/r/commits/{caught}"] = json.dumps([head, base])  # the parents its read gives
+        fork = self.origin_git("merge-base", head, base)
+        # the rebuilt file's diff differs from the pin's (the catch-up regenerated it): still only a base merge
+        self.w.api[f"repos/o/r/compare/main...{caught}"] = json.dumps(
+            {"mb": base, "files": [{"f": "goals/x.md", "s": "modified", "p": None, "d": "@@ -1,2 +1,3 @@\n+new"}]})
+        self.w.api[f"repos/o/r/compare/{base}...{head}"] = json.dumps(
+            {"mb": fork, "files": [{"f": "goals/x.md", "s": "modified", "p": None, "d": "@@ -1,1 +1,2 @@\n+old"}]})
+        e = self.tick()
+        self.assertIn("repin_base_merge", [h["event"] for h in e["history"]])
+        self.assertEqual((e["state"], e.get("stop"), e["pinSha"]), ("merged", None, caught))
+
+    def test_a_catch_up_head_that_also_changes_a_file_the_base_does_not_rebuild_stops_head_moved(self):
+        """The pin follows the catch-up only where the diff differs in rebuilt files alone: a push that changes any
+        other file in the same merge is more than a base merge, as before."""
+        head, base = self.union_origin(attrs="goals/*.md merge=cmux-generated-v1\n")
+        e = self.judge_conflict_tick(head)
+        self.assertEqual(e["state"], "waiting", e.get("stop"))
+        caught = self.origin_git("commit-tree", f"{base}^{{tree}}", "-p", head, "-p", base, "-m", "catch-up")
+        self.w.set_pr(self.KEY, {**land_pr(caught, parent=head), "headRefName": "lane/x", "baseRefName": "main"},
+                      self.t)
+        self.w.api[f"repos/o/r/commits/{caught}"] = json.dumps([head, base])
+        same = {"f": "goals/x.md", "s": "modified", "p": None, "d": "@@ -1,1 +1,2 @@\n+old"}
+        self.w.api[f"repos/o/r/compare/main...{caught}"] = json.dumps(
+            {"mb": base, "files": [same, {"f": "src/a.py", "s": "added", "p": None, "d": "@@ -0,0 +1 @@\n+x"}]})
+        self.w.api[f"repos/o/r/compare/{base}...{head}"] = json.dumps({"mb": base, "files": [same]})
+        self.w.answers.append(ok_answer(caught))
+        e = self.tick()
+        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "head_moved"), e.get("wait"))
+        self.assertIn("src/a.py", e["stop"]["reason"])
+
+    def test_a_rebuilt_files_conflict_with_no_catch_up_push_stops_naming_it(self):
+        head, _ = self.union_origin(attrs="goals/*.md merge=cmux-generated-v1\n")
+        e = self.judge_conflict_tick(head)
+        self.assertEqual(e["state"], "waiting", e.get("stop"))
+        self.w.answers.append(refusal("conflicts_base", head, {"kind": "stop", "stop": "conflict",
+                                                               "why": self.JUDGE_CONFLICT_NEXT},
+                                      nxt=self.JUDGE_CONFLICT_NEXT))
+        e = self.tick(gg.LAND_REBUILT_WAIT + 1)
+        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "conflict"), e.get("wait"))
+        self.assertIn("only in files the base rebuilds (cmux-generated-v1", e["stop"]["reason"])
+        self.assertIn("no new head came in 60 min", e["stop"]["reason"])
+        self.assertEqual(self.origin_git("rev-parse", "refs/heads/lane/x"), head)
+
+    def test_a_conflict_mixing_rebuilt_and_other_files_still_stops(self):
+        """Any conflicted path the base does not rebuild is a person's conflict: the stop is as before."""
+        head, _ = self.union_origin(attrs="goals/*.md merge=cmux-generated-v1\n", path="docs/x.md")
+        e = self.judge_conflict_tick(head)
+        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "conflict"), e.get("wait"))
+        self.assertIn("a true conflict in 1 file(s): docs/x.md", e["stop"]["reason"])
+        self.assertNotIn("rebuilt_wait", [h["event"] for h in e["history"]])
 
     def test_a_judge_conflict_whose_cached_row_has_no_ref_names_reads_them_and_merges(self):
         """leo-workspace#10997, #10659, #11038, #11192, 2026-11-25: conflicts_base, and the base merge was skipped as
@@ -45351,6 +45623,47 @@ class LandForwardTest(Base):
         self.assertIn("big-exec's land queue stopped it (checks_red): ci failed at LA", e["stop"]["reason"])
         self.assertEqual(e["stop"]["next"], "fix ci")
         self.assertEqual(len(self.w.sent()), told)
+
+    def far_judged(self, x, code: str, ok: bool, act: dict) -> None:
+        """Set the executor's row's last land_judge verdict, as its daemon stores it, and save it where `land serve`
+        outcomes reads it."""
+        with x.lock, mock.patch.object(gg, "BASE", self.exec_base):
+            fe = x.entries[self.KEY]
+            fe["explain"] = {"at": self.t, "ok": ok, "code": code, "head": LA, "action": act}
+            x.save(fe)
+
+    def test_a_forward_hold_carries_the_far_rows_refusal_code_and_status_says_it(self):
+        # 2026-11-28: lw#14525 sat 31 min forwarded to the broker host, `land status` saying only that the far queue
+        # held it ("waiting"), while it was already mergeable: it passed land-judge on the requesting host and merged
+        # by hand. The far answer carried the row's state and no reason. Now it carries the row's last verdict.
+        # Detector for "a forward hold recorded with no reason" (with the source check below).
+        self.forwarded_to_executor()
+        x = self.executor_queue()
+        self.exec_tick(x)
+        self.far_judged(x, "base_update", False, {"v": 1, "kind": "retry", "train": "boarded"})
+        e = self.tick(gg.LAND_FORWARD_ASK_FIRST + 1)
+        held = e["forwardHeld"]
+        self.assertEqual((e["state"], held["code"], held["step"], held["train"], held["mergeable"]),
+                         ("forwarded", "base_update", "retry", "boarded", False), held)
+        self.assertIn("held at big-exec: base_update (step retry, merge train boarded)", gg.land_line(e, self.t))
+        self.far_judged(x, "", True, {"v": 1, "kind": "merge", "head": LA})
+        e = self.hold_forwarded_for(gg.LAND_FORWARD_ASK_EVERY + 2)
+        self.assertTrue(e["forwardHeld"]["mergeable"], e["forwardHeld"])
+        self.assertIn("mergeable at big-exec, not yet taken", gg.land_line(e, self.t))
+
+    def test_a_forward_hold_from_a_far_release_with_no_verdict_says_so_not_a_bare_state(self):
+        self.assertEqual(gg.land_far_hold_words({"at": 1.0, "state": "waiting"}, "far"),
+                         "held at far: waiting (its release sends no verdict)")
+        held = gg.land_far_hold({"at": 1.0}, {"state": "queued", "judged": None}, "queued", 2.0)
+        self.assertEqual(gg.land_far_hold_words(held, "far"), "held at far: queued, not yet judged there")
+
+    def test_every_forward_hold_is_recorded_through_land_far_hold(self):
+        # the source check: a forwardHeld written by hand would drop the far row's reason again
+        src = Path(gg.__file__).read_text() if hasattr(gg, "__file__") else ""
+        src = src or (Path(__file__).resolve().parent / "glaeda-gh").read_text()
+        bare = [ln.strip() for ln in src.splitlines()
+                if re.search(r'forwardHeld"\]\s*=\s*\{|forwardHeld=\{', ln)]
+        self.assertEqual(bare, [], "record a forward hold with land_far_hold(answer, row, state, now)")
 
     def test_a_forwarding_host_leaves_its_requests_to_forward_tick_between_passes(self):
         self.q = self.forwarding()
@@ -53367,6 +53680,37 @@ class MergeTrainTurnAway(unittest.TestCase):
         self.assertEqual([c["name"] for c in gg.classify(data, NOW, gg.RESCUE_GRACE)["failed"]], ["merge-train"])
 
 
+class WorkflowsPartTest(unittest.TestCase):
+    """workflows_part: the repository's workflow list is kept REST_WORKFLOWS_TTL (glaeda-upstream sent actions/workflows
+    77 times an hour, nearly every one the same answer), and refreshed at REST_REPO_PART_TTL once a head run names a
+    workflow it does not list (a workflow added since)."""
+
+    def asked(self, runs: list[dict]) -> list[float]:
+        ttls: list[float] = []
+
+        class Fake:
+            def repo_part(self, old, parts, path, slim, absent=None, ttl=gg.REST_REPO_PART_TTL):
+                ttls.append(ttl)
+                return {"77": "CI", "78": "Lint"}
+
+        got = gg.Daemon.workflows_part(Fake(), {}, {}, "/repos/o/r", runs)
+        self.assertEqual(got, {"77": "CI", "78": "Lint"})
+        return ttls
+
+    def test_a_listed_workflow_keeps_the_long_ttl(self) -> None:
+        self.assertEqual(self.asked([{"id": 1, "workflow_id": 77}, {"id": 2, "workflow_id": 78}, {"id": 3}]),
+                         [gg.REST_WORKFLOWS_TTL])
+        self.assertLess(gg.REST_WORKFLOWS_TTL, gg.REST_REPO_PART_KEEP)  # its refresh still lends the ETag
+
+    def test_an_unlisted_workflow_refreshes_at_the_repo_part_ttl(self) -> None:
+        self.assertEqual(self.asked([{"id": 1, "workflow_id": 77}, {"id": 2, "workflow_id": 91}]),
+                         [gg.REST_WORKFLOWS_TTL, gg.REST_REPO_PART_TTL])
+
+    def test_the_direct_reads_keep_it_as_long(self) -> None:
+        self.assertEqual(gg.direct_part_ttl("/repos/o/r/actions/workflows?per_page=100"), gg.REST_WORKFLOWS_TTL)
+        self.assertEqual(gg.direct_part_ttl("/repos/o/r/rules/branches/main?per_page=100"), gg.DIRECT_RULES_TTL)
+
+
 class RollupHeadPartsTest(unittest.TestCase):
     """rollup_head_parts: a complete controller rollup is the REST head read's check runs and first status page
     (glaeda-upstream asked GitHub for commits/SHA/check-runs 747 and /status 376 times an hour while the rollup that
@@ -53398,6 +53742,132 @@ class RollupHeadPartsTest(unittest.TestCase):
         for doc in (self.doc(check_runs_complete=False), self.doc(status_complete=False), self.doc(complete=False),
                     self.doc(sha="b" * 40), self.doc(5, check_runs={"total_count": 9, "check_runs": []})):
             self.assertIsNone(gg.rollup_head_parts(doc, self.SHA, "/repos/o/r"))
+
+    def test_a_head_past_rest_check_pages_is_served_whole(self) -> None:
+        # manaflow-ai/cmux heads carry ~689 check runs: past REST_CHECK_PAGES * 100 the rollup was refused, and every
+        # lane VM's PR read paged 5 check-run pages and the status from GitHub for a list that came out truncated
+        parts = gg.rollup_head_parts(self.doc(689), self.SHA, "/repos/o/r")
+        path = gg.check_runs_path("/repos/o/r", self.SHA)
+        self.assertEqual(sorted(p for p in parts if p.startswith(path)),
+                         sorted([path] + [f"{path}&page={n}" for n in range(2, 8)]))
+        self.assertEqual(sum(len(parts[p]["doc"]["check_runs"]) for p in parts if p.startswith(path)), 689)
+        self.assertIsNone(gg.rollup_head_parts(self.doc(gg.ROLLUP_CHECK_PAGES * 100 + 1), self.SHA, "/repos/o/r"))
+
+    def test_rest_head_serves_the_whole_rollup_and_takes_its_kept_pages_back(self) -> None:
+        root, path = "/repos/o/r", gg.check_runs_path("/repos/o/r", self.SHA)
+        rolled = gg.rollup_head_parts(self.doc(689), self.SHA, root)
+        asked: list = []
+        fake = types.SimpleNamespace(
+            now=NOW, resume_from=NOW, controller_head_parts=lambda r, s: rolled,
+            head_part=lambda old, parts, p, slim: asked.append(p) or {"statuses": [], "total": 0},
+            rest_head_rest=lambda old, parts, r, s, checks, statuses, total: (checks, statuses, [], {}))
+        parts: dict = {}
+        checks, statuses, _, _ = gg.Daemon.rest_head(fake, {}, parts, root, self.SHA)
+        self.assertEqual((checks["total_count"], len(checks["check_runs"]), asked), (689, 689, []))
+        kept: dict = {}
+        checks, _, _, _ = gg.Daemon.rest_head(fake, parts, kept, root, self.SHA, runs_kept=True)
+        self.assertEqual((checks["total_count"], len(checks["check_runs"])), (689, 689))
+        self.assertEqual(asked, [f"{root}/commits/{self.SHA}/status?per_page=100&page=1"])  # (as before: no rollup ask)
+        # a GitHub read kept 5 pages of a bigger head: the kept read stops there, as it did
+        github = {p: v for p, v in parts.items() if p == path or any(p == f"{path}&page={n}" for n in range(2, 6))}
+        checks, _, _, _ = gg.Daemon.rest_head(fake, github, {}, root, self.SHA, runs_kept=True)
+        self.assertEqual(len(checks["check_runs"]), 500)
+
+
+class WatchFeedTest(Base):
+    """`glaeda-gh watch`: a store that moves a PR's state, CI or review appends one versioned line; a watch --since V
+    answers the lines after V, blocks on the local file until there is one, and reads nothing from GitHub."""
+
+    KEY = "pr:o/r#41"
+
+    def data(self, state: str = "OPEN", checks: list | None = None, review: str | None = None,
+             head: str = "a" * 40, merge: str | None = None) -> dict:
+        return {"headRefOid": head, "state": state, "merged": state == "MERGED", "mergeCommit": {"oid": merge},
+                "isDraft": False, "mergeable": "MERGEABLE", "checkState": None, "reviewDecision": review,
+                "checks": checks or []}
+
+    def test_a_store_that_moves_appends_versioned_events_by_kind(self) -> None:
+        self.daemon.store(self.KEY, None, data=self.data(), dataAt=NOW)
+        first = gg.change_feed_version()
+        self.assertEqual(first, 3)  # first sighting: every kind, versions 1..3
+        self.daemon.store(self.KEY, None, data=self.data(), dataAt=NOW)
+        self.assertEqual(gg.change_feed_version(), first, "an unchanged read writes nothing")
+        red = [{"name": "ws-check", "status": "COMPLETED", "conclusion": "FAILURE"}]
+        self.daemon.store(self.KEY, None, data=self.data(checks=red), dataAt=NOW)
+        events, newest, gap = gg.change_feed_read(first, {self.KEY})
+        self.assertEqual([e["kind"] for e in events], ["ci_status"])
+        self.assertEqual(events[0]["now"]["red"], ["ws-check"])
+        self.assertFalse(gap)
+        self.daemon.store(self.KEY, None, data=self.data("MERGED", red, "APPROVED", merge="c" * 40), dataAt=NOW)
+        events, newest, _ = gg.change_feed_read(first + 1, None)
+        self.assertEqual(sorted(e["kind"] for e in events), ["pr_state", "review"])
+        self.assertEqual(newest, first + 3)
+        merged = next(e for e in events if e["kind"] == "pr_state")
+        self.assertEqual((merged["was"]["state"], merged["now"]["state"], merged["now"]["mergeCommit"]),
+                         ("OPEN", "MERGED", "c" * 40))
+        self.assertIn("state 'OPEN'->'MERGED'", gg.change_feed_line(merged))
+
+    def test_an_error_only_store_writes_no_event(self) -> None:
+        self.daemon.store(self.KEY, None, data=self.data(), dataAt=NOW)
+        version = gg.change_feed_version()
+        self.daemon.store(self.KEY, gg.read_cache(self.KEY), error="HTTP 502")
+        self.assertEqual(gg.change_feed_version(), version)
+
+    def test_watch_since_answers_at_once_then_blocks_until_the_next_event(self) -> None:
+        self.daemon.store(self.KEY, None, data=self.data(), dataAt=NOW)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(gg.cmd_watch(["o/r#41"], None, 5, True), gg.EXIT_OK)
+        listed = json.loads(out.getvalue())
+        self.assertEqual(listed["version"], 3)
+        self.assertEqual(listed["prs"][self.KEY]["pr_state"]["state"], "OPEN")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(gg.cmd_watch(["o/r#41"], listed["version"], 0.2, True), gg.EXIT_TIMEOUT)
+        self.assertEqual(json.loads(out.getvalue())["ended_by"], "timeout")
+
+        timer = threading.Timer(0.3, lambda: self.daemon.store(
+            self.KEY, None, data=self.data("MERGED", merge="d" * 40), dataAt=NOW))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        out = io.StringIO()
+        with mock.patch.object(gg, "CHANGE_FEED_POLL", 0.05), contextlib.redirect_stdout(out):
+            self.assertEqual(gg.cmd_watch(["o/r#41"], listed["version"], 10, True), gg.EXIT_OK)
+        answered = json.loads(out.getvalue())
+        self.assertEqual([e["kind"] for e in answered["events"]], ["pr_state"])
+        self.assertEqual(answered["version"], 4)
+        self.assertEqual(self.gh.calls, [], "a watch reads the local feed, not GitHub")
+
+    def test_watch_names_only_the_prs_asked_for(self) -> None:
+        self.daemon.store(self.KEY, None, data=self.data(), dataAt=NOW)
+        self.daemon.store("pr:o/r#42", None, data=self.data(), dataAt=NOW)
+        events, _, _ = gg.change_feed_read(0, {"pr:o/r#42"})
+        self.assertEqual({e["key"] for e in events}, {"pr:o/r#42"})
+
+    def test_a_since_older_than_the_kept_feed_says_so(self) -> None:
+        with mock.patch.object(gg, "CHANGE_FEED_KEEP", 2):
+            for n in range(12):
+                self.daemon.store(self.KEY, None, data=self.data(head=f"{n:040x}"), dataAt=NOW)
+            self.assertLessEqual(len(gg.change_feed_path().read_text().splitlines()), 4, "trimmed past twice FEED_KEEP")
+        events, newest, gap = gg.change_feed_read(1, None)
+        self.assertTrue(gap)
+        self.assertEqual(newest, gg.change_feed_version())
+
+
+class NoTopLevelNameDefinedTwiceTest(unittest.TestCase):
+    """glaeda#3193 added a second top-level `def feed_view`, about 14k lines below the first. Python kept
+    the later one, and every `glaeda-gh read` raised TypeError on main until glaeda#3196 renamed it. The
+    full suite caught it after the merge, but not CI's changed-scope run. This test is the detector for
+    that class: in a single-file tool this size, nothing else stops the next one."""
+
+    def test_each_top_level_def_and_class_is_defined_once(self) -> None:
+        import ast
+        import collections
+        tree = ast.parse(Path(gg.__file__).read_text())
+        seen = collections.Counter(node.name for node in tree.body
+                                   if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
+        self.assertEqual(sorted(name for name, n in seen.items() if n > 1), [])
 
 
 if __name__ == "__main__":
