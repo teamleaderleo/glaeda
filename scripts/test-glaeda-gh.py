@@ -44167,6 +44167,23 @@ class LandTest(Base):
             e["refresh"] = {"at": self.t - 5}
             self.assertFalse(self.q.refresh_due(e, self.w.cache[self.KEY]))  # read just now: paced
 
+    def test_an_own_login_ws_check_wait_is_read_on_the_120_s_pace(self):
+        """2026-11-28: on a host with its own login a ws_check_missing row was re-read only once its copy was
+        LAND_OWN_REFRESH_AFTER (600 s) old, so a green ws-check could wait ~10 min to be judged. It is read on the
+        LAND_REFRESH_AFTER pace now; a checks_running wait keeps LAND_OWN_REFRESH_AFTER."""
+        self.pr(LA)
+        self.q.now = self.t
+        self.q.due = lambda e: False
+        self.w.cache[self.KEY]["dataAt"] = self.t - gg.LAND_REFRESH_AFTER - 1
+        e = {"key": self.KEY, "state": "waiting", "wait": {"kind": "pr", "sha": LA},
+             "explain": {"code": "ws_check_missing"}, "refresh": {"at": self.t - gg.LAND_REFRESH_AFTER - 1}}
+        self.assertTrue(self.q.refresh_due(e, self.w.cache[self.KEY]))  # a status: read on the 120 s pace
+        e["refresh"] = {"at": self.t - 5}
+        self.assertFalse(self.q.refresh_due(e, self.w.cache[self.KEY]))  # read just now: paced
+        e = {"key": self.KEY, "state": "waiting", "wait": {"kind": "pr", "sha": LA, "why": "checks running"},
+             "explain": {"code": "checks_running"}, "refresh": {"at": self.t - gg.LAND_REFRESH_AFTER - 1}}
+        self.assertFalse(self.q.refresh_due(e, self.w.cache[self.KEY]))  # runs: the 600 s pace still
+
     def test_a_due_entry_on_a_host_with_its_own_login_reads_a_stale_copy_itself(self):
         """2026-11-22 01:00Z: a PR green and requested pinned three times sat on a copy 81 then 117 min old
         on a host with its own login (the nudge only marked it waited in a pass hours behind), so every judgment

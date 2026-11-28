@@ -17391,7 +17391,7 @@ LAND_NO_DATA_WAIT = frozenset({"pr", "retry"})
 # until its owner cancelled and re-landed (the coordinator, 2026-11-26, from the mirror-fetch lane). Now a wait verdict
 # keeps the commit statuses its copy showed (feedVerdict "statuses", land_status_contexts); a copy read since it that
 # shows a status posted or changed is not feed-held, and for these codes the copy is re-read every
-# LAND_OWN_REFRESH_AFTER under the host's refresh cap, so the status post judges the row on the next sweep.
+# LAND_REFRESH_AFTER under the host's refresh cap, so the status post judges the row on the next sweep.
 LAND_STATUS_WAIT = frozenset({"ws_check_missing", "ws_check_not_run"})
 
 
@@ -25298,7 +25298,11 @@ class LandQueue:
         status_wait = e["state"] == "waiting" and (e.get("explain") or {}).get("code") in LAND_STATUS_WAIT
         urgent = e["state"] == "queued" or (e.get("wait") or {}).get("kind") == "head_change" or status_wait
         own = not self.reads_upstream()
-        every = LAND_OWN_REFRESH_AFTER if own else LAND_REFRESH_AFTER if urgent else LAND_REFRESH_EVERY
+        # LAND_STATUS_WAIT on a host with its own login: such a row is read on the same 120 s pace as on a lane VM
+        # (LAND_REFRESH_AFTER), not LAND_OWN_REFRESH_AFTER. Before, its copy had to be 600 s old and its last read
+        # 600 s back, so a green ws-check could sit up to ~10 min before it was judged; the host cap still bounds it.
+        own_pace = LAND_REFRESH_AFTER if status_wait else LAND_OWN_REFRESH_AFTER
+        every = own_pace if own else LAND_REFRESH_AFTER if urgent else LAND_REFRESH_EVERY
         owed = isinstance(e.get("refreshDeferred"), (int, float)) and not isinstance(e.get("refreshDeferred"), bool)
         if owed:
             every = min(every, LAND_REFRESH_DEFERRED_RETRY)  # a read it was owed, not one it had
@@ -25309,7 +25313,7 @@ class LandQueue:
             wait = e.get("wait") or {}
             head = str(wait.get("sha") or "")
             checks_wait = (e["state"] == "waiting" and not self.due(e) and wait.get("kind") == "pr"
-                           and not wait.get("rerun") and self.now - at >= LAND_OWN_REFRESH_AFTER
+                           and not wait.get("rerun") and self.now - at >= own_pace
                            and ((wait.get("why") == "checks running"
                                  or (e.get("explain") or {}).get("code") == "checks_running")
                                 and land_checks_running(c.get("data") or {}, head)
