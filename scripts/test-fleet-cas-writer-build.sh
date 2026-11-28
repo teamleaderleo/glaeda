@@ -36,4 +36,13 @@ check "a red build during failed writes is the store's" 5 "printf '{\"instance\"
 check "a red build across a node restart is the store's" 5 "printf '{\"instance\":8,\"write_failed\":0,\"write_refused\":0,\"up_errors\":0,\"up_skipped\":0,\"kv_get_hit\":1,\"kv_get_miss\":1,\"kv_put\":1}' >$S; exit 65"
 check "a red build with the node down after it is the store's" 5 "touch $tmp/down; exit 65"
 check "a red build that left the stats unreadable is the store's" 5 "rm -f $S; exit 65"
+# A green build with failed writes gets no marker (exit 4) and names the cause.
+stats 7 0 0
+PATH="$tmp/path:$PATH" FLEET_CAS_ROOT="$tmp/root" bash "$writer" cmux "$sha" -- bash -c "printf '{\"instance\":7,\"write_failed\":3,\"write_refused\":0,\"up_errors\":3,\"up_skipped\":0,\"kv_get_hit\":1,\"kv_get_miss\":1,\"kv_put\":2,\"up_write_queue_max_ms\":61000,\"up_write_queue_stalls\":3,\"upstream_operations\":{\"cas_put\":{\"calls\":9,\"errors\":3,\"skipped\":0,\"micros\":1,\"last_failure_code\":\"timeout\"},\"kv_put\":{\"calls\":2,\"errors\":0,\"skipped\":0,\"micros\":1,\"last_failure_code\":\"none\"}}}' >$S" >/dev/null 2>"$tmp/err"
+got=$?
+if [ "$got" = 4 ] && grep -q 'cas_put 3 failed 0 skipped (last: timeout); write queue: stalls 3, max wait 61000 ms' "$tmp/err"; then
+  echo "ok: a green build with failed writes names their cause (4)"
+else
+  echo "FAIL: exit-4 refusal names no cause: exit $got"; cat "$tmp/err"; fail=1
+fi
 exit "$fail"

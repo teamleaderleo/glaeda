@@ -3752,6 +3752,15 @@ TIMEOUT_ENV = "GLAEDA_GH_TIMEOUT_CMD"  # a test's or an operator's coreutils tim
 DETACHED_BOUND = 600.0  # a fire-and-forget alert send (tell-coordinator, coord-alert) running longer is hung
 
 
+# A lane-gh child (a lane VM's broker reads: broker_transport's `call get`, `lane-gh gh`) is told its bound in
+# LANE_GH_DEADLINE_S, lane-gh's own deadline (leo-workspace tools/lane_gh_deadline.py), this much short of the kill,
+# so it ends by its own word. Untold, lane-gh keeps its 1440 s default: on a busy broker it waits out
+# "busy: admission queue full (the broker is CPU-bound); nothing was started, retry after 2s" answers, backing off to
+# 30 s, and the caller's bound killed it mid-wait. A lane VM, 2026-11-28: 78 of 352 land refreshes in 24 h said only
+# "GET pulls/N: no answer in its 25s share, twice", 48 of them 06:00-10:00Z; five rows 6-11 in a row, 16 row-hours,
+# while the same PR read in seconds outside the land path.
+LANE_GH_DEADLINE_ENV = "LANE_GH_DEADLINE_S"
+LANE_GH_ANSWER_MARGIN = 5.0
 DEADLINE_ENV = "CMUX_DEADLINE"  # unix seconds past which this process tree is over its bound (agent-orphan-reaper)
 DEADLINE_OWNER_ENV = "CMUX_DEADLINE_OWNER"  # the tool that set it
 DEADLINE_OWNER = "glaeda-gh"
@@ -3766,6 +3775,12 @@ def deadline_env(env: dict | None, seconds: float | None) -> dict | None:
     base = dict(os.environ if env is None else env)
     base[DEADLINE_ENV] = str(math.ceil(time.time() + max(0.0, seconds) + SELF_BOUND_SLACK + SELF_BOUND_KILL))
     base[DEADLINE_OWNER_ENV] = DEADLINE_OWNER
+    # lane-gh's own deadline inside this bound (LANE_GH_ANSWER_MARGIN), never later than one the caller already set
+    told = max(1.0, seconds - min(LANE_GH_ANSWER_MARGIN, seconds / 4))
+    with contextlib.suppress(ValueError, TypeError):
+        held = float(base.get(LANE_GH_DEADLINE_ENV) or "")
+        told = min(told, held) if held > 0 else told
+    base[LANE_GH_DEADLINE_ENV] = f"{told:g}"
     return base
 
 
@@ -5136,8 +5151,11 @@ def broker_transport(command: list[str], deadline: Callable[[], float]) -> Calla
         except ValueError:
             answer = None
         if not isinstance(answer, dict):
-            tail = (result.stderr or "").strip().splitlines()[-1:] or [f"exit {result.returncode}"]
-            raise WatchError(f"direct: {command[0]}: {tail[0]}"[:UPSTREAM_ERROR_MAX])
+            # lane-gh's reason, not only its closing line: at its deadline it ends "lane-gh: unknown, not failed: ...",
+            # after the line that says why (the broker socket's lag, the admission queue)
+            tail = [ln.strip() for ln in (result.stderr or "").strip().splitlines() if ln.strip()][-2:] \
+                or [f"exit {result.returncode}"]
+            raise WatchError(f"direct: {command[0]}: {' / '.join(tail)}"[:UPSTREAM_ERROR_MAX])
         status = answer.get("status")
         if not isinstance(status, int) or isinstance(status, bool):
             why = answer.get("error") if isinstance(answer.get("error"), str) else "no GitHub status"
@@ -17520,7 +17538,11 @@ LAND_HANDOFF_UNREAD = frozenset({"unreadable", "explain_failed", "webview_unread
 # full_tier_label is the same stop for cmuxterm-hq (land_judge/rules/ci_tier.py: only `ci tier: cheap` passed, so the
 # land adds land-ci): its add went through the broker as pr_edit, which a glaeda job with no lane session cannot
 # lease and whose pr_labels never list land-ci (hq#23688, 2026-11-24, "lease acquisition requires a lane session").
-LAND_HANDOFF_BROKER_ONLY = frozenset({"land_tier_pending", "full_tier_label"})
+# land_tier_pending left this set on 2026-11-28: the lane-gh broker now lets a lane take ready-to-land off its own PR and
+# add it back, so land_judge on a lane VM cycles the label itself (leo-workspace label_lane_cycle), and only a cycle the
+# broker refused is handed off (LAND_HANDOFF_LABEL_REFUSED). Before, every land_tier_pending on a lane VM went to the
+# broker host's queue, and 6 of 11 such hand-offs in one night waited on a person to cycle the label.
+LAND_HANDOFF_BROKER_ONLY = frozenset({"full_tier_label"})
 # And land_judge's tool_error whose read the lane-gh broker refused (leo-workspace tools/land_judge/engine.py
 # TOOL_ERROR_LEAD: "... sent a query the lane-gh broker refuses on every call"): the VM's broker grant (a repo it may not
 # read, "REPO is not a repo VM may use") or the broker's query allowlist refused one of the judgment's reads, the same
@@ -17534,8 +17556,16 @@ LAND_HANDOFF_BROKER_ONLY = frozenset({"land_tier_pending", "full_tier_label"})
 # lane may run, green and idle (cmux#63635, #57830, #57226, 2026-11-28). The broker host's land_judge adds the label
 # with its own login and still decides the merge under the teammate rule (opt-in or idle_pass); a compile_missing
 # whose reason names no broker refusal stays a step here.
-LAND_HANDOFF_BROKER_REFUSED_CODES = frozenset({"tool_error", "compile_missing"})
-LAND_HANDOFF_BROKER_REFUSED = re.compile(r"\blane-gh broker refuse[sd]\b|\blane-gh call \S+ \S+: refused: ")
+# land_tier_pending is handed off the same way, only when its reason says the lane's broker refused the label write:
+# the remove of ready-to-land ("This lane VM's broker cannot take ready-to-land off", a broker still on the old label
+# list, or a land_judge from before the lane cycle), or full-ci's fallback pulse ("Could not add full-ci through this
+# lane VM's broker", "Took full-ci off but could not add it back"). Any other land_tier_pending is a step here: the
+# cycle (LAND_COMMAND_PULSE), the base merge of a spent cycle, or the label add.
+LAND_HANDOFF_LABEL_REFUSED = (r"|\blane VM's broker cannot take\b|\bCould not (?:add|take off) full-ci through this lane "
+                              r"VM's broker\b|\bTook full-ci off but could not add it back\b")
+LAND_HANDOFF_BROKER_REFUSED_CODES = frozenset({"tool_error", "compile_missing", "land_tier_pending"})
+LAND_HANDOFF_BROKER_REFUSED = re.compile(r"\blane-gh broker refuse[sd]\b|\blane-gh call \S+ \S+: refused: "
+                                         + LAND_HANDOFF_LABEL_REFUSED)
 # And while this host cannot read GitHub at all, a broker client hands a due PR off before it judges it, and before it
 # waits for a worker or a pace slot (early_hand_off): at least LAND_EARLY_HANDOFF_BAD of its last LAND_EARLY_HANDOFF_OF
 # live judgments within LAND_EARLY_HANDOFF_WINDOW read nothing for a transient reason (LAND_HANDOFF_UNREAD,
@@ -18553,9 +18583,13 @@ LAND_COMMAND_LABEL = re.compile(r"\s*gh pr edit (?P<n>\d+) -R (?P<repo>[\w.-]+/[
 # teammate's PR (a `teammate` stop in the history: their label is their opt-in), and never full-ci. Before cmux's
 # cheap-labelled-push rule lands a labelled head runs full and its land-tier is success, so this never fires.
 # Detector: test-glaeda-gh.py -k pulse.
-LAND_COMMAND_PULSE = re.compile(r"\s*gh api -X DELETE repos/(?P<repo>[\w.-]+/[\w.-]+)/issues/(?P<n>\d+)/labels/"
+# A lane VM's land_judge names the same pulse in the broker's `gh pr edit` form (gh api POST is refused there); it is
+# the same step, sent as land_pulse_args' broker form.
+LAND_COMMAND_PULSE = re.compile(r"\s*(?:gh api -X DELETE repos/(?P<repo>[\w.-]+/[\w.-]+)/issues/(?P<n>\d+)/labels/"
                                 r"(?P<label>ready-to-land) && gh api -X POST repos/(?P=repo)/issues/(?P=n)/labels -f "
-                                r"'?labels\[\]=(?P=label)'?\s*")
+                                r"'?labels\[\]=(?P=label)'?"
+                                r"|gh pr edit (?P<n2>\d+) -R (?P<repo2>[\w.-]+/[\w.-]+) --remove-label (?P<label2>ready-to-land)"
+                                r" && gh pr edit (?P=n2) -R (?P=repo2) --add-label (?P=label2))\s*")
 LAND_HISTORY = 60
 LAND_KEEP = 7 * 86400  # finished entries are kept this long for `land status`
 LAND_COUNT_DAYS = 30
@@ -18757,7 +18791,7 @@ LAND_UNRELATED_REDS: dict[str, dict[str, dict[str, list[str]]]] = {
         },
     },
 }
-LAND_OWN_RED_JOB = re.compile(r"\bnot excused: '([^'\n]{1,200})'")
+LAND_OWN_RED_JOB = re.compile(r"\bnot excused: (?:infra, not a verdict: )?'([^'\n]{1,200})'")
 # What `gh run rerun --failed` reruns: every failed conclusion GitHub's "re-run failed jobs" takes (#2132 review F1: a
 # job that never started, STARTUP_FAILURE, is one)
 LAND_RED_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE"})
@@ -18770,6 +18804,13 @@ LAND_SETUP_REFUSED = "was refused at setup by its runner"
 # touch; land stopped it own_red. It takes the setup refusal's one rerun per (head, run); a test that hangs until a
 # SIGTERM ends it is red again on that rerun and stops own_red then.
 LAND_SIGTERM_RED = ": the test process crashed (signal 15)"  # right after the unexcused job's name
+# base_red_excuse.py's Infra words for a red that is no verdict on the code ("not excused: infra, not a verdict: 'NAME'
+# is infra, not a verdict (job N: its failed steps printed only GitHub's API rate-limit ref); it is never this PR's own
+# red and needs a re-run"). manaflow-ai/cmux#65070 (2026-11-28, runs 46169461335 and 46175191011): its advisory
+# 'mark-stale' job hit GitHub's API rate limit three times and the queue stopped it own_red each time ("the refusal
+# names no unexcused job"); an agent reran the job by hand and re-landed. It takes the setup refusal's one rerun per
+# (head, run); an infra red again on that rerun stops own_red as before.
+LAND_INFRA_RED = " is infra, not a verdict"  # right after the unexcused job's quoted name
 LAND_UNRELATED_KEEP = 20  # (head, run) reruns an entry remembers
 
 
@@ -20093,10 +20134,12 @@ def land_command_label(act: dict, answer: dict) -> dict | None:
     number = str(act.get("number") if act.get("number") not in (None, "") else answer.get("number") or "")
     pulse = LAND_COMMAND_PULSE.fullmatch(text)
     if pulse:
-        if not repo or pulse.group("repo").lower() != repo.lower() or pulse.group("n") != number:
+        p_repo, p_n = pulse.group("repo") or pulse.group("repo2"), pulse.group("n") or pulse.group("n2")
+        if not repo or p_repo.lower() != repo.lower() or p_n != number:
             return None
         return {"v": 1, **{k: act[k] for k in ("number", "head") if k in act}, "kind": "label", "repo": repo,
-                "label": pulse.group("label"), "pulse": True, "text": text.strip(), "from": "command"}
+                "label": pulse.group("label") or pulse.group("label2"), "pulse": True, "text": text.strip(),
+                "from": "command"}
     if not named:
         return None
     n, named_repo, label = (named.group("n") or named.group("n2"), named.group("repo") or named.group("repo2"),
@@ -27468,9 +27511,11 @@ class LandQueue:
         head_ok = bool(SHA40.fullmatch(head)) and str(data.get("headRefOid") or "").lower() == head
         flow, run, why = land_own_red(answer, act, checks, head_ok)
         said = f"{answer.get('reason') or ''} {act.get('why') or ''}"
+        first = LAND_OWN_RED_JOB.search(said)
+        rest = said[first.end():] if first else ""
         stopped = "refused at setup by its runner" if LAND_SETUP_REFUSED in said else (
-            "stopped by SIGTERM with no failing test" if (first := LAND_OWN_RED_JOB.search(said))
-            and said[first.end():].startswith(LAND_SIGTERM_RED) else "")
+            "stopped by SIGTERM with no failing test" if rest.startswith(LAND_SIGTERM_RED) else
+            "infra, not a verdict (base_red_excuse.py: it needs a re-run)" if rest.startswith(LAND_INFRA_RED) else "")
         setup = bool(run) and bool(stopped)
         rule = land_unrelated_rule(repo, flow, self.config()) if run and not setup else None
         if run and rule is None and not setup:
