@@ -25793,6 +25793,39 @@ class ConcurrentWaitsRestTest(Base):
         self.assertTrue(all(r[3] >= 0 and r[4] >= 1 for r in timed), timed)
 
 
+class LongWaitUpstreamPaceTest(Base):
+    """cmux-cp-2, 2026-11-28 21:2x-22:2xZ: the broker host read a long wait's PR over REST every LONG_WAIT_FACTOR x
+    CYCLE = 120 s, the very age at which a lane VM's wait reads GitHub itself (UPSTREAM_DIRECT_AFTER), so lane waits'
+    copies sat at p50 126-146 s and each made its own ~7-GET direct read: 995 App/h of "glaeda-upstream". The long-wait
+    pace stays under the lane's bound, less the lane's own upstream lag."""
+
+    def entry(self, fetched_ago: float) -> dict:
+        now = self.daemon.now
+        return {"key": "pr:o/r#7", "touched": now, "waitedAt": now, "waitBegan": now - 2 * gg.LONG_WAIT_AFTER,
+                "cache": {"data": {"state": "OPEN"}, "dataAt": now - fetched_ago, "fetchedAt": now - fetched_ago}}
+
+    def due_after(self, fetched_ago: float) -> bool:
+        self.daemon.now = NOW
+        self.daemon.paths["pr"] = "rest"
+        self.daemon.last_cycle["pr"] = NOW - gg.CYCLE  # a full cycle: the per-key pace decides
+        with mock.patch.object(self.daemon, "mode", lambda bucket: "normal"), \
+                mock.patch.object(self.daemon, "route", lambda kind: "rest"), \
+                mock.patch.object(self.daemon, "stream_quiet", lambda e: False):
+            return any(e["key"] == "pr:o/r#7" for e in self.daemon.due("pr", [self.entry(fetched_ago)]))
+
+    def test_a_long_waits_copy_never_ages_past_a_lanes_direct_read_bound(self) -> None:
+        self.assertLess(gg.LONG_WAIT_UPSTREAM_MAX + gg.UPSTREAM_EVERY + gg.TICK, gg.UPSTREAM_DIRECT_AFTER)
+        self.assertLess(gg.CYCLE, gg.LONG_WAIT_UPSTREAM_MAX, "long waits still read less often than short ones")
+
+    def test_a_long_wait_over_rest_is_read_by_ninety_seconds_not_one_twenty(self) -> None:
+        # due once the copy is want less half a cycle old: before 120 - 30 = 90 s, after 90 - 30 = 60 s
+        self.assertFalse(self.due_after(gg.CYCLE - 10))
+        self.assertTrue(self.due_after(gg.CYCLE + 15))
+        with mock.patch.object(gg, "LONG_WAIT_UPSTREAM_MAX", float("inf")):  # the old pace
+            self.assertFalse(self.due_after(gg.CYCLE + 15))
+            self.assertTrue(self.due_after(gg.CYCLE * gg.LONG_WAIT_FACTOR - gg.CYCLE / 2))
+
+
 class RestPrefetchTest(Base):
     """huge-blue 2026-11-22: ~650 waited PRs over REST with GraphQL stopped, one PR read at a time at ~2 s a read (each
     request ~0.2-0.6 s, sent one after another), so a pass over them took ~1300 s however few requests each read cost.
