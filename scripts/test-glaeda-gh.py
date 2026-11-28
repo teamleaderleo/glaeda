@@ -25794,36 +25794,40 @@ class ConcurrentWaitsRestTest(Base):
 
 
 class LongWaitUpstreamPaceTest(Base):
-    """cmux-cp-2, 2026-11-28 21:2x-22:2xZ: the broker host read a long wait's PR over REST every LONG_WAIT_FACTOR x
-    CYCLE = 120 s, the very age at which a lane VM's wait reads GitHub itself (UPSTREAM_DIRECT_AFTER), so lane waits'
-    copies sat at p50 126-146 s and each made its own ~7-GET direct read: 995 App/h of "glaeda-upstream". The long-wait
-    pace stays under the lane's bound, less the lane's own upstream lag."""
+    """Broker host over REST, 2026-11-28 21:2x-22:2xZ: a long wait's PR was read every LONG_WAIT_FACTOR x CYCLE = 120 s,
+    the very age at which a lane VM's wait reads GitHub itself (UPSTREAM_DIRECT_AFTER), so lane waits' copies sat at p50
+    126-146 s and each made its own ~7-GET direct read: 995 App/h of "glaeda-upstream". A long wait a downstream host
+    waits on keeps the plain cycle; this host's own long waits keep the slow pace (CmuxWaitsRestCostTest)."""
 
-    def entry(self, fetched_ago: float) -> dict:
+    def entry(self, fetched_ago: float, reader: str) -> dict:
         now = self.daemon.now
         return {"key": "pr:o/r#7", "touched": now, "waitedAt": now, "waitBegan": now - 2 * gg.LONG_WAIT_AFTER,
+                "readers": {reader: now - 200}, "reader": reader,
                 "cache": {"data": {"state": "OPEN"}, "dataAt": now - fetched_ago, "fetchedAt": now - fetched_ago}}
 
-    def due_after(self, fetched_ago: float) -> bool:
+    def due_after(self, fetched_ago: float, reader: str = "lane-vm/session:w") -> bool:
         self.daemon.now = NOW
         self.daemon.paths["pr"] = "rest"
         self.daemon.last_cycle["pr"] = NOW - gg.CYCLE  # a full cycle: the per-key pace decides
         with mock.patch.object(self.daemon, "mode", lambda bucket: "normal"), \
                 mock.patch.object(self.daemon, "route", lambda kind: "rest"), \
                 mock.patch.object(self.daemon, "stream_quiet", lambda e: False):
-            return any(e["key"] == "pr:o/r#7" for e in self.daemon.due("pr", [self.entry(fetched_ago)]))
+            return any(e["key"] == "pr:o/r#7" for e in self.daemon.due("pr", [self.entry(fetched_ago, reader)]))
 
-    def test_a_long_waits_copy_never_ages_past_a_lanes_direct_read_bound(self) -> None:
-        self.assertLess(gg.LONG_WAIT_UPSTREAM_MAX + gg.UPSTREAM_EVERY + gg.TICK, gg.UPSTREAM_DIRECT_AFTER)
-        self.assertLess(gg.CYCLE, gg.LONG_WAIT_UPSTREAM_MAX, "long waits still read less often than short ones")
+    def test_a_downstream_waits_copy_never_ages_past_its_direct_read_bound(self) -> None:
+        self.assertLess(gg.CYCLE + gg.UPSTREAM_EVERY + 2 * gg.TICK, gg.UPSTREAM_DIRECT_AFTER)
+        # read on every full cycle (as a short wait is), not every second one (120 s, the lane's bound)
+        self.assertTrue(self.due_after(gg.CYCLE + 2))
+        self.assertFalse(self.due_after(gg.CYCLE + 2, reader="session:here"))
+        # a downstream reader gone quiet (no restamp within READER_REFRESH + WAIT_INTEREST) no longer counts
+        self.daemon.now = NOW
+        stale = self.entry(gg.CYCLE + 2, "lane-vm/session:w")
+        stale["readers"] = {"lane-vm/session:w": NOW - gg.READER_REFRESH - gg.WAIT_INTEREST - 1}
+        self.assertFalse(self.daemon.downstream_waited(stale))
 
-    def test_a_long_wait_over_rest_is_read_by_ninety_seconds_not_one_twenty(self) -> None:
-        # due once the copy is want less half a cycle old: before 120 - 30 = 90 s, after 90 - 30 = 60 s
-        self.assertFalse(self.due_after(gg.CYCLE - 10))
-        self.assertTrue(self.due_after(gg.CYCLE + 15))
-        with mock.patch.object(gg, "LONG_WAIT_UPSTREAM_MAX", float("inf")):  # the old pace
-            self.assertFalse(self.due_after(gg.CYCLE + 15))
-            self.assertTrue(self.due_after(gg.CYCLE * gg.LONG_WAIT_FACTOR - gg.CYCLE / 2))
+    def test_a_long_wait_only_this_host_waits_on_keeps_the_slow_pace(self) -> None:
+        self.assertFalse(self.due_after(gg.CYCLE + 2, reader="session:here"))
+        self.assertTrue(self.due_after(gg.CYCLE * gg.LONG_WAIT_FACTOR - gg.CYCLE / 2, reader="session:here"))
 
 
 class RestPrefetchTest(Base):

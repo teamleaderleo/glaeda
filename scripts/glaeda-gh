@@ -1559,12 +1559,13 @@ REST_PREFETCH_HELD = 24
 # first ones did not.
 LONG_WAIT_AFTER = 900
 LONG_WAIT_FACTOR = 2
-# ... but never so slowly that a lane VM waiting through this host (upstream) calls its copy starved: that lane asks
-# every UPSTREAM_EVERY and reads GitHub itself once the copy is UPSTREAM_DIRECT_AFTER old (wait_starved). At 2 x 60 =
-# 120 s every long wait's copy crossed 120 s just before this host's next read (cmux-cp-2 over REST, 2026-11-28
-# 21:2x-22:2xZ: lane waits' copies p50 126-146 s, max 211-239 s; gcp-codex-lane-12 alone 209 counted REST of 431 sent
-# in the hour, all "glaeda-gh wait (direct read)", ~7 GETs each; fleet "glaeda-upstream" 995 App/h).
-LONG_WAIT_UPSTREAM_MAX = 90.0
+# ... except while a lane VM waits on it through this host (upstream; a HOST/ reader, downstream_waited): that lane asks
+# every UPSTREAM_EVERY and reads GitHub itself once its copy is UPSTREAM_DIRECT_AFTER old (wait_starved), and reads here
+# land on full cycles, so 2 x 60 = 120 s put every such copy past 120 s just before this host's next read (broker host
+# over REST, 2026-11-28 21:2x-22:2xZ: lane waits' copies p50 126-146 s, max 211-239 s; one lane VM alone 209 counted
+# REST of 431 sent in the hour, all "glaeda-gh wait (direct read)", ~7 GETs each; fleet "glaeda-upstream" 995 App/h).
+# Its key keeps the plain cycle (a copy at most CYCLE + UPSTREAM_EVERY + 2 TICK = 84 s old); this host's own long waits
+# keep the slow pace (CmuxWaitsRestCostTest's budget is theirs).
 REST_READ_MAX = {"pr": REST_CHECK_PAGES + REST_STATUS_PAGES + REST_RUN_PAGES + 5, "run": 2, "comment": 3,
                  "head": REST_CHECK_PAGES + REST_STATUS_PAGES + REST_RUN_PAGES + 1}
 
@@ -10157,6 +10158,13 @@ class Daemon:
         at = e.get("waitedAt")
         return isinstance(at, (int, float)) and self.now - at < WAIT_INTEREST
 
+    def downstream_waited(self, e: dict) -> bool:
+        """Whether a waiter on another host reads this key through this one (a HOST/ reader, upstream_read) lately, while
+        it is waited: that waiter reads GitHub itself once its copy is UPSTREAM_DIRECT_AFTER old (LONG_WAIT_AFTER)."""
+        # (a HOST/ reader is restamped only every READER_REFRESH while it stays the watch's latest)
+        return self.waited(e) and any("/" in r and self.now - t < READER_REFRESH + WAIT_INTEREST
+                                      for r, t in (e.get("readers") or {}).items())
+
     def last_read(self, e: dict) -> float:
         """When GitHub was last read for this entry, or a REST read of it last ended (a read that failed must move
         back too, or failing keys would hold the head of every tick): a controller-fed run's REST clock, else its
@@ -10606,8 +10614,8 @@ class Daemon:
                     continue  # the controller's issue_comment webhooks carry its new comments (merge_comments)
                 want = self.idle_interval(e, interval) if kind == "pr" and not terminal(kind, c.get("data")) else interval
                 if (kind == "pr" and path == "rest" and self.waited(e) and not terminal(kind, c.get("data"))
-                        and self.now - self.wait_start(e) >= LONG_WAIT_AFTER):
-                    want = max(want, min(interval * LONG_WAIT_FACTOR, LONG_WAIT_UPSTREAM_MAX))  # (a nudge still reads it)
+                        and self.now - self.wait_start(e) >= LONG_WAIT_AFTER and not self.downstream_waited(e)):
+                    want = max(want, interval * LONG_WAIT_FACTOR)  # a long wait over REST (a nudge still reads it)
                 if kind == "pr" and self.stream_quiet(e) and events_settled(c.get("data")):
                     # settled and its stream live and quiet since the read: a stream event nudges it (streams_tick)
                     if interval / 2 <= since < EVENT_BACKSTOP - interval / 2:
