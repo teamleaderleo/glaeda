@@ -19639,8 +19639,10 @@ def land_check_fingerprint(cache: dict | None) -> str:
 
 # The change feed (cmuxterm-hq goals/writes-over-reads.md, `glaeda-gh watch`). An agent waiting on a PR polled it:
 # a PR view every two minutes, or `status pr` again after every wake, and each read is a read call whether or not
-# anything moved (2026-11-28 10:48-12:07Z, one agent lane: 39 ticks over two PRs, 78 PR reads, 39 per landed PR,
-# for two merges glaeda-land pushed to the session anyway). The daemon already sees every change when it stores a read, so every
+# anything moved (2026-11-28 10:24-12:10Z, one agent lane: two waiters, 100 PR reads for two landed PRs, 50 per
+# landed PR, for two merges glaeda-land pushed to the session anyway). Those waiters were `gh pr view` loops; `wait
+# pr --until merged` already spends no GitHub read of its own (the daemon rules on it, subscribe_wait), so the
+# saving is a waiter on `wait` or `watch` instead of a loop of reads. The daemon already sees every change when it stores a read, so every
 # store that changes what a waiter acts on appends one line to events.jsonl, numbered by a version that only grows
 # (the Kubernetes resourceVersion shape): `watch --since V` answers the lines after V for the PRs named, and blocks
 # on the local file (no GitHub read) until there is one. Three kinds: pr_state (state, merge commit, head, draft, a
