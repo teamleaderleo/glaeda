@@ -16269,7 +16269,8 @@ class LaneVmFamiliesTest(unittest.TestCase):
     def test_the_git_cache_gives_back_its_left_partial_packs_any_run_and_its_mirrors_under_pressure(self) -> None:
         # fs-agent-lane-24, 2026-11-26: 24G in /var/cache/cmux/git-cache, 7.9G of it tmp_pack_* a stopped fetch's
         # index-pack left; cmux-disk counted it "unclassified" and found 0.0G reclaimable at 83%
-        self.assertEqual(self.lane(gd.GIT_CACHE_MIRRORS), [], "no cache, no family")
+        with mock.patch.object(gd, "GIT_CACHE_ROOT", self.base / "no-git-cache"):  # not this host's real cache
+            self.assertEqual(self.lane(gd.GIT_CACHE_MIRRORS), [], "no cache, no family")
         root = self.git_cache()
         cmux = self.git_cache_mirror(root, "manaflow-ai/cmux.git", 4,
                                      {"tmp_pack_left": 4.5, "tmp_pack_live": 0.1, ".tmp-9-pack-old.pack": 2,
@@ -16299,7 +16300,20 @@ class LaneVmFamiliesTest(unittest.TestCase):
         self.assertFalse((cmux / "objects/pack/.tmp-9-pack-old.pack").exists())
         for kept in ("tmp_pack_live", "tmp_pack_open", "pack-a.pack", "pack-a.idx"):
             self.assertTrue((cmux / "objects/pack" / kept).exists(), kept)
-        with mock.patch.object(gd, "ACTIVITY_MODE", "pressure"):
+        gib = 1024**3
+        with mock.patch.object(gd, "ACTIVITY_MODE", "pressure"), \
+                mock.patch.object(gd, "git_cache_free", return_value=(30 * gib, 100 * gib)):
+            # gcp-agent-lane-13/17, 2026-11-28: a pressure run at 30% free evicted the 19G cmux mirror, the cache
+            # refilled it (its floor is min(25%, 16G)), and the next run evicted it again: +20 GB/day each.
+            # Above the cache's refill floor a mirror stays.
+            items = self.survey(cache_fams, [])
+            for name in ("ghostty.git", "dl"):
+                self.assertEqual(items[name].verdict, "kept", (name, items[name].reasons))
+                self.assertIn("refill floor", " ".join(items[name].reasons))
+            self.assertEqual(gd.git_cache_floor_bytes(100 * gib), 16 * gib)
+            self.assertEqual(gd.git_cache_floor_bytes(40 * gib), 10 * gib)
+        with mock.patch.object(gd, "ACTIVITY_MODE", "pressure"), \
+                mock.patch.object(gd, "git_cache_free", return_value=(15 * gib, 100 * gib)):
             items = self.survey(cache_fams, opened)
             self.assertEqual(items["cmux.git"].verdict, "in-use", "a process holds a file in it")
             self.assertEqual(items["ghostty.git"].verdict, "in-use", "an upload-pack serving it holds its pack")

@@ -8445,15 +8445,24 @@ SESSION_HOLD_FAMILY_IDS = LANE_TMP_FAMILY_IDS | LANE_HOME_FAMILY_IDS | {"claude-
 #   GIT_CACHE_PARTIAL_IDLE_HOURS (the cache's own STALE_PARTIAL: every live writer touches its file) and no process
 #   holds them open. Nothing reads them: git never serves a tmp pack.
 # - GIT_CACHE_MIRRORS: a whole mirror, and the crates store, under pressure only, once nothing below it changed for
-#   GIT_CACHE_MIRROR_IDLE_HOURS and no process (an upload-pack serving it, a fill) has a file open in it. The cache
-#   refills a mirror on the next miss, and only above its own disk floor (cmux-git-cache room.rs), so an evicted
-#   mirror stays away until the host has room.
+#   GIT_CACHE_MIRROR_IDLE_HOURS and no process (an upload-pack serving it, a fill) has a file open in it, and only
+#   while free space is below the cache's own refill floor, min(25% of the disk, 16 GiB) (cmux-git-cache room.rs;
+#   git_cache_floor_keep). Above that floor the cache refills an evicted mirror on its next miss, so evicting at the
+#   30% pressure band was a loop: gcp-agent-lane-13/17 rewrote a 19 GB cmux mirror every day (2026-11-28).
 GIT_CACHE_ROOT = Path("/var/cache/cmux/git-cache")
 GIT_CACHE_PARTIAL = "git-cache-partial-writes"
 GIT_CACHE_MIRRORS = "git-cache-mirrors"
 GIT_CACHE_CRATES = "git-cache-crates"
 GIT_CACHE_PARTIAL_IDLE_HOURS = 1.0
 GIT_CACHE_MIRROR_IDLE_HOURS = 0.5
+GIT_CACHE_FLOOR_PERCENT = 25  # cmux-git-cache room.rs FREE_FLOOR_PERCENT
+GIT_CACHE_FLOOR_MAX_BYTES = 16 * 1024**3  # room.rs FREE_FLOOR_MAX_GIB
+
+
+def git_cache_floor_bytes(total: int) -> int:
+    return min(total * GIT_CACHE_FLOOR_PERCENT // 100, GIT_CACHE_FLOOR_MAX_BYTES)
+
+
 GIT_CACHE_OWNER = "cmux host git-cache (leo-workspace tools/lane_vm_git_cache.py)"
 ACPMUX_DEAD_STATUSES = frozenset({"closed"})  # acpmux's own: a closed session's folder goes at its purge
 SESSION_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -13621,6 +13630,9 @@ def _survey(families, idle_hours, min_bytes, known, evidence, defer_bulk=False,
             verdict = "report-only"
         elif reasons:
             verdict = "in-use"
+        elif why := git_cache_floor_keep(fam):
+            verdict = "kept"
+            reasons.append(why)
         elif fam.retired_only and not owner_retired(fam) and not worker_build_output(fam, path):
             verdict = "report-only"
         elif keep:
@@ -13697,6 +13709,32 @@ def _survey(families, idle_hours, min_bytes, known, evidence, defer_bulk=False,
 def free_bytes(path: Path) -> tuple[int, int]:
     u = shutil.disk_usage(path)
     return u.free, u.total
+
+
+def git_cache_free() -> tuple[int, int]:
+    return free_bytes(GIT_CACHE_ROOT)
+
+
+def git_cache_floor_keep(fam: "Family") -> str:
+    """A whole git-cache mirror (or the crates store) stays while its disk is above the cache's own fill floor.
+
+    The cache refills a missing mirror whenever free space after the fill stays above floor_bytes(total) =
+    min(25% of the disk, 16 GiB) (cmux-tui crates/cmux-git-cache room.rs). A pressure run evicts at 30% free, far
+    above that floor on any disk over ~53 GiB, so it deleted the 19 GB manaflow-ai/cmux mirror, the next clone
+    refilled it, and the next run deleted it again: gcp-agent-lane-13 +19.7 GB/day, gcp-agent-lane-17 +20.4 GB/day
+    of git-cache writes (2026-11-28). Evicting only below the floor gives back exactly what the cache would refuse
+    to refill, so an evicted mirror stays away and a kept one costs only its incremental fetches."""
+    if fam.id not in (GIT_CACHE_MIRRORS, GIT_CACHE_CRATES):
+        return ""
+    try:
+        free, total = git_cache_free()
+    except OSError:
+        return ""
+    floor = git_cache_floor_bytes(total)
+    if free > floor:
+        return (f"git cache: {free / GIB:.1f}G free is above its refill floor {floor / GIB:.1f}G "
+                "(room.rs), so evicting it only buys a refill")
+    return ""
 
 
 def filesystem_receipt_state(fss: list[Fs] | dict[int, Fs]) -> list[dict[str, Any]]:
