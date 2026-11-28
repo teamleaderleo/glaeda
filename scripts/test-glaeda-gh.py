@@ -39364,6 +39364,11 @@ class LandTest(Base):
         host = mock.patch.object(gg, "policy_host", lambda: "host")
         host.start()
         self.addCleanup(host.stop)
+        # these rows' timings (resend, give-up, stalled) are the far host's merge-train ones: the 1 h judgment bound
+        # (LAND_FORWARD_JUDGMENT_BOUND) has its own test, test_a_judgment_hand_off_is_taken_back_within_its_hour
+        bound = mock.patch.object(gg, "LAND_FORWARD_JUDGMENT_BOUND", gg.LAND_FORWARD_HELD_BOUND)
+        bound.start()
+        self.addCleanup(bound.stop)
         self.pr(LA)
         gg.land_request("land", "o/r#1", [], "host/lane", **({"sha": sha} if sha else {}))
         self.w.answers.append(refusal("unreadable", LA, {"kind": "retry"}, reason=self.UNREAD))
@@ -44158,6 +44163,24 @@ class LandTest(Base):
         e["refresh"] = {}
         self.assertFalse(self.q.refresh_due(e, self.w.cache[self.KEY]))  # a fresh copy: no read
 
+    def test_an_upstream_ws_check_wait_is_read_though_the_feed_is_quiet(self):
+        """teamleaderleo/leo-workspace#14869, 2026-11-28: ws-check green 19:21:56Z, its lane VM row judged again
+        only at 19:44:59Z: a ws_check_missing wait's copy was not re-read on an upstream host while the feed was quiet,
+        and a commit status never reaches the feed. A checks_running wait still trusts the quiet feed."""
+        self.pr(LA)
+        self.upstream = True
+        self.q = self.queue()
+        self.q.now = self.t
+        self.w.cache[self.KEY]["dataAt"] = self.t - gg.LAND_REFRESH_AFTER - 1
+        e = {"key": self.KEY, "state": "waiting", "wait": {"kind": "pr"}, "explain": {"code": "checks_running"},
+             "refresh": {"at": self.t - gg.LAND_REFRESH_AFTER - 1}}
+        with mock.patch.object(self.q, "feed_quiet", return_value=True):
+            self.assertFalse(self.q.refresh_due(e, self.w.cache[self.KEY]))  # the feed carries its runs
+            e["explain"] = {"code": "ws_check_missing"}
+            self.assertTrue(self.q.refresh_due(e, self.w.cache[self.KEY]))  # a status: read for, not waited out
+            e["refresh"] = {"at": self.t - 5}
+            self.assertFalse(self.q.refresh_due(e, self.w.cache[self.KEY]))  # read just now: paced
+
     def test_a_due_entry_on_a_host_with_its_own_login_reads_a_stale_copy_itself(self):
         """2026-11-22 01:00Z: a PR green and requested pinned three times sat on a copy 81 then 117 min old
         on a host with its own login (the nudge only marked it waited in a pass hours behind), so every judgment
@@ -45949,6 +45972,23 @@ class LandForwardTest(Base):
         self.assertIn("requested", e["stop"]["reason"])
         self.assertIn("16 h bound", e["stop"]["reason"])
         self.assertTrue([c for c in self.w.sent() if "forward_no_outcome" in c[-1]])
+
+    def test_a_judgment_hand_off_is_taken_back_within_its_hour(self):
+        # 2026-11-28: cmux#64596 and #52793 were handed off "unreadable here" (kind judgment): the far queue answered
+        # within a minute, the row stayed forwarded 16 h (LAND_FORWARD_HELD_BOUND). A judgment hand-off has 1 h.
+        self.forwarded_to_executor()
+        self.w.view_head = LA
+        with self.q.lock:
+            e = self.q.entries[self.KEY]
+            e["handedOff"] = {**(e.get("handedOff") or {}), "kind": "judgment"}
+            self.q.save(e)
+        e = self.hold_forwarded_for(gg.LAND_FORWARD_JUDGMENT_BOUND - 600)
+        self.assertNotIn("forwardTakenBack", e)
+        e = self.hold_forwarded_for(600 + gg.LAND_FORWARD_ASK_EVERY + 2)
+        self.assertEqual(e["forwardTakenBack"]["bound"], gg.LAND_FORWARD_JUDGMENT_BOUND)
+        self.assertLess(e["forwardTakenBack"]["held"], gg.LAND_FORWARD_HELD_BOUND / 4)
+        self.assertEqual(self.q.forward_bound_s({"handedOff": {"kind": "judgment"}}), gg.LAND_FORWARD_JUDGMENT_BOUND)
+        self.assertEqual(self.q.forward_bound_s({"handedOff": {"kind": "land"}}), gg.LAND_FORWARD_HELD_BOUND)
 
     def test_a_bound_on_another_utc_day_reads_with_its_date_and_hours_left(self):
         # lane-router, 2026-11-26: "taken back by 10:31:42Z" read at 19:36Z was tomorrow's 10:31, and read as past

@@ -19261,6 +19261,16 @@ LAND_FORWARD_OPEN = frozenset({"queued", "waiting_after", "judging", "acting", "
 # 8.8 h, p90 15.5 h, p95 15.7 h, max 18.5 h; 45 of those 193 rows were still open. A shorter bound takes back rows
 # the far queue merges later (2 h would have taken back 87 % of those merges).
 LAND_FORWARD_HELD_BOUND = 16 * 3600.0
+# A hand-off made because THIS VM could not read GitHub for the judgment (hand_off, kind "judgment": "unreadable here")
+# is not a land the far merge train holds for hours: it asks the far queue only to judge with its own login. The far
+# queue answers within a minute (its verdict is on the row: forwardHeld), and the 16 h above, sized from merge-train
+# holds, left such a row "forwarded" for 16 h whatever it answered. manaflow-ai/cmux#64596 (18:36Z) and #52793
+# (17:54Z, 2026-11-28) were handed off "unreadable here" and showed "taken back in 15.8 h"; 91 hand-offs that day, 181 in
+# 7 days. The goal no-stalled-work wants every stall gone within 2 h. So such a row has this bound, from its hand-off at
+# its head: past it the row is taken back and judged here again (forward_settle), and a hand-off after that take-back
+# at the same head starts the bound again (forward_bound_at), so a read that stays unreadable cycles hourly, never
+# sits. Detector: test-glaeda-gh.py LandForwardTest.test_a_judgment_hand_off_is_taken_back_within_its_hour.
+LAND_FORWARD_JUDGMENT_BOUND = 3600.0
 # A far row "queued" (taken, never judged) that long is a full worker pool, not a judgment in progress: forward_stalled
 # takes it back, or hands it off again, at most this many times a PR, then the far host's own answer stands.
 LAND_FORWARD_STALLED = 900.0
@@ -22488,6 +22498,12 @@ class LandQueue:
                   if h.get("event") in ("handed_off", "overflowed", "forward_resent")]
         return max(times) or float(e.get("updated") or 0)
 
+    def forward_bound_s(self, e: dict) -> float:
+        """The bound of forwarded E: LAND_FORWARD_JUDGMENT_BOUND when its hand-off was for a judgment this VM could not
+        read, LAND_FORWARD_HELD_BOUND otherwise."""
+        done = e.get("handedOff") if isinstance(e.get("handedOff"), dict) else {}
+        return LAND_FORWARD_JUDGMENT_BOUND if done.get("kind") == "judgment" else LAND_FORWARD_HELD_BOUND
+
     def forward_bound_at(self, e: dict) -> float:
         """Under the lock. When forwarded E was first handed off at its head (LAND_FORWARD_HELD_BOUND), kept on the
         row as forwardBound {at, head}: started at its first forward, restarted (at its newest hand-off) only by a
@@ -22495,6 +22511,13 @@ class LandQueue:
         head = str(e.get("pinSha") or (e.get("handedOff") or {}).get("head") or e.get("head") or "").lower()
         b = e.get("forwardBound") if isinstance(e.get("forwardBound"), dict) else {}
         at = float(b.get("at") or 0)
+        back = e.get("forwardTakenBack") if isinstance(e.get("forwardTakenBack"), dict) else {}
+        done = e.get("handedOff") if isinstance(e.get("handedOff"), dict) else {}
+        again = done.get("kind") == "judgment" and float(done.get("at") or 0) > float(back.get("at") or 0) > 0 \
+            and float(back.get("at") or 0) >= at  # handed off again after a take-back (LAND_FORWARD_JUDGMENT_BOUND)
+        if again:
+            e["forwardBound"] = {"at": min(float(done["at"]), self.now), "head": head}
+            return e["forwardBound"]["at"]
         if at > 0 and not land_head_moved(str(b.get("head") or ""), head) \
                 and not land_head_moved(head, str(b.get("head") or "")):
             if head and not b.get("head"):
@@ -22509,7 +22532,7 @@ class LandQueue:
         answers: past it from its first hand-off at this head and not yet taken back at it, or taken back at it
         LAND_FORWARD_GIVE_UP ago with still no outcome."""
         at = self.forward_bound_at(e)
-        if self.now - at <= LAND_FORWARD_HELD_BOUND:
+        if self.now - at <= self.forward_bound_s(e):
             return False
         back = e.get("forwardTakenBack") if isinstance(e.get("forwardTakenBack"), dict) else {}
         if float(back.get("at") or 0) >= at:
@@ -22979,6 +23002,7 @@ class LandQueue:
         BOUND: taken back past its own bound (LAND_FORWARD_HELD_BOUND) while its far host held it open; kept as
         forwardTakenBack (land status says it) and its requester is told as an fyi, naming the far row's last state."""
         b = dict(e.get("forwardBound") or {})
+        bound_s = self.forward_bound_s(e)  # before handedOff is dropped below
         held_s = round(self.now - float(b.get("at") or self.now))
         far = str(b.get("far") or (e.get("forwardHeld") or {}).get("state") or "no answer")
         n = int((e.get("forwardRelanded") or {}).get("n") or 0) + 1
@@ -23003,9 +23027,10 @@ class LandQueue:
         why = why or f"still open with no outcome from {host} past the give-up: landed here again, pinned"
         if bound:
             e["forwardBound"] = b
-            e["forwardTakenBack"] = {"at": self.now, "head": head, "from": host, "far": far, "held": held_s}
+            e["forwardTakenBack"] = {"at": self.now, "head": head, "from": host, "far": far, "held": held_s,
+                                     "bound": bound_s}
             why = (f"{host} held it open ({far}) {held_s / 3600:.1f} h after its first hand-off at this head, past "
-                   f"its {LAND_FORWARD_HELD_BOUND / 3600:.0f} h bound: taken back, landed here again, pinned")
+                   f"its {bound_s / 3600:.0f} h bound: taken back, landed here again, pinned")
         self.history(e, "forward_relanded", head=head[:12], was=host, why=why)
         self.save(e)
         log({"event": "land-forward-relanded", "key": e["key"], "head": head[:12], "was": host,
@@ -23013,7 +23038,7 @@ class LandQueue:
         if bound:
             self.notify(e, e.get("requester") or "",
                         f"glaeda land: {self.url(e)} was handed to {host} {held_s / 3600:.1f} h ago and {host} still "
-                        f"holds it open ({far}) with no verdict, past the {LAND_FORWARD_HELD_BOUND / 3600:.0f} h bound "
+                        f"holds it open ({far}) with no verdict, past the {bound_s / 3600:.0f} h bound "
                         f"of a forwarded land: taken back and landed again, pinned at {head[:12]}. `glaeda-gh land "
                         f"status {key_name(e['key'])}` follows it; if it again gets no verdict within "
                         f"{LAND_FORWARD_GIVE_UP / 3600:.0f} h it stops forward_no_outcome",
@@ -23045,8 +23070,8 @@ class LandQueue:
         if bound:  # its own bound ran out twice: say what the far host last said, and tell the requester
             first = min(first, float((e.get("forwardBound") or {}).get("at") or first))
             far = str((e.get("forwardHeld") or {}).get("state") or back.get("far") or "no answer")
-            cause += (f"; {host} held it open ({far}) past its {LAND_FORWARD_HELD_BOUND / 3600:.0f} h bound "
-                      f"(LAND_FORWARD_HELD_BOUND), it was taken back at {utc_clock(float(back['at']))} and that "
+            cause += (f"; {host} held it open ({far}) past its {float(back.get('bound') or LAND_FORWARD_HELD_BOUND) / 3600:.0f} h bound "
+                      f"(LAND_FORWARD_HELD_BOUND, LAND_FORWARD_JUDGMENT_BOUND for a judgment hand-off), it was taken back at {utc_clock(float(back['at']))} and that "
                       f"got no verdict in {LAND_FORWARD_GIVE_UP / 3600:.0f} h either")
             # once per take-back (LAND_NOTICE_SUPERSEDE's comment): a re-arm by the far host's answer and the next
             # give-up on the same take-back is no new word
@@ -25280,7 +25305,14 @@ class LandQueue:
                   and not (_finite(last) and last >= asked))
         if not before and self.now - at < LAND_REFRESH_AFTER:
             return False  # fresh
-        urgent = e["state"] == "queued" or (e.get("wait") or {}).get("kind") == "head_change"
+        # LAND_STATUS_WAIT on an upstream host too: the ws-check post the row waits for reaches no feed, so a quiet
+        # feed is no reason to skip the read, and it is read as soon as a pushed head is (LAND_REFRESH_AFTER). Before,
+        # only a host with its own login read for it (checks_wait below); a lane VM's row slept on the feed-quiet skip
+        # to LAND_FEED_QUIET_MAX from its copy, then LAND_REFRESH_EVERY: teamleaderleo/leo-workspace#14869, ws-check
+        # green 19:21:56Z, judged again 19:44:59Z (fp_moved); one lane VM, 24 h to 2026-11-28 19:45Z: 7 of the
+        # 15 rows merged after a ws_check_missing wait merged more than 5 min after green (5.0-23.0 min).
+        status_wait = e["state"] == "waiting" and (e.get("explain") or {}).get("code") in LAND_STATUS_WAIT
+        urgent = e["state"] == "queued" or (e.get("wait") or {}).get("kind") == "head_change" or status_wait
         own = not self.reads_upstream()
         every = LAND_OWN_REFRESH_AFTER if own else LAND_REFRESH_AFTER if urgent else LAND_REFRESH_EVERY
         owed = isinstance(e.get("refreshDeferred"), (int, float)) and not isinstance(e.get("refreshDeferred"), bool)
@@ -25307,7 +25339,8 @@ class LandQueue:
             if (not stale_request and not checks_wait and not owed) \
                     or (len(self.own_refreshed) >= LAND_OWN_REFRESH_MAX and not before and not owed):
                 return False  # a held conflict stop's one read is the request's own, past the host cap
-        if not before and not checks_wait and self.now - at < LAND_FEED_QUIET_MAX and self.feed_quiet(e["key"], "", at):
+        if not before and not checks_wait and not (status_wait and not own) \
+                and self.now - at < LAND_FEED_QUIET_MAX and self.feed_quiet(e["key"], "", at):
             if e.get("feedNoRefresh") != at:  # counted once per copy not re-read, not per pass
                 e["feedNoRefresh"] = at
                 self.count("feed_norefresh")
@@ -31068,7 +31101,7 @@ def land_line(e: dict, now: float, latch: Any = LAND_LATCH_READ, queue: dict | N
         # when it is taken back whatever that host answers
         far = str((e.get("forwardHeld") or {}).get("state") or "")
         taken = _finite(back.get("at")) and float(back["at"]) >= float(fb["at"])
-        due = float(back["at"]) + LAND_FORWARD_GIVE_UP if taken else float(fb["at"]) + LAND_FORWARD_HELD_BOUND
+        due = float(back["at"]) + LAND_FORWARD_GIVE_UP if taken else float(fb["at"]) + (LAND_FORWARD_JUDGMENT_BOUND if (e.get("handedOff") or {}).get("kind") == "judgment" else LAND_FORWARD_HELD_BOUND)
         bits.append(f"handed to {e.get('forwardedTo') or 'another host'} {max(0.0, now - float(fb['at'])) / 3600:.1f} h ago"
                     + (f", held {far} there" if far else "")
                     + (f"; {'stops' if taken else 'taken back'} {utc_when(due, now)}"))
