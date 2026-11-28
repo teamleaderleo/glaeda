@@ -203,6 +203,9 @@ on a faster path:
 - **Rollback.** fast-patch rolls back when the daemon is not on the new bytes within its bound.
 - **Record.** Every run appends a line to `~/.local/state/fast-patch/runs.jsonl`. The line carries
   `seconds`, `fetchedS` and `swapS`, plus `deferred` when land work held the hand-over.
+- **Ahead of the release.** Until a release includes the commit, the updater leaves fast-patch's bytes alone and
+  names them in `converge.json` as `running.tools.fastPatched` (`{tool: commit}`), so a tool whose bytes are not
+  `running.tag`'s says why. A tool that differs and is not named there is drift, and the next run reinstalls it.
 
 ## Rings
 
