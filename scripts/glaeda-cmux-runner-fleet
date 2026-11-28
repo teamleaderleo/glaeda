@@ -1028,6 +1028,51 @@ def _instance_span(count: int) -> str:
     return "0" if count <= 1 else f"0-{count - 1}"
 
 
+# LEFT_THE_ROLE: a manifest host that opts out of macOS jobs (hosts[name].macosJobs.status "out") is no runner member,
+# and members() skips it, so until 2026-11-28 an apply never looked at it again and every pool instance it had kept its
+# LaunchAgent and registration. cmux11s-mac-mini went macosJobs via none / status out on 2026-11-27 to be the Slack cmux
+# bot's own Mac (Leo, 2026-11-27: "let's provision/reserve one and keep it clean for them and think ab how we maintain
+# it"); at 2026-11-28 23:10Z it still had ~20 glaeda runners online with the shared labels (mac-std, mac-gui, gateway,
+# dev, nightly), 4 of them busy with other people's PR jobs. Such a host is SURPLUS with a declared count of 0: the plan
+# names its installed pool instances, the apply retires each idle one (retire_surplus(member, 0)) and defers a busy one
+# to the next apply. Only an explicit "out" counts (and never a never_touch host): no other skipped host is reached.
+# A dedicated runner (instance-dedicated-NAME) is no pool instance and is never retired here.
+LEFT_ROLE_GATE = "left the runner role (macosJobs.status out)"
+
+
+def left_the_role(manifest: dict[str, Any], skipped: dict[str, str]) -> list[str]:
+    """The skipped hosts whose manifest entry opts out of macOS jobs (LEFT_THE_ROLE), never a never_touch one."""
+    hosts = manifest.get("hosts") if isinstance(manifest.get("hosts"), dict) else {}
+    untouched = {h.lower() for h in manifest.get("never_touch") or [] if isinstance(h, str)}
+    out = []
+    for name in sorted(skipped):
+        entry = hosts.get(name)
+        jobs = entry.get("macosJobs") if isinstance(entry, dict) else None
+        if isinstance(jobs, dict) and jobs.get("status") == "out" and name.lower() not in untouched:
+            out.append(name)
+    return out
+
+
+def left_role_row(member: str, entry: dict[str, Any], apply: bool) -> dict[str, Any]:
+    """LEFT_THE_ROLE: the row for a host that left the runner role: its pool instances to retire (plan) or retired."""
+    row: dict[str, Any] = {"member": member, "class": str(entry.get("class") or "-"), "runners": 0,
+                           "gatewayRunners": 0, "simRunners": 0, "smallRunners": 0, "capacityUnits": 0,
+                           "eligible": False, "gate": LEFT_ROLE_GATE, "leftRole": True}
+    if not apply:
+        installed, why = installed_pool_instances(member)
+        row["retire"] = installed if installed is not None else why
+        row["action"] = (f"retire pool instances {installed} when idle (left the runner role)" if installed
+                         else "nothing to retire" if installed == [] else f"retire not checked: {why}")
+        return row
+    results = retire_surplus(member, 0)
+    row["instances"] = results
+    deferred = [r for r in results if r.get("deferred")]
+    failed = [r for r in results if r.get("exit") not in (0, None) and not r.get("deferred")]
+    row["action"] = ("failed" if failed else "retire when idle" if deferred
+                     else "retired" if results else "nothing to retire")
+    return row
+
+
 def keep_surplus(member: str, count: int) -> list[dict[str, Any]]:
     """SURPLUS_AFTER_DECLARED: the surplus instances, each left installed and reported (deferred), when a declared
     instance did not apply: the next apply retires them once the declared ones are up."""
@@ -1618,6 +1663,10 @@ def main(argv: list[str] | None = None) -> int:
             concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         futures = {pool.submit(one_member, m, s, args, manifest, Path(tmp)): m for m, s in chosen.items()}
         futures.update({pool.submit(retire_try_host, m, args.apply): m for m in trying})
+        left = left_the_role(manifest, skipped)  # LEFT_THE_ROLE
+        futures.update({pool.submit(left_role_row, m, manifest["hosts"][m], args.apply): m for m in left})
+        for member in left:
+            skipped.pop(member, None)
         rows = [f.result() for f in concurrent.futures.as_completed(futures)]
     rows.sort(key=lambda r: r["member"])
     if args.output == "json":
