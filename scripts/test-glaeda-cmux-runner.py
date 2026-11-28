@@ -3890,7 +3890,7 @@ class HookTest(unittest.TestCase):
         try:
             refused = self.job("sign-nightly-identity-legacy", "s0", 14, None, "--gui-wait", "0", env=legacy)
             self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
-            self.assertIn(f"1 process(es) of an earlier job still run in a runner's _work (pids {leftover})",
+            self.assertIn(f"1 process(es) of an earlier job still run in a runner's _work (pids {leftover} in actions-runner-glaeda-7)",
                           refused.stdout)
             self.assertNotIn("GLAEDA_JOB_CLAIM", github_env.read_text() if github_env.exists() else "")
             self.assertTrue(self.lock_free(), "the refused job let go of everything it took")
@@ -4171,6 +4171,25 @@ class HookTest(unittest.TestCase):
                             ("LSOF", "/usr/bin/true"), ("LSOF", "/nonexistent/lsof")):
             with self.subTest(name=name, value=value), mock.patch.object(hook, name, value):
                 self.assertIsNone(hook.stray_job_processes(self.dir, os.getpid()))
+
+    def test_stray_job_processes_name_each_pids_runner(self) -> None:
+        """STRAY_NAMES_ITS_RUNNER: the drain note names the runner each stray works in, not pids alone."""
+        work = self.dir / "actions-runner-glaeda-trusted-main" / "_work" / "cmux"
+        work.mkdir(parents=True)
+        (self.dir / "actions-runner-glaeda" / "_work").mkdir(parents=True)
+        started = subprocess.run(["/bin/sh", "-c", "/bin/sleep 60 >/dev/null 2>&1 & echo $!"], cwd=work,
+                                 capture_output=True, text=True, check=True)
+        leftover = int(started.stdout.strip())
+        try:
+            where: dict[int, str] = {}
+            stray = hook.stray_job_processes(self.dir, os.getpid(), where)
+            self.assertEqual(stray, [leftover])
+            self.assertEqual(where, {leftover: "actions-runner-glaeda-trusted-main"})
+        finally:
+            with contextlib.suppress(OSError):
+                os.kill(leftover, signal.SIGKILL)
+        self.assertEqual(hook.stray_note([3, 1, 2], {3: "a", 1: "b", 2: "a"}), "pids 3, 2 in a; pids 1 in b")
+        self.assertEqual(hook.stray_note([4], {}), "pids 4 in ?")
 
     def test_job_claim_names_only_a_whole_mini(self) -> None:
         github_env = self.dir / "env"
@@ -7804,6 +7823,44 @@ time.sleep(60)
             self.assertEqual(status, 0, admitted)
         finally:
             self.ci_step("release", "--job-key", "drain-2-1")
+
+    def test_cmux_cis_own_runner_pause_never_drains_the_host(self) -> None:
+        """HOST_DRAIN_OWN_PAUSE: a simulator or look hold's worker marks every runner but the nightly slot with the
+        lend drain (CMUX_CI_DRAIN_BY), and a blind CuaDriver marks the gui runner (CMUX_CI_GUI_PAUSE_BY). On a mini
+        with no nightly slot those cover every runner, and the host read as hand-drained: fits [] and admit refused
+        the held step itself (2026-11-28 14:01Z cmux22 1/1, cmux23 21/21, cmux33 6/6, cmux26-32 23/24 + 1 blind,
+        while 114-123 simulator steps queued). Before: fits [] and "host draining: all 2 runners are draining for
+        cmux-ci lend drain: ...". A hand drain of every runner still drains the host."""
+        self.fleet()
+        worker = self.ci_worker()
+        watch = ("--watch-pid", str(worker.pid))
+        runners = [self.dir / "actions-runner-glaeda", self.dir / "actions-runner-glaeda-1"]
+        for runner in runners:
+            runner.mkdir()
+
+        def mark(runner: Path, by: str | None, reason: str) -> None:
+            doc = {"reason": reason, "until": time.time() + 600, "since": time.time() - 60}
+            if by is not None:
+                doc["by"] = by
+            (runner / hook.RUNNER_DRAIN_FILE).write_text(json.dumps(doc))
+
+        lend = "cmux-ci lend drain: a measurement waits for this mini"
+        for runner in runners:
+            mark(runner, hook.CMUX_CI_DRAIN_BY, lend)
+        self.assertIsNone(hook.host_drain(self.dir, time.time()), "the lend drain on every runner is no host drain")
+        self.assertEqual(self.fits(), ["light", "isolated"], "the held step's mini still offers its room")
+        mark(runners[1], hook.CMUX_CI_GUI_PAUSE_BY, "cmux-ci cua-driver blind")
+        self.assertEqual(self.fits(), ["light", "isolated"], "lend drain + a blind gui pause is no host drain")
+        try:
+            status, admitted = self.ci_step("admit", "--class", "light", "--job-key", "own-1-1", *watch)
+            self.assertEqual(status, 0, admitted)
+        finally:
+            self.ci_step("release", "--job-key", "own-1-1")
+        for runner in runners:
+            mark(runner, None, "a sandboxd restore")
+        status, result = self.ci_step("fits")
+        self.assertEqual((status, result["fits"]), (0, []), "a hand drain of every runner still drains the host")
+        self.assertEqual(result["refusal"], "host draining: all 2 runners are draining for a sandboxd restore")
 
     def test_ci_step_fits_is_unknown_while_an_admission_runs(self) -> None:
         self.fleet()
@@ -25184,6 +25241,52 @@ class GitShimTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.dir / "probed").exists())
         self.assertNotIn("going direct", result.stderr)
+
+
+class MirrorKickTest(unittest.TestCase):
+    """MIRROR_KICK: a push job on a kept branch whose commit the mirror lacks starts a mirror pass at job-started and
+    logs the mirror record (run 46142021653: three jobs waited 90-180 s for a pass that never brought 435816af)."""
+
+    setUp, tearDown, git = GitShimTest.setUp, GitShimTest.tearDown, GitShimTest.git
+
+    def kick(self, sha: str, ref: str = "refs/heads/nightly-next", event: str = "push", **env: str) -> tuple[str, list]:
+        started: list = []
+        tool = self.dir / "glaeda-git-mirror"
+        tool.write_text("")
+        note = hook.mirror_miss_kick("manaflow-ai/cmux", self.mirror,
+                                     {**self.job_env, "GITHUB_SHA": sha, "GITHUB_REF": ref, "GITHUB_EVENT_NAME": event,
+                                      hook.MIRROR_KICK_ENV: os.fspath(tool), **env}, start=started.append)
+        return note, started
+
+    def test_a_miss_on_a_kept_branch_starts_one_pass_and_logs_the_record(self) -> None:
+        (self.mirror.parent / "cmux.json").write_text(json.dumps({
+            "time": "2026-11-28T12:38:00Z", "state": "fetch-failed", "fetched_at": "2026-11-28T11:50:00Z",
+            "fetch": {"ok": False, "via": "github", "errors": ["try 3: exit 128: The requested URL returned error: 403"],
+                      "proxy_errors": ["try 1: exit 128: Failed to connect to the proxy"]}}))
+        note, started = self.kick(self.pr_sha)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][-2:], [os.fspath(self.dir / "glaeda-git-mirror"), "--apply"])
+        self.assertIn(f"lacks this run's nightly-next {self.pr_sha[:12]}", note)
+        self.assertIn("last pass fetch-failed", note)
+        self.assertIn("via github", note)
+        self.assertIn("Failed to connect to the proxy", note)
+        self.assertIn("started a mirror pass now", note)
+
+    def test_no_kick_when_the_mirror_has_it_or_the_job_is_not_a_kept_branch_push(self) -> None:
+        for sha, ref, event in ((self.main_sha, "refs/heads/nightly-next", "push"),
+                                (self.pr_sha, "refs/pull/1/merge", "pull_request"),
+                                (self.pr_sha, "refs/heads/nightly-next", "pull_request_target"),
+                                (self.pr_sha, "refs/heads/some-lane", "push")):
+            self.assertEqual(self.kick(sha, ref, event), ("", []), (sha, ref, event))
+        self.assertEqual(self.kick(self.pr_sha, GLAEDA_GIT_SHIM="0"), ("", []))
+        (self.mirror / "glaeda-repair-pending").write_text("")
+        self.assertEqual(self.kick(self.pr_sha), ("", []))
+
+    def test_no_record_and_no_tool_still_say_so(self) -> None:
+        note, started = self.kick(self.pr_sha, **{hook.MIRROR_KICK_ENV: os.fspath(self.dir / "absent")})
+        self.assertEqual(started, [])
+        self.assertIn("no mirror record", note)
+        self.assertIn("no glaeda-git-mirror at", note)
 
 
 class SubmoduleShimTest(unittest.TestCase):

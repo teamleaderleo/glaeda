@@ -12,7 +12,12 @@
 # Settings come from /Users/Shared/cmux-build-fleet/xcode/fleet-cas.env, which
 # `glaeda-fleet-cas writer` installs. The build command must add the plugin
 # settings from `fleet-cas-settings.sh`. Exit: the build's code; 3 if the node
-# is down (nothing is built); 4 if the build passed but no marker was written.
+# is down (nothing is built); 4 if the build passed but no marker was written;
+# 5 if the build failed while the node failed or skipped fleet-store calls, or
+# restarted or went down: a write Xcode got an error for leaves its compile
+# without its output ("cache poisoned", "makeBlob: missing object"), so that
+# red is the store's, not the commit's (2026-11-28: a feat-cmux-next head that
+# compiles green elsewhere failed exit 65 this way and paused the writer 6 h).
 # The writer node keeps its own copy of what it wrote, so a fleet store that is
 # emptied needs the writer's node store emptied too, or later markers can
 # claim entries the store lost. The build must use the fixed local CAS
@@ -47,6 +52,18 @@ instance() { count instance; }
 # A write that did not reach the fleet store (write_failed counts every write
 # Xcode got an error for), or a skipped fleet-store call.
 failures() { count write_failed write_refused up_errors up_skipped; }
+# Which fleet-store operations failed and why, and how the write queue fared:
+# the refusal names its cause ("cas_put timeout ... write queue: stalls 0, max
+# wait 410000 ms") instead of only a count (2026-11-28 cmux15: 7002 writes
+# failed waiting for a slot behind a slow store, while the store had 0 errors).
+causes() {
+  perl -e 'open my $f, "<", shift or exit 0; my $s = <$f>; my @o;
+    while ($s =~ /"(cas_get|cas_put|kv_get|kv_put|closure_get)":\{"calls":\d+,"errors":(\d+),"skipped":(\d+)[^}]*"last_failure_code":"(\w+)"/g) {
+      push @o, "$1 $2 failed $3 skipped (last: $4)" if $2 || $3 }
+    my %q; $q{$1} = $2 while $s =~ /"up_write_queue_(stalls|max_ms)":(\d+)/g;
+    push @o, "write queue: stalls $q{stalls}, max wait $q{max_ms} ms" if exists $q{stalls};
+    print join("; ", @o)' "$stats"
+}
 # Xcode talked to the node (a build without the plugin settings does not).
 activity() { count kv_get_hit kv_get_miss kv_put; }
 xcode=$(xcodebuild -version | awk '/Build version/ {print $3}')
@@ -59,7 +76,20 @@ i0=$(instance) f0=$(failures) a0=$(activity)
 [ -n "$i0" ] && [ -n "$f0" ] && [ -n "$a0" ] || { echo "cannot read $stats" >&2; exit 3; }
 "$@"
 rc=$?
-[ "$rc" -eq 0 ] || exit "$rc"
+if [ "$rc" -ne 0 ]; then
+  # A failed build: the commit's code, unless the node failed it (exit 5).
+  if ! "$ROOT/bin/fleet-cas-settings.sh" "$ROOT/fleet-cas.sock" >/dev/null; then
+    echo "fleet-cas: the build failed (exit $rc) and the node is down after it; a store fault, not $commit's" >&2
+    exit 5
+  fi
+  sleep 1  # the node rewrites stats.json every 500 ms
+  i1=$(instance) f1=$(failures)
+  if [ "$i1" != "$i0" ] || [ -z "$f1" ] || [ "$f1" != "$f0" ]; then
+    echo "fleet-cas: the build failed (exit $rc) while the node failed, skipped or restarted ($f0 -> ${f1:-?} failed or skipped calls); a store fault, not $commit's" >&2
+    exit 5
+  fi
+  exit "$rc"
+fi
 # A node that died late in the build and is not back yet left its last stats
 # behind: calls to the dead socket fail without being counted anywhere.
 "$ROOT/bin/fleet-cas-settings.sh" "$ROOT/fleet-cas.sock" >/dev/null || {
@@ -74,6 +104,7 @@ if [ "$i1" != "$i0" ]; then
 fi
 if [ -z "$f1" ] || [ "$f1" != "$f0" ]; then
   echo "fleet-cas: failed or skipped fleet-store calls during the build; no marker for $repo/$commit" >&2
+  why=$(causes); [ -z "$why" ] || echo "fleet-cas: $why" >&2
   exit 4
 fi
 if [ "$a1" = "$a0" ]; then
