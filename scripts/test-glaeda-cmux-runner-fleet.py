@@ -658,6 +658,25 @@ class FleetTest(unittest.TestCase):
         self.assertIsNone(got)
         self.assertIsNone(summary["poolUser"], "no poolUser: the pool runs as the member user, as before")
 
+    def test_pool_labels_name_only_the_pool_xcode(self) -> None:
+        """POOL_LABEL_FOLLOWS_XCODE: every job gets the pool Xcode (the class receipt's build), so a runner's pool
+        labels name only that version, while xcode-<v> still lists each ready app. 2026-11-28: a class receipt on 26.6
+        beside a manifest listing 27.2 first gave runners glaeda-std-xcode-27.2, and 27.2-pinned jobs built with 26.6."""
+        labels = load_labels_module()
+        manifest = json.loads(json.dumps(MANIFEST))
+        manifest["defaults"]["xcode"]["apps"] = [
+            {"path": "/Applications/Xcode_27.2.app", "version": "27.2", "build": "27B52"},
+            {"path": "/Applications/Xcode_26.6.app", "version": "26.6", "build": "17F113"}]
+        for accepted, pool, other in ((None, "27.2", "26.6"), ("17F113", "26.6", "27.2"), ("27B52", "27.2", "26.6")):
+            with self.subTest(accepted=accepted):
+                summary, why = labels.member_labels(manifest, "mini-a", lambda app: True, accepted_build=accepted)
+                self.assertIsNone(why)
+                self.assertEqual(summary["pools"], [f"glaeda-std-xcode-{pool}"])
+                self.assertNotIn(f"glaeda-std-xcode-{other}", summary["labels"])
+                self.assertIn(f"glaeda-std-xcode-{pool}", summary["labels"])
+                self.assertTrue({"xcode-27.2", "xcode-26.6"} <= set(summary["labels"]))
+                self.assertEqual(summary["xcodeApps"][0], f"/Applications/Xcode_{pool}.app")
+
     def test_a_repo_dedicated_only_member_needs_no_org_group_but_every_other_member_does(self) -> None:
         """REPO_DEDICATED_ONLY: a dedicatedOnly member whose only runners are repository-scoped dedicated ones
         registers nothing in the org group, so the apply neither lists the group (an org-admin read) nor refuses on
