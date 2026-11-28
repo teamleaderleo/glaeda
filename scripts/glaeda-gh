@@ -19460,6 +19460,13 @@ def land_requester_from(given: str | None) -> tuple[str, str]:
     return (name if "/" in name else f"{policy_host()}/{name}"), source
 
 
+# The last line of a queued, unfinished land whose requester the land queue tells when it merges or stops: acpmux drops
+# the exit-0 end of a background task whose output ends with it (cmux `hub/bg_handoff.rs`), so the request
+# costs no wake of its own. One lane VM's 24 h (2026-11-28): 122 of 1,374 task-end wakes were land-request
+# ends. Leo: "not getting swamped by our own wake-ups, our own tool calls".
+LAND_HANDED_OFF = "acpmux: handed off: the land queue tells you when it merges or stops"
+
+
 def land_no_requester_note() -> str:
     """The line a land with nobody to tell prints. Over a plain ssh hop (SSH_CONNECTION, no reach variables) the
     caller's session never crosses, so a bare --notify has nothing to name: the line says the two forms that carry it.
@@ -31564,6 +31571,8 @@ def land_print_answer(out: dict, as_json: bool, key: str, where: str) -> None:
           + f"  (on {where})")
     if not out.get("requester"):
         say_waiting(land_no_requester_note())
+    elif out.get("ok") and out.get("state") not in LAND_DONE:
+        print(LAND_HANDED_OFF, flush=True)
 
 
 def land_progress(entry: Any) -> Any:
@@ -32257,6 +32266,8 @@ def cmd_land(target: str, after: list[str], notify: str | None, wait: float, as_
             say_waiting("next: glaeda-gh restart")
         elif not requester:
             say_waiting(land_no_requester_note())
+        elif state not in LAND_DONE:
+            print(LAND_HANDED_OFF, flush=True)
     if not running:
         return EXIT_DOWN
     if state == "merged":
