@@ -3752,6 +3752,15 @@ TIMEOUT_ENV = "GLAEDA_GH_TIMEOUT_CMD"  # a test's or an operator's coreutils tim
 DETACHED_BOUND = 600.0  # a fire-and-forget alert send (tell-coordinator, coord-alert) running longer is hung
 
 
+# A lane-gh child (a lane VM's broker reads: broker_transport's `call get`, `lane-gh gh`) is told its bound in
+# LANE_GH_DEADLINE_S, lane-gh's own deadline (leo-workspace tools/lane_gh_deadline.py), this much short of the kill,
+# so it ends by its own word. Untold, lane-gh keeps its 1440 s default: on a busy broker it waits out
+# "busy: admission queue full (the broker is CPU-bound); nothing was started, retry after 2s" answers, backing off to
+# 30 s, and the caller's bound killed it mid-wait. A lane VM, 2026-11-28: 78 of 352 land refreshes in 24 h said only
+# "GET pulls/N: no answer in its 25s share, twice", 48 of them 06:00-10:00Z; five rows 6-11 in a row, 16 row-hours,
+# while the same PR read in seconds outside the land path.
+LANE_GH_DEADLINE_ENV = "LANE_GH_DEADLINE_S"
+LANE_GH_ANSWER_MARGIN = 5.0
 DEADLINE_ENV = "CMUX_DEADLINE"  # unix seconds past which this process tree is over its bound (agent-orphan-reaper)
 DEADLINE_OWNER_ENV = "CMUX_DEADLINE_OWNER"  # the tool that set it
 DEADLINE_OWNER = "glaeda-gh"
@@ -3766,6 +3775,12 @@ def deadline_env(env: dict | None, seconds: float | None) -> dict | None:
     base = dict(os.environ if env is None else env)
     base[DEADLINE_ENV] = str(math.ceil(time.time() + max(0.0, seconds) + SELF_BOUND_SLACK + SELF_BOUND_KILL))
     base[DEADLINE_OWNER_ENV] = DEADLINE_OWNER
+    # lane-gh's own deadline inside this bound (LANE_GH_ANSWER_MARGIN), never later than one the caller already set
+    told = max(1.0, seconds - min(LANE_GH_ANSWER_MARGIN, seconds / 4))
+    with contextlib.suppress(ValueError, TypeError):
+        held = float(base.get(LANE_GH_DEADLINE_ENV) or "")
+        told = min(told, held) if held > 0 else told
+    base[LANE_GH_DEADLINE_ENV] = f"{told:g}"
     return base
 
 
@@ -5136,8 +5151,11 @@ def broker_transport(command: list[str], deadline: Callable[[], float]) -> Calla
         except ValueError:
             answer = None
         if not isinstance(answer, dict):
-            tail = (result.stderr or "").strip().splitlines()[-1:] or [f"exit {result.returncode}"]
-            raise WatchError(f"direct: {command[0]}: {tail[0]}"[:UPSTREAM_ERROR_MAX])
+            # lane-gh's reason, not only its closing line: at its deadline it ends "lane-gh: unknown, not failed: ...",
+            # after the line that says why (the broker socket's lag, the admission queue)
+            tail = [ln.strip() for ln in (result.stderr or "").strip().splitlines() if ln.strip()][-2:] \
+                or [f"exit {result.returncode}"]
+            raise WatchError(f"direct: {command[0]}: {' / '.join(tail)}"[:UPSTREAM_ERROR_MAX])
         status = answer.get("status")
         if not isinstance(status, int) or isinstance(status, bool):
             why = answer.get("error") if isinstance(answer.get("error"), str) else "no GitHub status"

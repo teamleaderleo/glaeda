@@ -27192,6 +27192,45 @@ class StaleDataTest(Base):
         self.assertEqual(len(timeouts), 2)
         self.assertIn("GET pulls/9: no answer in its 25s share, twice", str(stop.exception))
 
+    def test_a_broker_get_is_told_its_share_so_a_busy_broker_is_named(self) -> None:
+        """A lane VM, 2026-11-28 06:00-10:00Z: lane-gh, unbounded, waited out the broker's "admission queue full"
+        answers until the 25 s share killed it, so 48 land refreshes said only "no answer in its 25s share, twice". Its
+        deadline is now inside the share (deadline_env), so its last answer (the busy refusal) reaches the refresh,
+        which holds."""
+        seen = []
+        busy = {"ok": False, "error": "busy: admission queue full (the broker is CPU-bound); nothing was started, "
+                                      "retry after 2s"}
+
+        def fake(argv, timeout=None, input_text=None, env=None):
+            seen.append(timeout)
+            return subprocess.CompletedProcess(argv, 1, json.dumps(busy), "")
+        with mock.patch.object(gg, "run_bounded", fake):
+            send = gg.broker_transport(["/home/cmux/.local/bin/lane-gh", "call", "get"], lambda: time.monotonic() + 60)
+            status, _, body = send("GET", "https://api.github.com/repos/o/r/pulls/9", {}, None)
+        self.assertEqual(seen[0], gg.DIRECT_GET_SHARE)
+        told = gg.deadline_env(gg.direct_env(), gg.DIRECT_GET_SHARE)["LANE_GH_DEADLINE_S"]
+        self.assertEqual(float(told), gg.DIRECT_GET_SHARE - gg.LANE_GH_ANSWER_MARGIN)  # run_bounded's env
+        self.assertEqual(gg.deadline_env({"LANE_GH_DEADLINE_S": "7"}, 25)["LANE_GH_DEADLINE_S"], "7")  # never later
+        self.assertEqual(gg.deadline_env({}, 8)["LANE_GH_DEADLINE_S"], "6")  # a short bound keeps 3/4 of itself
+        said = json.loads(body)["message"]
+        self.assertEqual(status, 502)
+        self.assertIn("direct: busy: admission queue full", said)
+        self.assertTrue(gg.LAND_REFRESH_BROKER.search(said))
+
+    def test_a_broker_get_that_ends_at_its_deadline_keeps_its_reason(self) -> None:
+        """lane-gh at its deadline closes with "unknown, not failed"; the line before it says why."""
+        err = ("lane-gh: broker at /run/b.sock: no answer in 19.9s (reading the answer ran past it)\n"
+               "lane-gh: unknown, not failed: the request was sent and may have applied\n")
+
+        def fake(argv, timeout=None, input_text=None, env=None):
+            return subprocess.CompletedProcess(argv, 124, "", err)
+        with mock.patch.object(gg, "run_bounded", fake):
+            send = gg.broker_transport(["lane-gh", "call", "get"], lambda: time.monotonic() + 60)
+            with self.assertRaises(gg.WatchError) as stop:
+                send("GET", "https://api.github.com/repos/o/r/pulls/9", {}, None)
+        self.assertIn("no answer in 19.9s", str(stop.exception))
+        self.assertTrue(gg.LAND_REFRESH_BROKER.search(str(stop.exception)))
+
     def test_a_direct_read_never_writes_the_daemons_rest_spend(self) -> None:
         """The client's Daemon read rest-spend.json at construction; charging a REST read wrote that old copy back over
         the minutes the daemon counted since."""
