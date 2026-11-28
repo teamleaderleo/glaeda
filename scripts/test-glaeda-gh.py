@@ -35068,6 +35068,20 @@ class LandTest(Base):
         self.assertLess(self.t - start, gg.LAND_HEAD_TIMEOUT + 300)
         self.assertIn(f"land-judge explain o/r 1 --sha {LA}", e["stop"]["next"])
 
+    def test_an_update_noop_at_a_red_head_names_the_red_not_the_update(self):
+        # glaeda#3213 run 46179568524: the head held main, main's runs were green, the head's own job was red, and the
+        # stop said to run land-judge explain for "the rule that names the update". It names the head's red.
+        self.noop_update_pr(json.dumps({"s": "ahead", "b": 0}))
+        self.w.cache[self.KEY]["data"]["checks"] = [
+            {"name": "glaeda-gh-tests (2)", "workflow": "Verify", "conclusion": "FAILURE", "runId": 46179568524},
+            {"name": "lint", "workflow": "Verify", "conclusion": "SUCCESS", "runId": 46179568524}]
+        e = self.run_hour(lambda: refusal("tip_merge", LA, {"kind": "update_branch", "expected_head_sha": LA}),
+                          seconds=gg.LAND_UPDATE_ONCE, step=30.0)
+        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "update_branch_noop"))
+        self.assertIn("'Verify / glaeda-gh-tests (2)' (run 46179568524)", e["stop"]["reason"])
+        self.assertNotIn("lint", e["stop"]["reason"])
+        self.assertNotIn("the rule that names the update", e["stop"]["next"])
+
     def test_an_unread_compare_keeps_the_bounded_wait(self):
         self.noop_update_pr(None)
         e = self.run_hour(lambda: refusal("tip_merge", LA, {"kind": "update_branch", "expected_head_sha": LA}),

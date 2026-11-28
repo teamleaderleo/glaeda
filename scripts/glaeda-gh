@@ -18967,6 +18967,22 @@ def land_path_inert(path: str, rule: dict) -> bool:
     return hit("inert") and not hit("except")
 
 
+def land_own_reds(checks: Any, head: str, data_head: str, limit: int = 5) -> str:
+    """The red checks (LAND_RED_CONCLUSIONS) of HEAD that the cache's CHECKS hold, "'a' (run 1), 'b' (run 2)" (at most
+    LIMIT, then "and N more"); "" when the cache is not at HEAD or no check is red."""
+    if not isinstance(checks, list) or not data_head or data_head.lower() != head.lower():
+        return ""
+    seen: dict[str, Any] = {}
+    for c in checks:
+        if isinstance(c, dict) and str(c.get("conclusion") or "").upper() in LAND_RED_CONCLUSIONS:
+            name = f"{c.get('workflow')} / {c.get('name')}" if c.get("workflow") else str(c.get("name") or "?")
+            seen.setdefault(name, c.get("runId"))
+    items = [f"'{n}'" + (f" (run {r})" if isinstance(r, int) and not isinstance(r, bool) else "")
+             for n, r in seen.items()]
+    more = f" and {len(items) - limit} more" if len(items) > limit else ""
+    return ", ".join(items[:limit]) + more
+
+
 def land_own_red(answer: dict, act: dict, checks: list, head_ok: bool) -> tuple[str, int | None, str]:
     """(workflow, run, why-not) of the red land_judge's own_red answer names: the classifier's first unexcused job
     ("not excused: 'NAME'"), matched by name (or "WORKFLOW / NAME") among CHECKS' reds at the judged head (HEAD_OK).
@@ -28887,6 +28903,17 @@ class LandQueue:
                           NUDGE_MIN * 3)
                 return True
             if behind == 0:
+                own = land_own_reds(data.get("checks"), head, str(data.get("headRefOid") or ""))
+                if own:
+                    # The head holds its base, so the update cannot help: what land_judge's refusal rests on is the
+                    # head's own red (glaeda#3213 run 46179568524, main's runs green). Name it, not an update.
+                    self.stop(e, "update_branch_noop",
+                              f"land_judge names an update-branch at {head[:12]}, which already holds {base} "
+                              f"(GitHub's compare: behind by 0), so the update is not the fix: the head's own "
+                              f"red is {own}",
+                              f"fix or rerun that check, then glaeda-gh land {name} --sha <new head> (rerun: "
+                              f"gh run rerun RUN --failed); land-judge explain {repo} {number} --sha {head} --json")
+                    return True
                 self.stop(e, "update_branch_noop",
                           f"land_judge names an update-branch at {head[:12]}, which already holds {base} (GitHub's "
                           f"compare: behind by 0); the one sent {waited:.0f} s ago had nothing to merge ({said}), and "
