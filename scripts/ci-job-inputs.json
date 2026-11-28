@@ -28,6 +28,8 @@
     "inputs": [
       "config/gh-daemon.json",
       "scripts/benchmark-land-forward.py",
+      "scripts/glaeda-cmux-runner-hook",
+      "scripts/glaeda-disk",
       "scripts/glaeda-gh",
       "scripts/intent.py",
       "scripts/intent_aliases.json",

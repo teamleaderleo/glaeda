@@ -1641,6 +1641,28 @@ def fast_patched(gen: Path, name: str, have_sha: str, path: Path | None = None) 
             and SHA_RE.fullmatch(str(doc.get("commit"))) is not None and not release_descends_from(gen, doc["commit"]))
 
 
+def fast_patch_ahead(gen: Path, bin_dir: Path) -> dict[str, str]:
+    """{tool: commit} for each installed tool whose bytes are fast-patch's install of a main commit GEN does not
+    include, so not the release's. tool_drift rightly skips these, but the record named only the release: a
+    reader comparing a tool's bytes with `running.tag` found bytes no release had and nothing saying why (a lane
+    VM, 2026-11-28: glaeda-gh was main's newer commit, put live 2 s after its merge, and was read as unreviewed
+    code installed by hand)."""
+    try:
+        doc = json.loads(FAST_PATCH_LIVE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    tools = doc.get("tools") if isinstance(doc, dict) else None
+    out: dict[str, str] = {}
+    for name in sorted(tools) if isinstance(tools, dict) else []:
+        if "/" in str(name):
+            continue
+        have = file_sha256(bin_dir / str(name))
+        want_path = gen / "bin" / name if name == "glaeda-worktree-reclaim" else gen / "glaeda/scripts" / name
+        if have is not None and have != file_sha256(want_path) and fast_patched(gen, str(name), have):
+            out[str(name)] = str(doc["commit"])
+    return out
+
+
 def tool_drift(gen: Path, bin_dir: Path, gh_only: bool = False, update_only: bool = False) -> tuple[int, list[str]]:
     """(tools compared, tools whose installed bytes are not the release's). Only a tool both installed and
     in the release is compared: a host profile need not install every tool, and setup owns which. A
@@ -1734,6 +1756,9 @@ def observe(state_dir: Path = STATE_DIR, bin_dir: Path = BIN, home: Path = HOME,
         return out
     checked, drift = tool_drift(gen, bin_dir, gh_only, update_only)
     out["tools"] = {"checked": checked, "drift": drift}
+    ahead = fast_patch_ahead(gen, bin_dir)
+    if ahead:
+        out["tools"]["fastPatched"] = ahead
     # merge-to-live: when the release's commit landed on main (release.json `committed`, glaeda_release.py) and when
     # this host installed it
     try:

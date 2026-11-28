@@ -1784,8 +1784,12 @@ class UpdateTest(unittest.TestCase):
         newer = "f" * 40
         marker.write_text(json.dumps({"commit": newer, "tools": {"glaeda-worktree-reclaim": gu.file_sha256(reclaim)}}))
         with mock.patch.object(gu, "FAST_PATCH_LIVE", marker):
-            self.assertEqual(gu.observe(self.state, self.bin, self.root, self.root / "x")["tools"]["drift"], [])
+            tools = gu.observe(self.state, self.bin, self.root, self.root / "x")["tools"]
+            self.assertEqual(tools["drift"], [])
+            # the record says why the bytes are not the release's: fast-patch's commit, not a hand install
+            self.assertEqual(tools["fastPatched"], {"glaeda-worktree-reclaim": newer})
             self.assertNotIn("repair", self.apply(now + 1))
+            self.assertEqual(self.converge()["running"]["tools"]["fastPatched"], {"glaeda-worktree-reclaim": newer})
             self.assertIn(b"fast-patch", reclaim.read_bytes())
             # once the installed release includes the commit, the release's bytes are as new: drift again
             gen = gu.generation(self.state, gu.load_state(self.state)["current"])
@@ -1793,6 +1797,7 @@ class UpdateTest(unittest.TestCase):
                 file.write(newer + "\n")
             result = self.apply(now + 2)
             self.assertEqual(result["repair"], "reinstalled glaeda-worktree-reclaim")
+            self.assertNotIn("fastPatched", self.converge()["running"]["tools"])
             # bytes fast-patch did not name are drift as before
             reclaim.write_text("#!/bin/sh\n# a hand install\nexit 0\n")
             self.assertEqual(self.apply(now + 3)["repair"], "reinstalled glaeda-worktree-reclaim")

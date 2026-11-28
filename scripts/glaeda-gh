@@ -17391,7 +17391,7 @@ LAND_NO_DATA_WAIT = frozenset({"pr", "retry"})
 # until its owner cancelled and re-landed (the coordinator, 2026-11-26, from the mirror-fetch lane). Now a wait verdict
 # keeps the commit statuses its copy showed (feedVerdict "statuses", land_status_contexts); a copy read since it that
 # shows a status posted or changed is not feed-held, and for these codes the copy is re-read every
-# LAND_OWN_REFRESH_AFTER under the host's refresh cap, so the status post judges the row on the next sweep.
+# LAND_REFRESH_AFTER under the host's refresh cap, so the status post judges the row on the next sweep.
 LAND_STATUS_WAIT = frozenset({"ws_check_missing", "ws_check_not_run"})
 
 
@@ -17626,6 +17626,12 @@ LAND_TRAIN_HOLDER = re.compile(r"\b([\w.-]+/[\w.-]+#\d+) \(label [\w.-]+, head (
 # reported as cancelled) be rerun dozens of times (review of glaeda#2174, F2). The next names it and stops
 # "rerun_failed_cap". A new head starts the count again.
 LAND_RERUN_CAP = 3
+# LAND_STALE_ROUTE_ONCE: only a rerun actually sent counts toward LAND_RERUN_CAP. A stale_replay (STALE_REPLAY_BEHIND's
+# comment) sends no rerun: it takes a pinned base merge instead, once per (head, run) (e["staleRoutes"]). When that
+# merge brings no new head (the broker refused it: "no base merge now: the head is already a base merge"), the next
+# judgment reruns the run on its own merge commit anyway, and that rerun counts. Before, each stale_replay counted as a
+# rerun: manaflow-ai/cmux#64744 at 4416fffda5a0 (2026-11-28 13:47-14:03Z) stopped "rerun_failed_cap: run 46154047362
+# was rerun 3 times", three stale_replays whose base merges the broker refused, while that run stayed at attempt 1.
 # A rerun of a pull_request run (`--failed`, one job, the whole run) keeps the run's merge commit: refs/pull/N/merge as
 # GitHub built it when the run was created, never a fresh one. A red the base fixed after that merge is replayed and
 # fails again (2026-11-22: cmux run 44964926915 attempt 3, 02:42Z, re-tested a 00:05Z merge that lacked base fix
@@ -18359,6 +18365,66 @@ LAND_UNION_REPACK_DEADLINE = 300.0
 # fixed the record; hq#32592 the broker's own union merge). Union is right for a record's body, never for its keys:
 # union_plan keeps one entry per frontmatter key in each path git's plain merge conflicts on, the side's that changed
 # it from the merge base, the head's when both did (it lands after the base).
+# LAND_HOOK_PIN: a conflict confined to glaeda-disk's CMUX_NEXT_DRAIN_HOOK_SHA256 sha lines is settled here. Every PR
+# that changes scripts/glaeda-cmux-runner-hook appends its sha there (glaeda_hook_pin.py), at the same spot as every
+# other such PR, so git's line merge conflicts on each landing: teamleaderleo/glaeda#3075 stopped three times on it
+# (2026-11-27/28), each resolved by hand as "main's pins, then the merged hook's sha". The pins cannot take
+# merge=union: glaeda-disk is code, installed to ~/.local/bin as one file, and cmuxterm-hq's
+# glaeda_signing_hooks_sync.py reads the block from it. So union_plan settles exactly that by hand-resolution rule:
+# main's side of each conflicted hunk (the head's own pin hashes hook bytes that never land), then the merged tree's
+# hook sha moved last, as glaeda_hook_pin.py would on the merged checkout. Any other conflicted line, or a conflict in
+# any other file, is still a true conflict. The merge's head then runs the repo's CI like any push.
+# Detector: test-glaeda-gh.py test_a_conflict_only_in_the_hook_pin_block_is_settled_and_repinned.
+LAND_HOOK_PIN_DISK = "scripts/glaeda-disk"
+LAND_HOOK_PIN_HOOK = "scripts/glaeda-cmux-runner-hook"
+LAND_HOOK_PIN_OPEN = "CMUX_NEXT_DRAIN_HOOK_SHA256 = frozenset({"
+LAND_HOOK_PIN_LINE = re.compile(r'    "[0-9a-f]{64}",')
+
+
+def land_hook_pin_settle(text: str, hook_sha: str) -> str | None:
+    """TEXT (glaeda-disk with git's conflict markers) with each conflicted hunk taking the base's side and HOOK_SHA last
+    in the pin block (LAND_HOOK_PIN); None when a hunk lies outside the block or holds anything but pin lines."""
+    if not re.fullmatch(r"[0-9a-f]{64}", hook_sha or ""):
+        return None
+    lines, out, i, inside, settled = text.split("\n"), [], 0, False, False
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("<<<<<<< "):
+            ours, ancestor, theirs, part, i = [], [], [], "ours", i + 1
+            while i < len(lines) and not lines[i].startswith(">>>>>>> "):
+                if lines[i].startswith("||||||| ") and part == "ours":
+                    part = "ancestor"
+                elif lines[i] == "=======" and part in ("ours", "ancestor"):
+                    part = "theirs"
+                else:
+                    {"ours": ours, "ancestor": ancestor, "theirs": theirs}[part].append(lines[i])
+                i += 1
+            if (i >= len(lines) or part != "theirs" or not inside
+                    or not all(LAND_HOOK_PIN_LINE.fullmatch(x) for x in ours + ancestor + theirs)):
+                return None
+            out.extend(theirs)  # the base's pins (merge-tree HEAD BASE: theirs is the base)
+            settled, i = True, i + 1
+            continue
+        if line.startswith(("=======", "||||||| ", ">>>>>>> ")) and not inside:
+            return None
+        out.append(line)
+        if line == LAND_HOOK_PIN_OPEN:
+            inside = True
+        elif inside and line == "})":
+            inside = False
+        i += 1
+    if not settled:
+        return None
+    start = out.index(LAND_HOOK_PIN_OPEN) + 1
+    end = start
+    while end < len(out) and LAND_HOOK_PIN_LINE.fullmatch(out[end]):
+        end += 1
+    if end >= len(out) or out[end] != "})":
+        return None
+    pins = [x for x in out[start:end] if x != f'    "{hook_sha}",'] + [f'    "{hook_sha}",']
+    return "\n".join(out[:start] + pins + out[end:])
+
+
 LAND_FRONT_KEY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*:(?:\s|$)")
 
 
@@ -18907,6 +18973,22 @@ def land_path_inert(path: str, rule: dict) -> bool:
     return hit("inert") and not hit("except")
 
 
+def land_own_reds(checks: Any, head: str, data_head: str, limit: int = 5) -> str:
+    """The red checks (LAND_RED_CONCLUSIONS) of HEAD that the cache's CHECKS hold, "'a' (run 1), 'b' (run 2)" (at most
+    LIMIT, then "and N more"); "" when the cache is not at HEAD or no check is red."""
+    if not isinstance(checks, list) or not data_head or data_head.lower() != head.lower():
+        return ""
+    seen: dict[str, Any] = {}
+    for c in checks:
+        if isinstance(c, dict) and str(c.get("conclusion") or "").upper() in LAND_RED_CONCLUSIONS:
+            name = f"{c.get('workflow')} / {c.get('name')}" if c.get("workflow") else str(c.get("name") or "?")
+            seen.setdefault(name, c.get("runId"))
+    items = [f"'{n}'" + (f" (run {r})" if isinstance(r, int) and not isinstance(r, bool) else "")
+             for n, r in seen.items()]
+    more = f" and {len(items) - limit} more" if len(items) > limit else ""
+    return ", ".join(items[:limit]) + more
+
+
 def land_own_red(answer: dict, act: dict, checks: list, head_ok: bool) -> tuple[str, int | None, str]:
     """(workflow, run, why-not) of the red land_judge's own_red answer names: the classifier's first unexcused job
     ("not excused: 'NAME'"), matched by name (or "WORKFLOW / NAME") among CHECKS' reds at the judged head (HEAD_OK).
@@ -19185,6 +19267,16 @@ LAND_FORWARD_OPEN = frozenset({"queued", "waiting_after", "judging", "acting", "
 # 8.8 h, p90 15.5 h, p95 15.7 h, max 18.5 h; 45 of those 193 rows were still open. A shorter bound takes back rows
 # the far queue merges later (2 h would have taken back 87 % of those merges).
 LAND_FORWARD_HELD_BOUND = 16 * 3600.0
+# A hand-off made because THIS VM could not read GitHub for the judgment (hand_off, kind "judgment": "unreadable here")
+# is not a land the far merge train holds for hours: it asks the far queue only to judge with its own login. The far
+# queue answers within a minute (its verdict is on the row: forwardHeld), and the 16 h above, sized from merge-train
+# holds, left such a row "forwarded" for 16 h whatever it answered. manaflow-ai/cmux#64596 (18:36Z) and #52793
+# (17:54Z, 2026-11-28) were handed off "unreadable here" and showed "taken back in 15.8 h"; 91 hand-offs that day, 181 in
+# 7 days. The goal no-stalled-work wants every stall gone within 2 h. So such a row has this bound, from its hand-off at
+# its head: past it the row is taken back and judged here again (forward_settle), and a hand-off after that take-back
+# at the same head starts the bound again (forward_bound_at), so a read that stays unreadable cycles hourly, never
+# sits. Detector: test-glaeda-gh.py LandForwardTest.test_a_judgment_hand_off_is_taken_back_within_its_hour.
+LAND_FORWARD_JUDGMENT_BOUND = 3600.0
 # A far row "queued" (taken, never judged) that long is a full worker pool, not a judgment in progress: forward_stalled
 # takes it back, or hands it off again, at most this many times a PR, then the far host's own answer stands.
 LAND_FORWARD_STALLED = 900.0
@@ -22412,6 +22504,12 @@ class LandQueue:
                   if h.get("event") in ("handed_off", "overflowed", "forward_resent")]
         return max(times) or float(e.get("updated") or 0)
 
+    def forward_bound_s(self, e: dict) -> float:
+        """The bound of forwarded E: LAND_FORWARD_JUDGMENT_BOUND when its hand-off was for a judgment this VM could not
+        read, LAND_FORWARD_HELD_BOUND otherwise."""
+        done = e.get("handedOff") if isinstance(e.get("handedOff"), dict) else {}
+        return LAND_FORWARD_JUDGMENT_BOUND if done.get("kind") == "judgment" else LAND_FORWARD_HELD_BOUND
+
     def forward_bound_at(self, e: dict) -> float:
         """Under the lock. When forwarded E was first handed off at its head (LAND_FORWARD_HELD_BOUND), kept on the
         row as forwardBound {at, head}: started at its first forward, restarted (at its newest hand-off) only by a
@@ -22419,6 +22517,13 @@ class LandQueue:
         head = str(e.get("pinSha") or (e.get("handedOff") or {}).get("head") or e.get("head") or "").lower()
         b = e.get("forwardBound") if isinstance(e.get("forwardBound"), dict) else {}
         at = float(b.get("at") or 0)
+        back = e.get("forwardTakenBack") if isinstance(e.get("forwardTakenBack"), dict) else {}
+        done = e.get("handedOff") if isinstance(e.get("handedOff"), dict) else {}
+        again = done.get("kind") == "judgment" and float(done.get("at") or 0) > float(back.get("at") or 0) > 0 \
+            and float(back.get("at") or 0) >= at  # handed off again after a take-back (LAND_FORWARD_JUDGMENT_BOUND)
+        if again:
+            e["forwardBound"] = {"at": min(float(done["at"]), self.now), "head": head}
+            return e["forwardBound"]["at"]
         if at > 0 and not land_head_moved(str(b.get("head") or ""), head) \
                 and not land_head_moved(head, str(b.get("head") or "")):
             if head and not b.get("head"):
@@ -22433,7 +22538,7 @@ class LandQueue:
         answers: past it from its first hand-off at this head and not yet taken back at it, or taken back at it
         LAND_FORWARD_GIVE_UP ago with still no outcome."""
         at = self.forward_bound_at(e)
-        if self.now - at <= LAND_FORWARD_HELD_BOUND:
+        if self.now - at <= self.forward_bound_s(e):
             return False
         back = e.get("forwardTakenBack") if isinstance(e.get("forwardTakenBack"), dict) else {}
         if float(back.get("at") or 0) >= at:
@@ -22903,6 +23008,7 @@ class LandQueue:
         BOUND: taken back past its own bound (LAND_FORWARD_HELD_BOUND) while its far host held it open; kept as
         forwardTakenBack (land status says it) and its requester is told as an fyi, naming the far row's last state."""
         b = dict(e.get("forwardBound") or {})
+        bound_s = self.forward_bound_s(e)  # before handedOff is dropped below
         held_s = round(self.now - float(b.get("at") or self.now))
         far = str(b.get("far") or (e.get("forwardHeld") or {}).get("state") or "no answer")
         n = int((e.get("forwardRelanded") or {}).get("n") or 0) + 1
@@ -22927,9 +23033,10 @@ class LandQueue:
         why = why or f"still open with no outcome from {host} past the give-up: landed here again, pinned"
         if bound:
             e["forwardBound"] = b
-            e["forwardTakenBack"] = {"at": self.now, "head": head, "from": host, "far": far, "held": held_s}
+            e["forwardTakenBack"] = {"at": self.now, "head": head, "from": host, "far": far, "held": held_s,
+                                     "bound": bound_s}
             why = (f"{host} held it open ({far}) {held_s / 3600:.1f} h after its first hand-off at this head, past "
-                   f"its {LAND_FORWARD_HELD_BOUND / 3600:.0f} h bound: taken back, landed here again, pinned")
+                   f"its {bound_s / 3600:.0f} h bound: taken back, landed here again, pinned")
         self.history(e, "forward_relanded", head=head[:12], was=host, why=why)
         self.save(e)
         log({"event": "land-forward-relanded", "key": e["key"], "head": head[:12], "was": host,
@@ -22937,7 +23044,7 @@ class LandQueue:
         if bound:
             self.notify(e, e.get("requester") or "",
                         f"glaeda land: {self.url(e)} was handed to {host} {held_s / 3600:.1f} h ago and {host} still "
-                        f"holds it open ({far}) with no verdict, past the {LAND_FORWARD_HELD_BOUND / 3600:.0f} h bound "
+                        f"holds it open ({far}) with no verdict, past the {bound_s / 3600:.0f} h bound "
                         f"of a forwarded land: taken back and landed again, pinned at {head[:12]}. `glaeda-gh land "
                         f"status {key_name(e['key'])}` follows it; if it again gets no verdict within "
                         f"{LAND_FORWARD_GIVE_UP / 3600:.0f} h it stops forward_no_outcome",
@@ -22969,8 +23076,8 @@ class LandQueue:
         if bound:  # its own bound ran out twice: say what the far host last said, and tell the requester
             first = min(first, float((e.get("forwardBound") or {}).get("at") or first))
             far = str((e.get("forwardHeld") or {}).get("state") or back.get("far") or "no answer")
-            cause += (f"; {host} held it open ({far}) past its {LAND_FORWARD_HELD_BOUND / 3600:.0f} h bound "
-                      f"(LAND_FORWARD_HELD_BOUND), it was taken back at {utc_clock(float(back['at']))} and that "
+            cause += (f"; {host} held it open ({far}) past its {float(back.get('bound') or LAND_FORWARD_HELD_BOUND) / 3600:.0f} h bound "
+                      f"(LAND_FORWARD_HELD_BOUND, LAND_FORWARD_JUDGMENT_BOUND for a judgment hand-off), it was taken back at {utc_clock(float(back['at']))} and that "
                       f"got no verdict in {LAND_FORWARD_GIVE_UP / 3600:.0f} h either")
             # once per take-back (LAND_NOTICE_SUPERSEDE's comment): a re-arm by the far host's answer and the next
             # give-up on the same take-back is no new word
@@ -25204,9 +25311,20 @@ class LandQueue:
                   and not (_finite(last) and last >= asked))
         if not before and self.now - at < LAND_REFRESH_AFTER:
             return False  # fresh
-        urgent = e["state"] == "queued" or (e.get("wait") or {}).get("kind") == "head_change"
+        # LAND_STATUS_WAIT on an upstream host too: the ws-check post the row waits for reaches no feed, so a quiet
+        # feed is no reason to skip the read, and it is read as soon as a pushed head is (LAND_REFRESH_AFTER). Before,
+        # only a host with its own login read for it (checks_wait below); a lane VM's row slept on the feed-quiet skip
+        # to LAND_FEED_QUIET_MAX from its copy, then LAND_REFRESH_EVERY: teamleaderleo/leo-workspace#14869, ws-check
+        # green 19:21:56Z, judged again 19:44:59Z (fp_moved); one lane VM, 24 h to 2026-11-28 19:45Z: 7 of the
+        # 15 rows merged after a ws_check_missing wait merged more than 5 min after green (5.0-23.0 min).
+        status_wait = e["state"] == "waiting" and (e.get("explain") or {}).get("code") in LAND_STATUS_WAIT
+        urgent = e["state"] == "queued" or (e.get("wait") or {}).get("kind") == "head_change" or status_wait
         own = not self.reads_upstream()
-        every = LAND_OWN_REFRESH_AFTER if own else LAND_REFRESH_AFTER if urgent else LAND_REFRESH_EVERY
+        # LAND_STATUS_WAIT on a host with its own login: such a row is read on the same 120 s pace as on a lane VM
+        # (LAND_REFRESH_AFTER), not LAND_OWN_REFRESH_AFTER. Before, its copy had to be 600 s old and its last read
+        # 600 s back, so a green ws-check could sit up to ~10 min before it was judged; the host cap still bounds it.
+        own_pace = LAND_REFRESH_AFTER if status_wait else LAND_OWN_REFRESH_AFTER
+        every = own_pace if own else LAND_REFRESH_AFTER if urgent else LAND_REFRESH_EVERY
         owed = isinstance(e.get("refreshDeferred"), (int, float)) and not isinstance(e.get("refreshDeferred"), bool)
         if owed:
             every = min(every, LAND_REFRESH_DEFERRED_RETRY)  # a read it was owed, not one it had
@@ -25217,7 +25335,7 @@ class LandQueue:
             wait = e.get("wait") or {}
             head = str(wait.get("sha") or "")
             checks_wait = (e["state"] == "waiting" and not self.due(e) and wait.get("kind") == "pr"
-                           and not wait.get("rerun") and self.now - at >= LAND_OWN_REFRESH_AFTER
+                           and not wait.get("rerun") and self.now - at >= own_pace
                            and ((wait.get("why") == "checks running"
                                  or (e.get("explain") or {}).get("code") == "checks_running")
                                 and land_checks_running(c.get("data") or {}, head)
@@ -25231,7 +25349,8 @@ class LandQueue:
             if (not stale_request and not checks_wait and not owed) \
                     or (len(self.own_refreshed) >= LAND_OWN_REFRESH_MAX and not before and not owed):
                 return False  # a held conflict stop's one read is the request's own, past the host cap
-        if not before and not checks_wait and self.now - at < LAND_FEED_QUIET_MAX and self.feed_quiet(e["key"], "", at):
+        if not before and not checks_wait and not (status_wait and not own) \
+                and self.now - at < LAND_FEED_QUIET_MAX and self.feed_quiet(e["key"], "", at):
             if e.get("feedNoRefresh") != at:  # counted once per copy not re-read, not per pass
                 e["feedNoRefresh"] = at
                 self.count("feed_norefresh")
@@ -27328,8 +27447,11 @@ class LandQueue:
                               "no gh-quota shim to rerun through" if runs else "rerun_failed named no run",
                               land_trim(answer.get("next")))
                 return
-            # STALE_REPLAY_BEHIND's and LAND_STALE_MERGE_KEY's comments: stale at any head is a base merge
-            stale = {r: why for r in runs if (why := self.stale_replay(e, gh, r))}
+            # STALE_REPLAY_BEHIND's and LAND_STALE_MERGE_KEY's comments: stale at any head is a base merge, taken once per
+            # (head, run) (LAND_STALE_ROUTE_ONCE): routed before at this head, the run is rerun on its own merge anyway
+            routed = e.get("staleRoutes") or {}
+            stale = {r: why for r in runs
+                     if not routed.get(f"{head}|{r}") and (why := self.stale_replay(e, gh, r))}
             checks: list = []
             with self.lock:
                 self.check(e)  # a newer land since this judgment: its count is never written onto the new entry
@@ -27344,10 +27466,13 @@ class LandQueue:
                               f"{land_reason(answer.get('reason'))}",
                               f"gh run view {capped[0]} -R {repo}")
                     return
-                for r in runs:  # counted before the send: a restart mid-send counts it
-                    sent[f"{head}|{r}"] = int(sent.get(f"{head}|{r}") or 0) + 1
-                e["reruns"] = sent
+                if not stale:  # LAND_STALE_ROUTE_ONCE: only a rerun sent counts; counted before the send (a restart
+                    for r in runs:  # mid-send counts it)
+                        sent[f"{head}|{r}"] = int(sent.get(f"{head}|{r}") or 0) + 1
+                    e["reruns"] = sent
                 if stale:  # a rerun replays a merge the base has moved past: a pinned base merge instead
+                    e["staleRoutes"] = {**{k: v for k, v in routed.items() if k.startswith(f"{head}|")},
+                                        **{f"{head}|{r}": 1 for r in stale}}
                     for r, why in stale.items():
                         self.history(e, "stale_replay", run=r, head=head[:12], why=land_trim(why, 200))
                     self.count("stale_replay")
@@ -28156,6 +28281,11 @@ class LandQueue:
         tree = words[0].strip()
         if merged.returncode == 1:
             files = [p for p in words[1:] if p]
+            settled = self.union_hook_pin(gitdir, tree, files) if SHA40.fullmatch(tree) else ""
+            if settled:
+                tree, paths, merged = settled, sorted(set(paths) | set(files)), subprocess.CompletedProcess([], 0)
+                e["unionMerge"]["hookPin"] = True
+        if merged.returncode == 1:
             e["unionMerge"].update(conflicts=files[:20])
             if SHA40.fullmatch(tree):
                 e["unionMerge"]["hunks"] = self.conflict_hunks(gitdir, tree, files)
@@ -28185,7 +28315,9 @@ class LandQueue:
                     "update_noop": "GitHub's update-branch made no new head (LAND_UPDATE_LOCAL)"}.get(
             kind, "GitHub's update-branch refused a merge conflict")
         msg = (f"Merge branch '{base}' into {branch}\n\nglaeda land: {why_here}; "
-               + (f"git's merge conflicted only in paths {base}'s .gitattributes settles "
+               + (f"git's merge conflicted only in {LAND_HOOK_PIN_DISK}'s hook pins, settled as {base}'s pins then "
+                  f"the merged hook's sha (LAND_HOOK_PIN)." if e["unionMerge"].get("hookPin") else
+                  f"git's merge conflicted only in paths {base}'s .gitattributes settles "
                   f"({land_trim(', '.join(paths), 300)}), merged here honoring them."
                   if paths else "git merges the two cleanly, so it was merged here."))
         parents = ["-p", head, "-p", base_sha]
@@ -28202,6 +28334,31 @@ class LandQueue:
             return "", "", "", f"git commit-tree failed: {land_trim(commit.stderr, 160)}"
         e["unionMerge"].update(paths=paths[:20], base=base_sha, baseRef=base, gitdir=gitdir, branch=branch)
         return sha, branch, base_sha, ""
+
+    def union_hook_pin(self, gitdir: str, tree: str, files: list[str]) -> str:
+        """TREE (merge-tree's, with conflict markers) with glaeda-disk's hook pin conflict settled (LAND_HOOK_PIN), or
+        "" when FILES is anything but that one file or a hunk is not confined to the pin block."""
+        if files != [LAND_HOOK_PIN_DISK]:
+            return ""
+        disk = self.union_git(gitdir, "cat-file", "blob", f"{tree}:{LAND_HOOK_PIN_DISK}")
+        if disk.returncode != 0:
+            return ""
+        with tempfile.TemporaryDirectory(prefix="glaeda-union-pin-") as tmp:
+            # The hook's own bytes, through a scratch index (call's text and redaction would change what is hashed).
+            index = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+            if (self.union_git(gitdir, "read-tree", tree, extra=index).returncode != 0
+                    or self.union_git(gitdir, "--work-tree", tmp, "checkout-index", f"--prefix={tmp}/out/", "--",
+                                      LAND_HOOK_PIN_HOOK, extra=index).returncode != 0):
+                return ""
+            try:
+                sha = hashlib.sha256(Path(tmp, "out", LAND_HOOK_PIN_HOOK).read_bytes()).hexdigest()
+            except OSError:
+                return ""
+        text = land_hook_pin_settle(disk.stdout or "", sha)
+        if text is None:
+            return ""
+        out, why = self.union_write(gitdir, tree, {LAND_HOOK_PIN_DISK: text})
+        return "" if why else out
 
     def union_one_key(self, gitdir: str, tree: str, paths: list[str], head: str, base: str) -> tuple[str, str]:
         """(TREE with each of PATHS naming each frontmatter key once (land_one_line_per_key), "") or ("", why not)
@@ -28225,6 +28382,11 @@ class LandQueue:
                 fixed[path] = one
         if not fixed:
             return tree, ""
+        return self.union_write(gitdir, tree, fixed)
+
+    def union_write(self, gitdir: str, tree: str, fixed: dict[str, str]) -> tuple[str, str]:
+        """(TREE with each path of FIXED holding its text, "") or ("", why not). Writes only objects into this host's
+        union mirror, through a scratch index."""
         with tempfile.TemporaryDirectory(prefix="glaeda-union-key-") as tmp:
             index = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
             got = self.union_git(gitdir, "read-tree", tree, extra=index)
@@ -28790,6 +28952,17 @@ class LandQueue:
                           NUDGE_MIN * 3)
                 return True
             if behind == 0:
+                own = land_own_reds(data.get("checks"), head, str(data.get("headRefOid") or ""))
+                if own:
+                    # The head holds its base, so the update cannot help: what land_judge's refusal rests on is the
+                    # head's own red (glaeda#3213 run 46179568524, main's runs green). Name it, not an update.
+                    self.stop(e, "update_branch_noop",
+                              f"land_judge names an update-branch at {head[:12]}, which already holds {base} "
+                              f"(GitHub's compare: behind by 0), so the update is not the fix: the head's own "
+                              f"red is {own}",
+                              f"fix or rerun that check, then glaeda-gh land {name} --sha <new head> (rerun: "
+                              f"gh run rerun RUN --failed); land-judge explain {repo} {number} --sha {head} --json")
+                    return True
                 self.stop(e, "update_branch_noop",
                           f"land_judge names an update-branch at {head[:12]}, which already holds {base} (GitHub's "
                           f"compare: behind by 0); the one sent {waited:.0f} s ago had nothing to merge ({said}), and "
@@ -30944,7 +31117,7 @@ def land_line(e: dict, now: float, latch: Any = LAND_LATCH_READ, queue: dict | N
         # when it is taken back whatever that host answers
         far = str((e.get("forwardHeld") or {}).get("state") or "")
         taken = _finite(back.get("at")) and float(back["at"]) >= float(fb["at"])
-        due = float(back["at"]) + LAND_FORWARD_GIVE_UP if taken else float(fb["at"]) + LAND_FORWARD_HELD_BOUND
+        due = float(back["at"]) + LAND_FORWARD_GIVE_UP if taken else float(fb["at"]) + (LAND_FORWARD_JUDGMENT_BOUND if (e.get("handedOff") or {}).get("kind") == "judgment" else LAND_FORWARD_HELD_BOUND)
         bits.append(f"handed to {e.get('forwardedTo') or 'another host'} {max(0.0, now - float(fb['at'])) / 3600:.1f} h ago"
                     + (f", held {far} there" if far else "")
                     + (f"; {'stops' if taken else 'taken back'} {utc_when(due, now)}"))
