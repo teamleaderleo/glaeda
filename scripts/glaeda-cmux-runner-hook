@@ -579,6 +579,13 @@ SIGNING_JOBS = (("nightly.yml", "promote-nightly-next"), ("nightly.yml", "build-
 # its own (cmux at e46f9264703d).
 TREE_BUILD_CALLERS = ("cmux-tui-artifacts.yml", "cmux-tui-nightly.yml", "cmux-tui-release.yml",
                       "macos-cross-parity.yml")
+# The workflows whose jobs run cmux's step table (ci/steps.toml through pr-pipeline.yml or its batch copies): pr-router.yml
+# per PR, and cmux-next-post-merge.yml, whose pr-pipeline-{mac,ios}-batch legs (cmux-next-pr-pipeline-*-batch.yml)
+# key their `mac` and `ios` jobs by it. Listed only under pr-router.yml, the batch's `mac` was a compile: on 2026-11-28
+# cmux run 46164328032's mac leg waited 165 min for persistent-dd on cmux11s-mac-mini-glaeda-4 (held by a readback
+# on glaeda-7) and was cancelled by its job timeout, holding the feat-cmux-next batch (and every base-red row's
+# clearing) 3 h.
+STEP_TABLE_CALLERS = ("pr-router.yml", "cmux-next-post-merge.yml")
 WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds the FFI xcframework, then xcodebuild tests
                         # in one booted simulator, so a simulator step's units and the simulator token. As an unknown
                         # job it was a compile (5 units, persistent-dd and a canonical root, no simulator token).
@@ -597,8 +604,10 @@ WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds
                         # were compiles and waited with no bound for persistent-dd: on 2026-11-25 every runner of
                         # cmux18 sat busy 58 min ("waiting (3291 s so far) ... for persistent-dd; held by
                         # persistent-dd: cmux18-glaeda-3") with the host's CPU idle.
-                        ("pr-router.yml", "mac"): "isolated", ("pr-router.yml", "mac-fallback"): "isolated",
-                        ("pr-router.yml", "ios"): "simulator-step",
+                        # The same under every STEP_TABLE_CALLERS caller (the post-merge batch's legs too).
+                        **{(caller, job): klass for caller in STEP_TABLE_CALLERS
+                           for job, klass in (("mac", "isolated"), ("mac-fallback", "isolated"),
+                                              ("ios", "simulator-step"))},
                         # `ios-fast` (the iOS fast verdict: xcodebuild build-for-testing of the changed kit and app
                         # targets, then their tests in one booted simulator) under both its callers. As an unknown
                         # job it was a compile (5 units, persistent-dd and a canonical root), so a busy mini turned
@@ -2374,13 +2383,12 @@ def slot_capacity_wait(cap: float | None, dev_compile_runner: bool) -> float | N
 SIM_SLOT_JOBS = frozenset({"ios-simulator-build"})
 
 
-# STEP_TABLE_UNLISTED: cmux's step table (pr-pipeline.yml, keyed by its caller pr-router.yml) never touches a canonical
+# STEP_TABLE_UNLISTED: cmux's step table (pr-pipeline.yml, keyed by its callers, STEP_TABLE_CALLERS) never touches a canonical
 # root or the kept DerivedData (no CMUX_CI_CANONICAL_ROOT or owned-state step in it, cmux feat-cmux-next f65bb4fb71c0),
 # yet each job it added was a compile here until someone listed it: `mac`, `mac-fallback` and `ios` waited 58 min for
 # persistent-dd on cmux18 (2026-11-25), then `ios-fast` up to its 40-min timeout for root 1 (2026-11-27). So a job of
 # it that no table names is isolated (its own units, no shared token). GLAEDA_STEP_TABLE_UNLISTED_ISOLATED=0 costs it
 # as a compile again.
-STEP_TABLE_CALLER = "pr-router.yml"
 STEP_TABLE_UNLISTED_ENV = "GLAEDA_STEP_TABLE_UNLISTED_ISOLATED"
 
 
@@ -2402,7 +2410,7 @@ def job_class(job: str, repo: str | None, home_repo: str = DEFAULT_HOME_REPO,
         # most, so a job they add costed as a compile (5 units and a root) is refused on a busy mini and cancels
         # every scheduled run (the canary's pick, 2026-11-17). Unlisted, such a job is light.
         return "light", False
-    if workflow == STEP_TABLE_CALLER and job not in JOB_CLASSES and os.environ.get(STEP_TABLE_UNLISTED_ENV, "1") != "0":
+    if workflow in STEP_TABLE_CALLERS and job not in JOB_CLASSES and os.environ.get(STEP_TABLE_UNLISTED_ENV, "1") != "0":
         # STEP_TABLE_UNLISTED: a job cmux's step table adds builds in its workspace, so it is isolated, not a compile
         return "isolated", False
     return JOB_CLASSES.get(job, "compile"), job not in JOB_CLASSES

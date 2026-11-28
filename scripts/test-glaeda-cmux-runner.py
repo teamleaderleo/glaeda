@@ -4923,6 +4923,14 @@ class HookTest(unittest.TestCase):
             with self.subTest(pr_router=job):
                 self.assertEqual(hook.job_class(job, "manaflow-ai/cmux", workflow="pr-router.yml"), (klass, False))
                 self.assertNotIn("persistent-dd", hook.CLASS_COST[klass][1])
+        # The post-merge batch runs the same step table under cmux-next-post-merge.yml: its `mac` leg waited 165 min
+        # for persistent-dd as a compile and was cancelled (cmux run 46164328032, 2026-11-28).
+        for job, klass in (("mac", "isolated"), ("mac-fallback", "isolated"), ("ios", "simulator-step"),
+                           ("a-step-added-later", "isolated")):
+            with self.subTest(post_merge=job):
+                self.assertEqual(hook.job_class(job, "manaflow-ai/cmux", workflow="cmux-next-post-merge.yml"),
+                                 (klass, False))
+                self.assertNotIn("persistent-dd", hook.CLASS_COST[klass][1])
         # The iOS fast verdict (cmux pr-pipeline.yml `ios-fast`) under its dispatch caller too.
         self.assertEqual(hook.job_class("ios-fast", "manaflow-ai/cmux", workflow="ios-fast-verdict-dispatch.yml"),
                          ("simulator-step", False))
