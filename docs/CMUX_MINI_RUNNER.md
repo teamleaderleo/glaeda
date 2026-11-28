@@ -85,6 +85,19 @@ What `--apply` does:
      event payload is missing or unreadable. Admitted jobs then run
      `glaeda-disk --pressure --apply --top 0` with a 120 s timeout that never fails
      the job.
+   - For an HQ checkout, the admitted job gets a job-local Git wrapper through `GITHUB_PATH`.
+     During `actions/checkout`, before a fetch or checkout from the HQ HTTPS origin configured for the fleet loopback proxy,
+     it tests the tunnel with a CONNECT bounded at five seconds. A transport failure before any
+     CONNECT response selects direct HTTPS for that command, including lazy blob downloads.
+     An HTTP denial preserves the proxy, as does an explicit per-remote proxy. The diagnostic
+     `fleet proxy returned no CONNECT response` identifies this recovery in the checkout log.
+     A checkout whose git carries the job's token (`actions/checkout`'s `http.<url>.extraheader`, in the
+     repository's config or its included credentials file) skips the tunnel with no probe (`this checkout carries
+     the job's token`): the tunnel is there for anonymous fetches, which GitHub blocked from the office address.
+     The cmux wrapper does the same for its fetches and other commands (`this fetch carries the job's token`), but
+     not for `git submodule update`, whose clones are other repositories with no token.
+     The cmux mirror and its fetch counts stay scoped to cmux jobs. `GLAEDA_GIT_SHIM=0`
+     disables the wrapper.
    - An admitted job is then held to the fleet host (`/Users/Shared/cmux-build-fleet`),
      so a PR job never lands on a mini that is busy with other work. It is refused, so
      cmux's rescue re-runs it on Blacksmith, when the host is reserved
@@ -329,6 +342,14 @@ What `--apply` does:
      When its schema and run identity match, the completed line embeds a bounded `compile`
      object with cacheable tasks, hits, misses, hit rate, seed distance, compile, fetch and
      link seconds. Malformed or stale sidecars are ignored and removed by the job.
+   - Per-job scratch (opt-in, off by default): with `GLAEDA_JOB_SCRATCH=1` in the runner's
+     environment, an admitted job gets a sparse APFS image (`hdiutil`, no root, cap
+     `GLAEDA_JOB_SCRATCH_SIZE`, default `220g`) mounted at
+     `/Users/Shared/cmux-build-fleet/job-scratch/<runner>/job-<run id>-<attempt>`, and later
+     steps get `TMPDIR=<mount>/tmp` and `CMUX_JOB_SCRATCH=<mount>` through `$GITHUB_ENV`.
+     job-completed (after the job's leftover processes end) detaches it and deletes the image;
+     job-started first drops any stale entry in this runner's own directory and, if one cannot
+     be dropped, runs the job without scratch. Every failure is a hook line, never a failed job.
    - job-completed stops the sampler (it writes the job's line), releases the host lock
      (or the capacity share), kills orphaned `cmux DEV.app` processes whose executable was
      under a finished runner `_work/_temp/cmux-derived-data-tests-*` directory, ends this runner's
@@ -482,6 +503,34 @@ What `--apply` does:
        `hostLoadCap` in `config/runner-gate.json` sets the cap (a number, `false` for off) by
        default or per host; `CMUX_CI_HOST_LOAD_CAP` in the runner LaunchAgent's environment wins,
        and `off` or 0 turns it off.
+     - **The signing listener is never held off by load** (`SIGNER_FIRST`; Leo: "Nightlies come
+       first on the fleet."). The `--trusted-next-signing` runner skips the load cap above and the
+       CPU and overload holds of `saturated()`: the load on a signing host is PR work, which yields
+       at its own admission, never the signer. On 2026-11-21 ultra1 (the fastest signer) stopped
+       its idle signing listener again and again at load 45 to 73 on 30 cores while cmux15 alone
+       signed 3 min slower. Memory pressure, disk, reservations and drains still hold it.
+       It also listens on a mini whose capacity units are all taken (as the nightly slot does): its
+       job waits at admission as a nightly waiter (`FEED_FIRST`, `SIGNING_DRAIN`), no new PR job
+       takes a unit from then on, and running jobs finish untouched.
+     - **Which labels a gate reasons with** (`cap_labels`; hq#16433, hq#16544). Every feed read
+       above filters the queue with `set(job["labels"]) <= cap_labels`, so a gate that understates
+       its runner's labels sees none of the work it could take: on 2026-11-21 two austin minis'
+       `-glaeda-1` receipts read side-light while GitHub dispatched side-std jobs to both, and
+       neither reserved, listened urgently or answered a starved job of that label. `receipt.json`
+       records the labels an install last *asked* GitHub for (it stamps "GitHub labels could not be
+       read; re-registering with the supplied token" when it could not confirm them), so the gate
+       unions in what GitHub was *seen* to dispatch here: GitHub hands a job only to a runner whose
+       labels cover every `runs-on` label, so a dispatch in the feed is proof of a label, never a
+       claim to one. The feed's window is minutes, so each sighting is also written down per runner
+       in `observed-labels-<runner-dir>.json` in the state dir (label to last sighting, bounded at
+       64 entries and 16 KiB) and kept until GitHub stops dispatching it for 7 days
+       (`GLAEDA_RUNNER_OBSERVED_LABEL_TTL_S` in the runner LaunchAgent's environment, seconds); a
+       real relabel away from a label stops its dispatches, so the TTL is what retires it. This
+       only ever widens what a gate *considers*: admission (`take_capacity`) reads no labels, and
+       GitHub alone decides what reaches a runner. The one answer that reads a label to keep
+       *less* room - a simulator runner listening at its own fit instead of the side label's
+       costliest job (`IOS_SIM_OWN_FIT` above) - reads the live feed window only, never the
+       remembered set. The gate's state file publishes the disagreement as `label_drift`.
      - **Memory cap** (`MEMORY_CAP`, cmuxterm-hq#12838). The 16 GiB minis (cmux17, 18, 21, 22)
        showed macOS's "out of application memory" panel running 4-6 jobs: on 2026-11-16 at 22:34Z
        cmux17's JetsamEvent killed a dozen daemons for low swap while eight `swift-frontend`
@@ -591,11 +640,22 @@ What `--apply` does:
      30 s budget, down from 300 s. A running job is never stopped or frozen for disk; the nightly's own listeners,
      dedicated builders, gateway runners and runners with no floor never wait.
      One reading is no floor but a full disk: free disk under 10 GiB (`RUNNER_JOBS_FLOOR_GIB`, the
-     controller's hard floor), or under the runner's own job peak when that is lower (a small runner's 8 GiB). No job fits there and one taken fails with ENOSPC, so the gate reclaims and holds
+     controller's hard floor) plus one runner job's p95 (`glaeda-runner-job-disk.json`, 5.3 GiB: 15.3 GiB;
+     `full_disk_gib`), or under the runner's own job peak when that is lower (a small runner's 8 GiB). That is the
+     test the build-fleet worker beside the runners pauses its claims by (`claim_paused disk`: one job's growth above
+     the hard floor), so a disk the fleet is paused for takes no runner job either (`FLEET_PAUSE_FULL`, 2026-11-22:
+     two build Macs held 5 and 4 runner jobs at 12.3 and 1.3 GiB free while the fleet had paused both, every runner
+     there lost its connection mid-job, and the fast tier went 2 pass / 41 fail). With no readable p95 the line is the
+     hard floor alone. No job fits there and one taken fails with ENOSPC, so the gate reclaims and holds
      its listener (`holding the listener off: disk full ... (DISK_FULL_NO_LISTEN)`, logged once per hold), and a
      full disk seen during a job stops the listener at that job's end, as a reservation does; the job runs on. It
      listens again once reclaim or the other jobs' ends bring the disk above the hard floor. An unreadable disk
-     holds nothing. 2026-11-18 19:46-19:55Z: cmux18's listeners started at 8.5 GiB free beside five jobs, which
+     holds nothing. job-started applies the same line to the job it was handed (`DISK_FULL_REFUSES`, 2026-11-22: a listener
+     already online kept taking jobs on cmux17 at 9 GiB beside 8 more, 160 of 646 jobs in a day saw under 1 GiB, and
+     the runners' `_diag` ENOSPC dropped every runner on the mini): after its disk phase and again once capacity is
+     held, under the line or with free disk unreadable it refuses the job before any step (`disk full: ...
+     (DISK_FULL_REFUSES)`) and lets the host lock go, so the rescue re-runs it on a runner with room. The same runners
+     are exempt as from the hold, and nightly jobs keep their own reserve. 2026-11-18 19:46-19:55Z: cmux18's listeners started at 8.5 GiB free beside five jobs, which
      wrote it down to 1.8 GiB while the lent fleet worker sat at `claim_paused disk` with suites queued 4-5 h.
      **A fleet suite step goes first on a lent mini's disk, for at most 15 minutes per wait (`SUITE_FIRST_HOLD`).**
      The PR jobs on a lent mini took every GiB a job's end freed, so a fleet suite step (20 GiB growth plus the
@@ -686,9 +746,11 @@ What `--apply` does:
      Every held item in the dry run (`--json`) carries `hold`: what holds it (`by`), its last use, its
      window and whether it is `stale`; the top-level `held` sums held bytes by reason and stale bytes apart.
      A fleet lease no longer turns any of this off: with a readable active lease every rule runs as on an
-     unleased host, and only the leased job's own paths stay (used since the lease began, named by its
-     lease or job markers, or open or named by its processes). An unreadable reservation list still
-     fails closed to floor-only eviction.
+     unleased host, and only the leased job's own paths stay (named by its lease or job markers, or open
+     or named by its processes). Use since the lease began no longer counts: runner jobs admitted before
+     a drain lease keep writing after it begins, and what they leave is theirs, not the lease's. To keep
+     a path through a lease, name it in the lease. An unreadable reservation list still fails closed to
+     floor-only eviction.
    - **Stopping.** After two idle polls in a row, and one fresh look right before the
      signal, the gate sends `SIGINT` to the runner's `Runner.Listener`. Disk never stops a
      listener (`DISK_RECLAIM_NOW`). For the holds that remain, while a job runs the gate watches
@@ -776,7 +838,14 @@ What `--apply` does:
      re-registers or retires it and removes the marker. A runner on a busy label used
      to take its next job seconds after each one ended, so the retries never saw it
      idle (glaeda#1825). Before a drain, a non-dedicated runner's planned hook writes
-     land, so an older gate reloads one that reads the marker.
+     land, so an older gate reloads one that reads the marker. Nothing on the mini runs
+     that next `--apply`, so an apply's marker is bounded on the idle side too
+     (`APPLY_DRAIN_IDLE_BOUND`): once the listener has stood stopped under it for
+     `APPLY_DRAIN_IDLE_MAX_S` (10 min; `GLAEDA_APPLY_DRAIN_IDLE_MAX_S=0` turns it off),
+     the gate moves it aside to `.glaeda-drain.waived`, logs `APPLY_DRAIN_STALE` and
+     listens under the registration it has (cmux24, 2026-11-27: six dedicated runners
+     held idle up to an hour behind a blind re-register no apply came back for). Hand
+     drains and cmux-ci's lend drain are left to their writers.
    - job-started still refuses a job handed over in the moment before a stop.
    - **A drained host.** Every listener role honours `.glaeda-drain` (gui, session,
      nightly, fast and dedicated runners included). When every runner on a mini has a live
@@ -923,11 +992,17 @@ and it keeps no reserve. NEXT's app build on attempt 1 still waits at most
 `NIGHTLY_CAPACITY_WAIT_S`, then is refused so its re-run takes Blacksmith.
 
 cmux-next.yml's fast tier waits at most `FAST_TIER_CAPACITY_WAIT_S` (60 s) for units or
-tokens, on any runner, then is refused (FAST_TIER_WAIT). Its 20-minute timeout counts the
+tokens, on any runner (FAST_TIER_WAIT), then is admitted busy with no unit beside the mini's
+other jobs (FAST_TIER_BUSY, hq#17742) instead of refused. Its 20-minute timeout counts the
 wait in "Set up runner", and a run after admission takes 866 s p50: of 191 fast tiers that
 waited 60 s or more (2026-11-16 to 11-19), 3 passed, and 141 timeouts had spent 68202 s of
-their caps waiting. cmux's owned-pool rescue re-runs a refusal; it never re-runs a PR job
-GitHub timed out.
+their caps waiting. A refusal's re-run went back to the same label and was refused again,
+and nothing re-runs a PR job GitHub timed out.
+
+Its generated files job waits at most `GENERATED_FILES_CAPACITY_WAIT_S` (240 s) the same way
+(GENERATED_FILES_WAIT): its 70-minute timeout counts the wait too, and on 2026-11-22 03-05Z
+eight ran it out mostly waiting (up to 69.9 of 70 minutes). Past the bound it is admitted
+busy like the fast tier (FAST_TIER_BUSY), not refused.
 
 Right after nightly jobs in that line come stack-blocker jobs: a `manaflow-ai/cmux`
 pull request job (same repository, not a fork) whose PR carries the `stack-blocker` label
@@ -971,6 +1046,27 @@ it refuses first if that name now belongs to a different runner id. A re-run tha
 passes neither `--labels` nor `--manifest` keeps the labels and name it registered
 and never relabels. If `--replace` itself was interrupted after GitHub assigned the
 new id, the id check blocks; pass `--replace` to take the name back.
+
+**What `registration.labels` means** (hq#16433). It used to hold what some earlier
+apply *asked* GitHub for, which only a successful relabel rewrote: once GitHub held a
+newer set, every later pass read GitHub, found nothing to do (an `unchanged` register
+writes a registration only when there is none) and left the receipt understating the
+runner for good. The gate reads exactly these labels (`cap_labels`) and drops every
+feed job whose labels they do not cover, so an understating receipt hides takeable
+jobs. Now, whenever a plan read GitHub's own labels for this runner, `--apply` records
+that reading - including when the relabel it wanted is blocked (the runner is mid-job)
+or fails - and two fields say what the set is:
+
+- `labelsSource`: `github` (read from GitHub for this runner), `registered` (what a
+  register or relabel of ours just got), or `requested` (an adopted registration no
+  reading covered: the manifest or hostname default, which can overstate it).
+- `labelsObservedAt`: when that reading was taken, stamped on every confirming pass.
+
+A reading is recorded only when the registration behind it is the one this receipt
+made: `lookup_runner` finds a runner by name, so a name that now carries a different
+id leaves the receipt alone and the plan says `githubLabelsIgnored`. Overstating is the
+one direction a receipt must never drift - claiming a label GitHub does not hold has
+the gate keep room for work this runner can never be handed.
 
 The plan names every label drift on the register step: `label drift (receipt)` or
 `label drift (GitHub)`, "registered labels differ from what this version would
@@ -1210,6 +1306,11 @@ classes (`light`, `isolated`) the mini could admit now, from the listener gate's
 build holds or waits for the host lock. `admit` takes the class's units without waiting and leaves them with a
 holder that watches the worker's pid, or exits 1 with the capacity reason; a key admits once. The holder files
 are named by a digest of the key, so one key's `release` never touches another's. Each prints one JSON line.
+A runner job waiting for units (`admit.want`, which names its need) holds off a step only where the step would take
+its turn (`STEP_BACKFILL`): when its need fits in what is free now, the step fits only beside it; when it does not,
+the step may take the free units it cannot use, until the job has waited `STEP_BACKFILL_S` (10 min,
+`GLAEDA_RUNNER_STEP_BACKFILL_S`), after which no step takes a unit until it is admitted. A nightly or signing
+waiter, or a marker without a need, holds every step as before.
 A dev build's exclusive host lock and a step's shared one exclude each other, as with runner jobs. Steps take no
 root, persistent-dd, gui or simulator token yet: the worker is a system LaunchDaemon outside the console
 session, and root classes move behind `admit` with compile placement.
@@ -1237,6 +1338,17 @@ Its runners then:
 
 workflow_dispatch is refused: a dispatched workflow on main can check out any ref from its inputs (cmux's
 app-host-test-rerun takes `refs/pull/N/merge`). pull_request, merge_group and workflow_run are refused too.
+
+One exception, `HQ_MAIN_DISPATCH` (2026-11-21): a runner trusted for `manaflow-ai/cmuxterm-hq` on `refs/heads/main`
+(cmux24's hq-fleet-route, hq-census, hq-report and hq-runner-maker; cmux17's and cmux22's hq-two-mac) also takes a
+`workflow_dispatch` of that repository when `GITHUB_REF`, the payload's `ref` and the `GITHUB_WORKFLOW_REF` branch are
+all `refs/heads/main` and the workflow file is one of HQ's that route there (`HQ_DISPATCH_WORKFLOWS`:
+`fleet-reconciler-*`, fleet-selfheal, freestyle-runners, next-dogfood, synthetic-probes and
+synthetic-probes-environments-production; not a workflow whose `runs-on` is a dispatch input). Such a run executes main's own workflow at main's head, and
+only someone with write access can start it, the same trust as a push to main; HQ's workflows routed to these runners
+take PR numbers and phases as inputs, never a ref to run. A dispatch of another ref or repository, and pull_request,
+merge_group and workflow_run (as events or payload keys), stay refused, and cmux's trusted runners refuse every
+dispatch as before. HQ sends a dispatch here only while `vars.HQ_OWNED_DISPATCH` is `live`.
 
 `runner.trustedNextNightly: true` is a separate, default-off trust decision for cmux's NEXT nightly.
 It requires a dedicated `manaflow-ai/cmux` trusted main runner with no `dev-builds` role, adds
@@ -1291,6 +1403,13 @@ publishes in one job on this runner, admitted on the same exact `nightly.yml@ref
 dispatch as the others. It holds the Developer ID key for its whole run, so it is exclusive from its first step,
 build included: one claim and one drain per nightly, where the two-run pipeline drained the mini once per signing
 job. No other runner class admits it, and main's `nightly.yml` has no such job (a dispatch of it stays refused).
+
+NIGHTLY_DELTA_ADMISSION (cmux#57000) admits `nightly-next-deltas`, the post-feed delta job, on that same exact
+nightly-next workflow and signing runner. Splitting work from a signing job must carry its admission and exclusive
+capacity class with it: this job still holds the nightly signing key. Detectors in `scripts/test-glaeda-cmux-runner.py`:
+`test_nightly_next_deltas_requires_exact_signing_provenance` covers push, dispatch, re-runs and refused provenance;
+`test_nightly_next_deltas_holds_the_whole_mini_before_credentials` checks draining, the exclusive claim and exclusion
+of concurrent jobs. Merge and deploy this admission before enabling the companion workflow job.
 
 AUTO_RESUME (the same goal) admits main's `auto-resume-nightly-notarization.yml`, the classic continuation of a nightly
 whose Apple notarization outlived the run, on its `workflow_run` and its `workflow_dispatch`. Both must be main's own
@@ -1487,7 +1606,8 @@ A runner.dedicated entry may declare `trustedRef` and `trustedRepo` (together; `
 `repo`, never an org). glaeda-cmux-runner then gives the job-started hook `--trusted-ref`/`--trusted-repo` for that
 runner even on a member that is not trusted-only, so the hook takes only that repository's push and schedule jobs on
 that branch, never PR code. Such an entry, and only such an entry, may carry a trusted pool label
-(`glaeda-trusted-...`) when every member that declares that pool is trusted-only on the same ref and repository; any
+(`glaeda-trusted-...`, or a `runner.poolPrefix` namespace's `glaeda-<prefix>trusted-...` such as
+`glaeda-promote-trusted-light-xcode-26.6`) when every member that declares that pool is trusted-only on the same ref and repository; any
 other pool label stays refused. Its admit runs `glaeda-nightly-only-admit --trusted-ref REF --trusted-repo REPO`,
 which admits what the hook's `trusted_refusal` admits, and of that only nightly.yml and the trusted seed
 (seed-derived-data.yml), so a host dedicated to the nightly runs no other main push or schedule job there; it still
@@ -1514,6 +1634,41 @@ busy one as its job ends (`JOB_END_FREEZE`), and starts it again once the claim 
 to a runner that can start it, so a member whose dedicated runners all yield needs a second member with the same
 labels.
 
+### Waiting for the CAS writer's slot (`yieldToFleetBuild`)
+
+The writer mini's catch-up fill (hq `build-fleet/catch-up/fill-main.py`) is the only process that puts into the
+fleet's compile cache. When it is owed a slot it waits for a moment with no `Runner.Worker`, takes `host.lock`
+exclusively and builds for at most its `SLOT_MAX_HOLD` (20 min), yielding meanwhile only to a job past glaeda's
+admission. A ledger runner's job waits for that in `job-started` (it takes the host lock); a dedicated runner takes no
+host lock, so its job went straight past. On cmux15 on 2026-11-26 (hq#25856) the `trusted-main` runner ran Seed
+DerivedData jobs back to back with 8-10 s gaps: the slot took the lock in a gap and lost it to the next seed
+(07:58:48Z, 08:17:22Z), and the store took no put in 6 h.
+
+A runner.dedicated entry with `"yieldToFleetBuild": true` gets the hook's `--yield-to-fleet-build`. Before its own
+admission, `job-started` waits while a fleet build holds `host.lock` exclusively and has not marked itself yielding
+(`<host.lock>.yield`: a spent slot, or a catch-up fill outside one, which stops for the next job anyway). The fill's
+own 20 min bound ends the wait; `YIELD_TO_FLEET_BUILD_WAIT_S` (30 min) is the backstop, after which the job is
+admitted, never refused. Its listener gate reads the same hold (`Gate.fleet_build_yield`) and stops listening through
+it, so a job of a shared label goes to another runner instead of waiting here. Without the key nothing changes.
+
+### Yielding to a build waiting for the host lock (`yieldToWaiters`)
+
+A pool runner's listener gate stops while a build waits for `host.lock` (a fleet build, a lend drain, cmux15's
+catch-up fill in its slot), bounded by `GATE_WAITER_MAX_HOLD_S` (10 min) and then waived for `GATE_WAITER_WAIVE_S`.
+A dedicated runner's gate never read those waiters, so a builder beside a waiter kept starting jobs. A
+runner.dedicated entry with `"yieldToWaiters": true` gets the hook's `--yield-to-waiters`, and its gate reads the
+waiters exactly as a pool gate does: it stops an idle listener and freezes a busy one as its job ends
+(`JOB_END_FREEZE`). `job-started` does not change: a job already handed to it runs. cmux15's `trusted-main` declares
+it. Its Seed DerivedData jobs build from the same local CAS as the catch-up fill, the compiler CAS store's only
+writer, and the label's other servers (cmux7s-mac-mini, ultra1) take the job meanwhile. Without the key nothing
+changes. A `user` entry cannot declare it (the waiter spans are the member user's state).
+
+The same gate also stays off while the yielding build itself holds `host.lock` (`<host lock>.yield`, the fill), not
+only while it waits (`YIELDER_KEEPS_ITS_TURN`). Before this, a pool gate's rule that a yielding holder leaves the host
+free let the listener take the next seed the moment the fill got the lock, and that job preempted it. Seeds come back
+to back, so the fill never finished. The hold is bounded per holder by `GATE_YIELDER_MAX_HOLD_S` (20 min, then waived
+for `GATE_WAITER_WAIVE_S`; 0 turns it off). Pool runners and the nightly slot still listen through a yielding holder.
+
 ### A LAN relay for an owner-only runner (`lanRelay`)
 
 macOS Local Network privacy refuses a LAN connection from every process under a runner, Apple's `/usr/bin/ssh` and
@@ -1536,6 +1691,16 @@ declare `"lanRelay": "A.B.C.D:PORT"`, one private (RFC 1918) address and port, a
   only when it could not connect; a connected session ends the loop whatever its status). The addresses are
   arguments, never script text, and no name is resolved, so the trust stays these declared addresses of one host,
   one port. A single string, or a list of one, keeps plain nc.
+- A LAN address is a DHCP lease: when it moves, a declared list goes dark, and the next device on an old lease answers
+  there instead (ssh refuses its host key, so the route is lost, not trusted). Beside `lanRelay`, an entry may declare
+  `"lanRelayFollow": {"tailnetIp": "100.x.y.z", "node": "<stable node ID>", "within": "A.B.C.0/24"}`
+  (`LAN_RELAY_FOLLOW`). Per connection the relay's loop then asks the mini's own tailscaled (LocalAPI `whois` over
+  `/var/run/tailscaled.socket`, with Apple's `/usr/bin/curl`; nothing leaves the Mac) for that node, checks the
+  answer's stable ID, and tries first every IPv4 endpoint the node itself advertises inside `within` (a private /8, /16
+  or /24), on `lanRelay`'s one port; then the declared addresses, in order. Apple's `/usr/bin/plutil` reads the
+  JSON. An endpoint outside the prefix, or not digits and dots, is never tried; another node's answer, or no
+  tailscaled, leaves only the declared addresses. The trust stays one host's own addresses on one port inside one
+  private prefix, and ssh still checks the host key it pins.
 - Refused: any address outside RFC 1918, an entry without `trustedRef` (so a pull request's code never runs beside the
   relay), and a member without `runner.dedicatedOnly` (so no other runner of the same user shares the Mac).
 - `glaeda-cmux-runner-fleet --apply --hosts M` installs it. Dropping the key, or `--uninstall`, boots it out and
@@ -1560,7 +1725,8 @@ account's session and a token (cmuxterm-hq#13863): a PR job on the same Mac then
 - Allowed only on a trusted entry (`trustedRef` and `trustedRepo`, registered at that repository even when the
   member's pools are org-scoped), so only merged code of that branch runs in the account (push and schedule jobs).
   Refused: root, the member's own `ssh_user`, a name outside `[a-z_][a-z0-9_-]{0,31}`, and `user` together with
-  `lanRelay` or `yieldToExclusive` (both are the member user's: its relay socket, its capacity ledger).
+  `lanRelay`, `yieldToExclusive` or `yieldToWaiters` (each is the member user's: its relay socket, its capacity
+  ledger, its waiter spans).
 - `glaeda-cmux-runner-fleet --apply` stages the scripts into that account's home and runs
   `glaeda-cmux-runner --dedicated NAME --apply` over `ssh -l USER MEMBER` (the same options; the token on stdin). The
   plan names the user per entry. When ssh as that user fails, that entry alone fails, reported `missing: user-ssh`.
@@ -1677,10 +1843,16 @@ in at the producer's root. So one root job per root per mini:
   `glaeda-side-<class>-xcode-<version>` instead. cmux's light side-lane jobs run on it
   (`vars.CI_SIDE_LANE_RUNNER`, cmux#14391), so they never hold a root runner. A class whose
   `canonicalRoots` equals `runners` has no side runner, so do not point that variable at it.
-  A side runner also carries every narrower class's side label (glaeda_fleet_labels.side_classes(): a
-  std side runner carries `glaeda-side-light-xcode-<version>` too), so GitHub hands a light side-lane job
-  to an idle std side runner when the light minis are busy; a std job never lands on a light mini. cmux's
-  runner-label-reconcile.yml sets already-registered runners' labels to widened_labels() on a schedule.
+  A side runner also carries every other class's side label (glaeda_fleet_labels.side_classes(): a
+  std side runner carries `glaeda-side-light-xcode-<version>` and `glaeda-side-xl-xcode-<version>`, a light
+  one `glaeda-side-std-xcode-<version>` and `glaeda-side-xl-xcode-<version>`), so GitHub hands a side-lane
+  job of any class to whichever idle side runner listens first, and the hook admits it by the job's own
+  measured need (HEAD_FIT, the capacity ledger, the listener gate). Until 2026-11-21 the spill went only
+  downward (a std job never landed on a light mini); Leo, ask-4c7dba8681: "the light mac minis dont seem to
+  be doing much of anything and we're underutilizing the ultras", after "accept all labels", with 151
+  side-std jobs queued while light minis sat under 10% CPU. DEV slots keep the downward rule
+  (dev_classes()). cmux's runner-label-reconcile.yml sets already-registered runners' labels to
+  widened_labels() on a schedule.
 - `guiRunners` (0 to `runners - canonicalRoots - fastRunners`, default 0) makes the last instances (`runners - 1` down) the
   mini's gui-role runners. The last of them is the console gui runner. It carries
   the gui pool label `glaeda-gui-<class>-xcode-<version>` and neither the pool, root, side nor
@@ -1724,7 +1896,12 @@ in at the producer's root. So one root job per root per mini:
   `cmux-next-tip-test-compile.yml`'s `compile`, and the feat-cmux-next evals on `CI_EVAL_STEP_GATEWAY`:
   `cmux-next-perf-bench.yml`'s `bench`, `cu-driver-eval.yml`'s `eval` and `screen-stream-eval.yml`'s `eval`, whose
   steps run on the bench mini or a measure worker, and `native-sidebar-gallery.yml`'s `capture`, which submits the native sidebar suite to a
-  display worker and leaves its PNG archive in fleet storage); job-started refuses any other job at once. Its gate is never held
+  display worker and leaves its PNG archive in fleet storage, and `cmux-next-ios-try-ahead.yml`'s `build-ahead`, which
+  submits the cmux Dev device-app build `try.sh` reuses, and `cmux-next-ios-gestures.yml`'s `gestures` and
+  `cmux-next-ios-keyboard-motion.yml`'s `bench`, which each submit one iOS simulator suite step, and
+  any home-repository job whose id ends in `-fleet` (`GATEWAY_FLEET_SUFFIX`, the name cmux gives its thin
+  clients, so a new one such as `cmux-next-ios-kit.yml`'s `link-ffi-fleet` needs no change here)); job-started refuses any
+  other job at once. Its gate is never held
   for CPU saturation or the shared units, only for memory pressure, the disk floor, heat, the fleet's host claim,
   a nightly job waiting on the mini, a signing job waiting for the gateway tokens, or both gateway tokens taken.
   Its job is admitted as class `gateway`: one of the mini's two tokens `gateway-0`/`gateway-1` and no shared unit;
@@ -1749,7 +1926,7 @@ in at the producer's root. So one root job per root per mini:
   runners between them.
 - With `canonicalRoots` above 1, consumers (gui and product jobs) take no root at job start. Their restore
   step runs `/Users/Shared/cmux-build-fleet/bin/glaeda-canonical-root take <root> --wait 1800` for the
-  producer's root (the path from the product receipt, or N). The job-started hook links that path to its
+  producer's root (the path from the product receipt, or N). The job-started hook (of every runner, a dedicated one too) links that path to its
   runner's generated shim, which runs the hook's `take-root`: an exclusive `root-N.token` held by a second
   detached holder tied to the job's Runner.Worker and released by job-completed. A re-take of a root the
   same job already holds (a compile restoring its own product) is a no-op. It exits 1 when the root is
@@ -1910,6 +2087,46 @@ A symlinked entry is removed, never followed.
 `security import`, Keychain Access). Without an explicit keychain they land in `cmux-ci`, and any later PR job
 can copy that file and read them. Credentials belong on trusted or signing hosts.
 
+## 2h0. Gateway and small runners are LaunchDaemons (ROLE_DAEMON)
+
+Leo, 2026-11-23, after cmuxs-mac-mini-5 lost its login session at 15:40Z and all 17 of its runners went down:
+"prevent these in the future across all". A `gui/<uid>` LaunchAgent ends with the login session. On every host,
+gui ones included, `glaeda-cmux-runner` therefore installs a gateway runner (`gatewayRunners`,
+`glaeda-gateway-xcode-*`) and a small runner (`smallRunners`, `glaeda-small-xcode-*`) as the `--headless` system
+LaunchDaemon: `UserName` is the runner user, and the program is the root-owned supervisor. A logout leaves them
+running. Their jobs need no Aqua session. Gateway jobs are thin cmux-ci clients. Small jobs are size,
+web-validation, comment, guard-status, synthetic probes and `codesign --verify`, and none of them launches an app or a
+simulator. Every other role stays a LaunchAgent: pool, root, side, fast, sim, std, gui, session, nightly, trusted and
+dedicated runners. Their jobs need the console's Aqua session for `launchctl asuser`, simctl (a system daemon finds
+no CoreSimulatorService), XCUITest and captures. A poolUser runner is also left out, because it has no sudo.
+`GLAEDA_RUNNER_ROLE_DAEMON=0` stops new promotions, but a runner whose receipt already says headless stays headless.
+
+A fleet mini's sudo asks for a password, and an apply has no tty. So the root part is one script,
+`scripts/glaeda-runner-daemon-root`, which an origin runs through `fleet-sudo`:
+
+1. `glaeda-cmux-runner-fleet --apply --hosts HOST` keeps each such runner as the LaunchAgent it is. It stages the
+   daemon plist at `~/.local/state/glaeda/cmux-runner/instance-K/daemon.plist` and fails on a `root-step` action
+   whose note ends with the command to run.
+2. `{ echo 'set -- cmux K ...'; cat scripts/glaeda-runner-daemon-root; } | fleet-sudo HOST -f -` runs from an
+   origin's glaeda checkout on main. It accepts a staged plist only when it is exactly that runner's daemon: the
+   label, `UserName`, the supervisor with this runner's directory and logs, and a fixed key list with no
+   `StandardOutPath` and nothing that runs as root. It then installs the plist and the supervisor as root and loads
+   the daemon. It also writes `/etc/sudoers.d/glaeda-runner-daemons` (checked with `visudo -c`), which holds that
+   label's exact `launchctl bootstrap/bootout/enable/print/kickstart system/<label>` commands and the plist's
+   `rm -f`. A loaded daemon whose plist changed is reloaded only while its runner has no job.
+3. The supervisor waits while the LaunchAgent's listener runs. The next apply boots that agent out only while the
+   runner is idle, which it checks with its listeners frozen, and removes the agent plist. A busy runner drains
+   instead, and the apply after the job moves it. When the daemon is not loaded yet, a relabel waits for the move.
+4. Read back with `launchctl print system/com.teamleaderleo.glaeda.cmux-runner.K`. mini-health reads the daemon
+   there and kickstarts it with `sudo -n`, which the drop-in allows.
+
+After the root step, the installer can relabel and restart the runner without a password. A change to a daemon's
+plist or to the supervisor needs the root step again; the apply keeps the running service and names the step. A
+daemon plist names no log path, because launchd would open it as root in a directory the user can write. The
+supervisor opens `~/Library/Logs/glaeda-cmux-runner-K.log` and `.err` itself, as the user. An uninstall follows the
+receipt and removes the daemon with the drop-in's commands. A rollback to LaunchAgents is a
+`GLAEDA_RUNNER_ROLE_DAEMON=0` apply after the daemon is booted out and its plist removed.
+
 ## 2h1. The gui and session runners run in the console session
 
 Every runner's LaunchAgent has `SessionCreate` (its own security session) except the gui and session runners'.
@@ -2034,16 +2251,21 @@ seed from R2. That took 108-158 s idle and up to 760 s paced beside a job, one d
 
 cmux-lawrence runs no jobs and has TBs of SSD. It keeps every seed cmux15 keeps, and the PR minis read from it:
 
-- **Fill.** The `glaeda-seed-archive` LaunchAgent runs every 15 seconds as `/bin/sh` running `/usr/bin/python3`
+- **Fill.** The `glaeda-seed-archive` system LaunchDaemon (`/Library/LaunchDaemons`, `UserName` the archive user, installed
+  by `glaeda-seed-archive install --apply` through `sudo -n`, which also boots out and removes the old gui/UID agent; a
+  login-session agent died with the 2026-11-20 reboot) runs every 15 seconds as `/bin/sh` running `/usr/bin/python3`
   (`LAN_PARENT`), so Local Network Privacy lets its `/usr/bin/ssh` through. Lawrence is a seed-lan client of cmux15. Each run asks for
   `seed-list-v1` and streams every seed the archive lacks, newest first, so a seed is here about a minute
   after cmux15 keeps it. At every 5 minutes, PR minis that prefetched in between missed here and fell back
   to R2. Runs that fetch and prune nothing are not logged.
 - **Storage.** Each seed is kept as `/Volumes/glaeda-seed-archive/seeds/<KEY>.tar.zst`: the zstd stream
   exactly as cmux15 sent it, about 2.1-2.4 GB against 9 GB unpacked, so serving it is a read. The volume is
-  an APFS sparse bundle on the ExFAT X10 Pro (`glaeda-seed-archive.sparsebundle`, attached by each run).
+  an APFS sparse bundle on the ExFAT T5 EVO (`glaeda-seed-archive.sparsebundle`, attached by each run; on the
+  X10 Pro until 2026-11-27, when that disk failed reads at more LBAs each hour).
   macOS privacy lets a launchd job write into an attached image but not onto the external disk itself. The filler checks every file before renaming it into place: all entries
-  under `KEY/`, and the seed manifest present.
+  under `KEY/`, and the seed manifest present. A seed whose entry reads EIO is renamed to `.corrupt-<name>` (never
+  deleted or repaired) and reported as `unreadable` in the run record; the run goes on. The image is unencrypted, so
+  attaching it needs no GUI session or keychain.
 - **Prune.** Oldest use first, while the archive holds more than 800 GiB or the disk has less than 300 GiB
   free. Serving a seed touches it.
 - **Serving.** `glaeda-seed-serve --role archive` refuses everything on a host that has a glaeda runner
@@ -2436,7 +2658,8 @@ It acts only where all of the following hold. Otherwise it reports and changes n
 - `/Library/Application Support/cmux-fleet-ops` already exists, because a root install made it.
 - The host is not reserved. The pass reads `~/.local/share/glaeda/fleet-reservations.json`
   (`glaeda-fleet-reservations/v1`) from the home of the user who owns `/Users/Shared/cmux-build-fleet`. A list that
-  is missing, unreadable, or past its own `expires` counts as reserved. So does an active entry naming this host
+  is missing or unreadable counts as reserved; one past its own `expires` is released, and holds only by an entry
+  still live by its own `from`/`until`. So does an active entry naming this host
   (its machine name or the host in `~/.config/glaeda/update.json`, plus the list's aliases), and so does an active
   `/Users/Shared/cmux-build-fleet/reservation.json`. The list's writer refreshes it. Whatever these files say, the
   bytes installed are the pinned ones.

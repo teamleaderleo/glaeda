@@ -44,6 +44,11 @@ spec = importlib.util.spec_from_loader("glaeda_disk", loader)
 gd = importlib.util.module_from_spec(spec)
 sys.modules["glaeda_disk"] = gd
 loader.exec_module(gd)
+# Never the host's own sudo, nor a stale-scratch family that depends on it: a runner with passwordless sudo turned
+# every census test's unreadable fixture into a measured row. StaleTmpScratchTest and CensusSudoTest set both.
+gd._SUDO_READS = False
+gd._RUNNER_ACCOUNTS_ENABLED = False  # RUNNER_ACCOUNTS: no test reaches sudo
+gd._STALE_TMP_ENABLED = False
 
 
 # The ages before Leo's 1 h default (2026-11-18). Tests of rules other than the window's length (a git veto, a lease,
@@ -94,6 +99,16 @@ gd.CENSUS_STATE = Path(_NO_RESERVATIONS.name + ".census-none.json")
 # Nor git gc the clones in the real home of the host running the suite: only a test's own home is gc'd.
 _gc_home_clones = gd.gc_home_clones
 gd.gc_home_clones = lambda receipt, home=None, halt=None: 0 if home is None else _gc_home_clones(receipt, home, halt)
+# Nor trim the Cargo targets of the host running the suite: only a test's own roots are swept.
+_sweep_cargo_targets = gd.sweep_cargo_targets
+gd.sweep_cargo_targets = (lambda receipt, roots=None, *args, **kw:
+                          {"targets": 0, "units": 0, "bytes": 0, "kept": {}, "by_target": {}, "stopped": ""}
+                          if roots is None else _sweep_cargo_targets(receipt, roots, *args, **kw))
+# Nor measure or cap the shared Cargo targets of the host running the suite: only a test's own roots.
+_enforce_cargo_target_cap = gd.enforce_cargo_target_cap
+gd.enforce_cargo_target_cap = (lambda receipt, roots=None, *args, **kw:
+                               {"roots": {}, "bytes": 0, "units": 0}
+                               if roots is None else _enforce_cargo_target_cap(receipt, roots, *args, **kw))
 # Nor repack the shared mirrors of the host running the suite: only a test's own home's.
 _compact_shared_mirrors = gd.compact_shared_mirrors
 gd.compact_shared_mirrors = (lambda receipt, home=None, halt=None:
@@ -119,6 +134,8 @@ def _main_then_reset(*args, **kwargs):
         return _gd_main(*args, **kwargs)
     finally:
         gd.BUILD_CACHES_UNWINDOWED = False
+        # and the pressure rules a fleet-mini pressure pass sets (PRESSURE_WORKER_BUILD_OUTPUT and the rest)
+        gd.PRESSURE_WORKER_BUILD_OUTPUT = gd.PRESSURE_NEWEST_SEED = gd.PRESSURE_SIM_RUNTIMES = False
 
 
 gd.main = _main_then_reset
@@ -133,6 +150,19 @@ def make(path: Path, mib: int = 1, age_hours: float = 48) -> Path:
     return path
 
 
+_LOAD = mock.patch.object(os, "getloadavg", return_value=(0.0, 0.0, 0.0))
+
+
+def setUpModule() -> None:
+    # An apply asks saturation_halt before its walks: the test host's own load never decides a test (a test that
+    # wants a load patches getloadavg itself)
+    _LOAD.start()
+
+
+def tearDownModule() -> None:
+    _LOAD.stop()
+
+
 class GlaedaDiskTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -143,11 +173,19 @@ class GlaedaDiskTest(unittest.TestCase):
         gd._DISCOVERED.clear()
         self.gd_keep = gd.NESTED_KEEP
         gd.NESTED_KEEP = self.root.parent / f"{self.root.name}-keep.json"
+        # an --apply main() refills the full-disk reserve: never 512 MiB in the real home
+        reserve, real_path, real_bytes = (self.root.parent / f"{self.root.name}-reserve",
+                                          gd.full_disk_reserve_path, gd.FULL_DISK_RESERVE_BYTES)
+        gd.full_disk_reserve_path, gd.FULL_DISK_RESERVE_BYTES = (lambda: reserve), 8 * 1024**2
+        self.addCleanup(setattr, gd, "full_disk_reserve_path", real_path)
+        self.addCleanup(setattr, gd, "FULL_DISK_RESERVE_BYTES", real_bytes)
+        self.addCleanup(lambda: reserve.unlink(missing_ok=True))
 
     def tearDown(self) -> None:
         gd.process_evidence = self.gd_evidence
         gd.FLOOR_HOLD = {}  # a main() pressure run in a test sets it
         gd.BUILD_CACHES_UNWINDOWED = False  # and this, on a fleet-mini run
+        gd.PRESSURE_WORKER_BUILD_OUTPUT = gd.PRESSURE_NEWEST_SEED = gd.PRESSURE_SIM_RUNTIMES = False  # a pressure run
         gd.NESTED_KEEP.unlink(missing_ok=True)
         gd.NESTED_KEEP = self.gd_keep
         self.tmp.cleanup()
@@ -566,6 +604,44 @@ class GlaedaDiskTest(unittest.TestCase):
         self.assertTrue(fam.reclaimable and fam.git_disposable and not fam.bulk_sizes)
         self.assertIn("com.apple.", fam.skip_prefixes)
 
+    def test_node_products_go_by_age_only_on_a_mini_no_cmux_runner_reaches(self) -> None:
+        """NODE_PRODUCTS_UNREAD (cmux24, 2026-11-20): node-products is bounded only by a cmux job, so on a mini whose
+        runners all serve other repositories it goes by age; any runner that may take a cmux job, an org runner of
+        manaflow-ai, or an unreadable config keeps it report only."""
+        users = self.root / "Users"
+
+        def runner(home: str, name: str, url: str | None) -> None:
+            r = users / home / name
+            r.mkdir(parents=True)
+            (r / ".runner").write_text("{not json" if url is None else json.dumps({"gitHubUrl": url}))
+
+        (users / "Shared" / "cmux-build-fleet").mkdir(parents=True)
+        runner("cmux", "actions-runner-glaeda-hq-census", "https://github.com/manaflow-ai/cmuxterm-hq")
+        runner("cmux", "actions-runner-glaeda-hq-report", "https://github.com/manaflow-ai/cmuxterm-hq")
+        runner("other", "actions-runner-x", "https://github.com/teamleaderleo/glaeda")
+        (users / "cmux" / "actions-runner-unconfigured").mkdir()
+        self.assertFalse(gd.cmux_runner_on_host(users), "only HQ and glaeda runners: no cmux reader")
+        for url in ("https://github.com/manaflow-ai/cmux", "https://github.com/Manaflow-AI/cmux.git",
+                    "https://github.com/manaflow-ai", None):
+            shutil.rmtree(users / "pool", ignore_errors=True)
+            runner("pool", "actions-runner-glaeda-1", url)
+            self.assertTrue(gd.cmux_runner_on_host(users), url)
+        self.assertTrue(gd.cmux_runner_on_host(self.root / "missing"), "an unreadable /Users fails closed")
+        shutil.rmtree(users / "pool")
+        fleet = users / "Shared" / "cmux-build-fleet"
+        (fleet / "node-products").mkdir()
+        saved = (gd.DARWIN, gd.cmux_runner_on_host, gd.FLEET_ROOT)
+        try:
+            gd.DARWIN, gd.FLEET_ROOT = True, fleet
+            for on_host in (False, True):
+                gd.cmux_runner_on_host = lambda on_host=on_host: on_host
+                fam = next(f for f in gd.default_families() if f.id == "cmux-node-products")
+                self.assertEqual(fam.reclaimable, not on_host)
+                if not on_host:
+                    self.assertEqual(fam.min_idle_hours, gd.DEFAULT_AGE_HOURS)
+        finally:
+            gd.DARWIN, gd.cmux_runner_on_host, gd.FLEET_ROOT = saved
+
     def _clone_tree(self) -> tuple[Path, Path]:
         user_tmp, clones = self.root / "T", self.root / "X"
         user_tmp.mkdir()
@@ -702,6 +778,38 @@ class GlaedaDiskTest(unittest.TestCase):
         self.assertEqual(gd.git_state(self.root / "clone"), "git")
         (self.root / "repo/sub/.git").mkdir(parents=True)
         self.assertEqual(gd.git_state(self.root / "repo"), "git")
+
+    def test_disposable_family_searches_deep_trees_to_the_bottom(self) -> None:
+        # a lane VM, 2026-11-25: an extracted toolchain under /tmp (11 levels, 2190 entries) read "unchecked"
+        # at the default depth 5 forever; a git_disposable family is bounded by the entry budget, not the depth
+        tmp = gd.Family("tmp", self.root, True, "scratch", git_disposable=True)
+        deep = self.root / "toolchain"
+        (deep / "x/usr/lib/swift/linux/x86_64/a/b/c").mkdir(parents=True)
+        (deep / "x/usr/lib/swift/linux/x86_64/a/b/c/lib.so").write_text("x")
+        self.assertEqual(gd.git_state(deep), "unchecked")  # the plain default depth still fails closed
+        self.assertEqual(gd.family_git_state(self.fam, deep), "unchecked")  # so does a non-disposable family
+        self.assertEqual(gd.family_git_state(tmp, deep), "none")
+        (deep / "x/usr/lib/swift/linux/x86_64/a/b/c/repo/.git").mkdir(parents=True)
+        self.assertEqual(gd.family_git_state(tmp, deep), "git")  # a clone at the bottom is still found
+
+    def test_disposable_item_past_its_window_gets_the_larger_budget_within_a_day(self) -> None:
+        tmp = gd.Family("tmp", self.root, True, "scratch", git_disposable=True)
+        big = self.root / "copy"
+        for i in range(30):
+            (big / f"d{i}").mkdir(parents=True)
+            for j in range(10):
+                (big / f"d{i}" / f"f{j}").write_text("x")
+        real = gd.git_state
+
+        def small(path, depth=5, budget=20000, sealed=False):
+            return real(path, depth, 50 if budget == 20000 else budget, sealed)
+
+        with mock.patch.object(gd, "git_state", small):
+            self.age(big, *big.iterdir(), hours=13)
+            self.assertEqual(gd.family_git_state(tmp, big), "none")  # disposable, past 12 h: larger budget now
+            self.assertEqual(gd.family_git_state(self.fam, big), "unchecked")  # a cache family still waits 7 days
+            self.age(big, *big.iterdir(), hours=2)
+            self.assertEqual(gd.family_git_state(tmp, big), "unchecked")  # recent: fails closed
 
     def test_old_tree_past_default_budget_is_searched_on_a_larger_budget(self) -> None:
         big = self.root / "big"
@@ -873,8 +981,9 @@ class GlaedaDiskTest(unittest.TestCase):
         for i in range(50):
             (wide / f"d{i}").mkdir(parents=True)
         (wide / "d0/CACHEDIR.TAG").write_bytes(cargo_tag)
-        with mock.patch.object(gd, "HOME", home):
+        with mock.patch.object(gd, "HOME", home), mock.patch.dict(gd.RUN, clear=True):
             found = {os.path.relpath(p, home) for p in gd.discover_caches(home, budget=20)}
+            self.assertTrue(gd.RUN["survey_incomplete"])
         self.assertNotIn("wide/d0", found)
         self.assertIn(".cargo/registry", found)
 
@@ -1524,6 +1633,28 @@ class GlaedaDiskTest(unittest.TestCase):
         self.assertEqual(summary["unchecked_bytes"], 3)
         self.assertEqual(json.loads(receipt.read_text())["before"]["filesystems"][0]["free"], 10)
 
+    def test_eviction_summary_of_a_pass_that_freed_nothing_is_slim_and_the_receipt_is_bounded(self) -> None:
+        receipt = self.root / "slim.jsonl"
+        fs = [{"dev": 1, "mount": "/data", "free": 10, "total": 20, "low": 12, "target": 15,
+               "under": True, "observed": True}]
+        accounting = [{"mount": "/data", "blocked": 7, "unchecked": 3, "accounting_gap": 4,
+                       "top_level": [{"path": "/x" * 200, "bytes": 1}] * 50}]
+        summary = gd.write_eviction_summary(receipt, "pressure", 0, fs, fs, accounting, accounting)
+        self.assertEqual(summary["before"]["accounting"], accounting)  # callers still get the whole record
+        line = json.loads(receipt.read_text())
+        self.assertTrue(line["slim"])
+        self.assertNotIn("accounting", line["before"])
+        self.assertEqual((line["blocked_bytes"], line["accounting_gap_bytes"]), (7, 4))
+        self.assertEqual(line["before"]["filesystems"][0]["free"], 10)
+        # a pass that freed something keeps the accounting
+        gd.write_eviction_summary(receipt, "pressure", 5, fs, fs, accounting, accounting)
+        self.assertEqual(json.loads(receipt.read_text().splitlines()[-1])["before"]["accounting"], accounting)
+        # past the limit the file moves aside once, and the next line starts a new one
+        with mock.patch.object(gd, "RECEIPT_MAX_BYTES", 10):
+            gd.write_eviction_summary(receipt, "pressure", 0, fs, fs, accounting, accounting)
+        self.assertEqual(len(receipt.read_text().splitlines()), 1)
+        self.assertEqual(len(receipt.with_name("slim.jsonl.1").read_text().splitlines()), 2)
+
     def test_runner_profile_accounting_is_scoped_and_does_not_walk_roots_again(self) -> None:
         path = self.root / "cua-cache" / "frame.bin"
         path.parent.mkdir(parents=True)
@@ -1959,6 +2090,59 @@ class GlaedaDiskTest(unittest.TestCase):
             self.assertIn("live lease or running job", got["fresh-artifact"][1])
         finally:
             gd.ARTIFACT_CUTOFF = None
+
+    def test_a_shared_rustup_home_in_the_fleet_cache_is_never_evicted_whole(self) -> None:
+        """2026-11-23: fleet-artifacts took /Users/Shared/cmux-build-fleet/cache/rustup (the RUSTUP_HOME every hq fleet
+        job gets) as one idle item on ~16 iOS simulator minis, and the next job failed "missing manifest in toolchain
+        '1.95.0-aarch64-apple-darwin'". A rustup home stays whole in any family, found by its layout or by
+        FLEET_RUSTUP_HOMES; the cargo download cache and other artifacts beside it still go."""
+        fleet = self.root / "fleet"
+        cache = fleet / "cache"
+        rh = cache / "rustup"
+        lib = rh / "toolchains/1.95.0-aarch64-apple-darwin/lib/rustlib"
+        lib.mkdir(parents=True)
+        (lib / "multirust-channel-manifest.toml").write_text("x")
+        (rh / "update-hashes").mkdir()
+        (rh / "settings.toml").write_text('version = "12"\n\n[overrides]\n')
+        registry = cache / "cargo/registry"
+        registry.mkdir(parents=True)
+        (registry / "blob").write_bytes(b"\0" * 1024 * 1024)
+        (cache / "old-artifact").mkdir()
+        (cache / "old-artifact/blob").write_bytes(b"\0" * 1024 * 1024)
+        self.age(cache, hours=48)
+        gd.ARTIFACT_CUTOFF = time.time() - 12 * 3600
+        fam = gd.Family("fleet-artifacts", cache, True, "rebuild", depth=1, files=True, stale_before=gd.ARTIFACT_CUTOFF,
+                        allow_stale_protected=True, reference_root=fleet)
+        receipt = self.root.parent / f"{self.root.name}-r.jsonl"
+        try:
+            with mock.patch.object(gd, "live_artifact_references", return_value=frozenset()), \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("RUSTUP_HOME", None)
+                self.assertTrue(gd.rustup_home_at(rh))
+                self.assertTrue(gd.toolchain_held(rh, fresh=True), "found by its layout, no RUSTUP_HOME needed")
+                self.assertFalse(gd.toolchain_held(registry.parent, fresh=True))
+                items = gd.survey([fam], 24, 0)
+                self.assertNotIn(str(rh), [i.path for i in items])
+                self.assertIn(str(cache / "old-artifact"), [i.path for i in items if i.verdict == "reclaimable"])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    gd.apply(items, {fam.id: fam}, receipt, None, 24)
+                with self.assertRaisesRegex(OSError, "job toolchain"):
+                    gd.remove(rh)
+                # a home set aside before this fix is not a rustup home any more: its deletion finishes
+                aside = cache / f"{gd.DELETING_PREFIX}rustup-1"
+                (aside / "toolchains").mkdir(parents=True)
+                (aside / "settings.toml").write_text("")
+                self.assertFalse(gd.rustup_home_at(aside))
+            # the fleet workers' homes are held at, inside and above even before rustup writes its settings
+            for home in gd.FLEET_RUSTUP_HOMES:
+                self.assertIn(home, gd.toolchain_keep(fresh=True))
+                self.assertTrue(gd.toolchain_held(Path(home) / "toolchains/1.95.0-aarch64-apple-darwin"))
+                self.assertTrue(gd.toolchain_held(Path(home).parent))
+        finally:
+            gd.ARTIFACT_CUTOFF = None
+            receipt.unlink(missing_ok=True)
+        self.assertTrue((lib / "multirust-channel-manifest.toml").exists())
+        self.assertFalse((cache / "old-artifact").exists(), "other fleet artifacts still go by age")
 
     def test_default_families_cover_fleet_and_browser_artifacts(self) -> None:
         saved = (gd.HOME, gd.FLEET_ROOT, gd.DARWIN)
@@ -2585,6 +2769,42 @@ class GlaedaDiskTest(unittest.TestCase):
         self.assertLess(gd.value(item(next_build), fam), gd.value(item(slot), runner_build))
         self.assertLess(gd.value(item(next_build), fam), gd.value(item(slot), spm))
 
+    def test_the_second_seed_root_is_its_own_family_under_its_own_lock(self) -> None:
+        """2026-11-23: 7 of 15 cold 60-min fast-tier timeouts in 6 h had the one seed root held, so cmux's
+        owned_spm_scratch.py takes a second root, /Users/runner/_work/cmux-2, seeded at its own path. Its builds are
+        a family of their own id (apply maps families by id), marked the same way, and go only under its own lock:
+        a job holding the first root does not keep the second's builds, nor the other way round."""
+        first, second = self.root / "runner/_work/cmux", self.root / "runner/_work/cmux-2"
+        builds = {}
+        for seed in (first, second):
+            builds[seed] = make(seed / "cmux/Packages/macOS/CmuxNext/.build", mib=4, age_hours=50)
+            (seed / gd.SEED_ROOT_MARKER).touch()
+            (seed / gd.SEED_ROOT_LOCK).touch()
+        ci = self.root / "ci"
+        make(ci / "seeds/p-a", age_hours=1)
+        with mock.patch.object(gd, "CMUX_SEED_ROOT", first), mock.patch.object(gd, "CMUX_SECOND_SEED_ROOT", second):
+            fams = [f for f in gd.fleet_families(ci) if f.id in gd.SEED_ROOT_FAMILIES]
+            self.assertEqual([(f.id, f.root) for f in fams],
+                             [(gd.SEED_ROOT_FAMILY, first / "cmux/Packages"),
+                              (gd.SECOND_SEED_ROOT_FAMILY, second / "cmux/Packages")])
+            (second / gd.SEED_ROOT_MARKER).unlink()
+            self.assertEqual([f.id for f in gd.fleet_families(ci) if f.id in gd.SEED_ROOT_FAMILIES],
+                             [gd.SEED_ROOT_FAMILY], "unmarked, the second root is not a seed root")
+            (second / gd.SEED_ROOT_MARKER).touch()
+        self.assertTrue(all(gd.build_cache_family(f) for f in fams))
+        held = open(first / gd.SEED_ROOT_LOCK, "a")
+        fcntl.flock(held, fcntl.LOCK_EX)
+        self.addCleanup(held.close)
+        verdicts = {i.path: i.verdict for i in gd.survey(fams, 6, 0)}
+        self.assertEqual(verdicts, {os.fspath(builds[first]): "in-use", os.fspath(builds[second]): "reclaimable"})
+        items = [i for i in gd.survey(fams, 6, 0) if i.verdict == "reclaimable"]
+        with mock.patch.object(gd, "process_evidence", return_value=([], "")):
+            gd.apply(items, {f.id: f for f in fams}, self.root / "r.jsonl", None, 6)
+        self.assertTrue(builds[first].exists())
+        self.assertFalse(builds[second].exists())
+        self.assertEqual([p.name for p in second.iterdir() if gd.DELETING_RE.fullmatch(p.name)], [],
+                         "its aside tree went beside its own lock and was deleted")
+
     def test_a_fresh_seed_root_build_goes_only_below_a_floor(self) -> None:
         """Review of glaeda#2137: nearly every fast-tier job rewrites the seed root's builds, so they never age past
         the idle window. Below the runner floor (the floor hold) or the emergency floor they go once no job holds
@@ -3120,13 +3340,10 @@ class GlaedaDiskTest(unittest.TestCase):
                                       "--receipt", os.fspath(self.receipt())])
             return status, out.getvalue(), survey
 
-        # Under pressure but above the emergency floor (10% of 460 GiB): it still defers.
+        # Under pressure but above the emergency floor (10% of 460 GiB): a pressure apply goes on too.
         status, out, survey = run(100)
-        self.assertEqual(status, 3)
-        self.assertIn("measurement_busy", out)
-        survey.assert_not_called()
-        # A deferred run lets go of the eviction lock it took, not only at exit.
-        self.assertIsNone(gd._EVICT_HANDLE)
+        self.assertNotIn("measurement_busy", out)
+        survey.assert_called()
         # Nearly empty: it goes on.
         status, out, survey = run(0.9)
         self.assertNotIn("measurement_busy", out)
@@ -3603,6 +3820,53 @@ class GlaedaDiskTest(unittest.TestCase):
         self.assertEqual(v, {"a": ("git-checkout", ["commits no remote confirms"]),
                              "b": ("git-checkout", ["commits no remote confirms"])})
         self.assertEqual(gd.network_remotes(a / ".git"), ["origin"])  # not the sibling b
+
+    def test_a_nearly_full_disk_gets_the_reserve_back_before_anything_writes(self) -> None:
+        reserve = self.root / "cache" / "full-disk-reserve"
+        self.addCleanup(setattr, gd, "FULL_DISK_RESERVE_BYTES", gd.FULL_DISK_RESERVE_BYTES)
+        gd.FULL_DISK_RESERVE_BYTES = 16 * 1024**2
+        roomy, tight, full = (lambda: gd.FULL_DISK_REFILL_OVER), (lambda: gd.FULL_DISK_REFILL_OVER - 1), (lambda: 0)
+        self.assertFalse(gd.refill_full_disk_reserve(reserve, tight))  # no spare room: no reserve
+        self.assertFalse(reserve.exists())
+        self.assertTrue(gd.refill_full_disk_reserve(reserve, roomy))
+        self.assertEqual(reserve.stat().st_size, gd.FULL_DISK_RESERVE_BYTES)
+        self.assertGreaterEqual(reserve.stat().st_blocks * 512, gd.FULL_DISK_RESERVE_BYTES)  # not sparse
+        self.assertEqual(gd.release_full_disk_reserve(reserve, tight), 0)  # tight is not full: kept
+        self.assertTrue(reserve.exists())
+        self.assertEqual(gd.release_full_disk_reserve(reserve, full), gd.FULL_DISK_RESERVE_BYTES)
+        self.assertFalse(reserve.exists())
+        self.assertEqual(gd.release_full_disk_reserve(reserve, full), 0)  # already used
+        self.assertEqual(list(reserve.parent.iterdir()), [])  # no tmp left behind
+
+    def test_a_reserve_that_cannot_be_written_leaves_nothing(self) -> None:
+        reserve = self.root / "cache" / "full-disk-reserve"
+        self.addCleanup(setattr, gd, "FULL_DISK_RESERVE_BYTES", gd.FULL_DISK_RESERVE_BYTES)
+        gd.FULL_DISK_RESERVE_BYTES = 16 * 1024**2
+        real_open = open
+
+        def enospc_after_open(path, mode="r", *a, **k):
+            f = real_open(path, mode, *a, **k)
+            if "w" in mode:
+                f.write = lambda b: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device"))
+            return f
+        with mock.patch("builtins.open", enospc_after_open):
+            self.assertFalse(gd.refill_full_disk_reserve(reserve, lambda: gd.FULL_DISK_REFILL_OVER))
+        self.assertEqual(list(reserve.parent.iterdir()), [])
+
+    def test_the_fleet_git_mirror_vouches_like_a_server(self) -> None:
+        root, origin = self._tmp_repos()
+        a = root / "a"
+        self._git("clone", "-q", str(origin), str(a))
+        gd.TRUSTED_LOCAL_REMOTES = ()
+        self.assertEqual(gd.network_remotes(a / ".git"), [])  # a plain local path is no copy
+        self.addCleanup(setattr, gd, "FLEET_MIRROR_REMOTES", gd.FLEET_MIRROR_REMOTES)
+        gd.FLEET_MIRROR_REMOTES = (str(origin.parent),)  # as cmux.git sits under the fleet's git/
+        self.assertEqual(gd.network_remotes(a / ".git"), ["origin"])
+        self._git("-C", str(a), "commit", "-q", "--allow-empty", "-m", "only here")
+        head = self._git("-C", str(a), "rev-parse", "HEAD").strip()
+        pushed = self._git("-C", str(origin), "rev-parse", "HEAD").strip()
+        why, _, known = gd._server_known(a / ".git", ["origin"], {head, pushed})
+        self.assertEqual((why, known), ("", [pushed]))  # the bundle needs only the commit made here
 
     def test_network_remote_urls(self) -> None:
         for url in ("https://github.com/o/r.git", "ssh://git@h/o/r", "git@github.com:o/r.git",
@@ -5275,20 +5539,104 @@ class GlaedaDiskTest(unittest.TestCase):
                 mock.patch.object(gd, "default_families", return_value=over.pop("families", [])), \
                 mock.patch.object(gd, "runner_floor_gib", return_value=30.0), \
                 mock.patch.object(gd, "filesystems", return_value=fss), \
-                mock.patch.object(gd, "free_bytes", return_value=(int(free_gib * gd.GIB), total)), \
+                mock.patch.object(gd, "free_bytes", return_value=(int(free_gib * gd.GIB), total),
+                                  side_effect=over.pop("free_effect", None)), \
                 mock.patch.object(gd, "ci_jobs", return_value=[]), \
                 mock.patch.object(gd, "survey", return_value=items,
                                   side_effect=over.pop("survey_effect", None)) as survey, \
-                mock.patch.object(gd, "apply", return_value=over.pop("released", 0)) as apply, \
+                mock.patch.object(gd, "apply", return_value=over.pop("released", 0),
+                                  side_effect=over.pop("apply_effect", None)) as apply, \
                 mock.patch.object(gd, "cleanup_paused_runner_work", return_value=0), \
                 mock.patch.object(gd, "evict_idle_runner_checkouts", return_value=0), \
                 mock.patch.object(gd, "clear_stale_build_markers", return_value=0), \
                 mock.patch.object(gd, "repack_runner_checkouts", return_value=0), \
-                mock.patch.object(gd, "notify_disk"), contextlib.redirect_stdout(out := io.StringIO()):
+                mock.patch.object(gd, "notify_disk", side_effect=over.pop("notify", None)), \
+                contextlib.redirect_stdout(out := io.StringIO()):
             status = gd.main(argv + ["--no-snapshot", "--top", "0", "--receipt", os.fspath(self.receipt())])
         self.said = out.getvalue()  # what the run printed, for a test that checks its wording
         rows = [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
         return status, rows, survey, apply
+
+    def test_pressure_page_waits_for_maintenance_and_a_complete_unscoped_pass(self) -> None:
+        compacted = []
+        free_after = 130
+        def free(_):
+            return (free_after if compacted else 20) * gd.GIB, 460 * gd.GIB
+        def spent(*args, **kwargs):
+            gd._MEASURE_BUDGET_REACHED = True
+            return []
+        notify = mock.Mock()
+        argv = ["--pressure", "--apply", "--role", "devbox"]
+        with mock.patch.object(gd, "compact_shared_mirrors", side_effect=lambda *a, **k: compacted.append(True)):
+            self._main_run(argv, free_effect=free, notify=notify)
+            self.assertTrue(compacted)
+            notify.assert_not_called()  # recovered during the last post-lock operation
+            free_after = 20
+            self._main_run(argv, free_effect=free, notify=notify)
+            self.assertEqual(notify.call_args.args[0], "glaeda disk pressure")
+            notify.reset_mock()
+            self._main_run(argv + ["--family", gd.SHARED_MIRROR_COMPACT_FAMILY],
+                           families=[gd.Family(gd.SHARED_MIRROR_COMPACT_FAMILY, self.root, False, "")],
+                           free_effect=free, notify=notify)
+            self._main_run(argv, survey_effect=spent, free_effect=free, notify=notify)
+            notify.assert_not_called()
+            (self.root / "cache-input").mkdir()
+            def truncated(*args, **kwargs):
+                return gd.discover_caches(self.root, seconds=-1)
+            self._main_run(argv, survey_effect=truncated, free_effect=free, notify=notify)
+            notify.assert_not_called()
+
+    def test_pressure_page_names_only_surviving_holders_of_an_observed_low_volume(self) -> None:
+        dev = self.root.stat().st_dev
+        volumes = [gd.Fs(dev + n, f"/v{n}", gd.GIB, 100 * gd.GIB, 20 * gd.GIB, 30 * gd.GIB)
+                   for n in range(3)]
+        held = []
+        for name, size in (("small", 1), ("large", 8), ("large/nested", 7), ("middle", 4), ("tiny", 0.5)):
+            path = self.root / name
+            path.mkdir()
+            held.append(gd.Item("ci", str(path), int(size * gd.GIB), 1, "in-use", hold={"by": "open by job 42"}))
+        # Accounting saw this path before the post-lock maintenance removed it.
+        held.append(gd.Item("ci", str(self.root / "gone"), 9 * gd.GIB, 1, "kept", hold={"by": "reserved"}))
+        family = gd.Family("ci", self.root, False, "", owner="runner")
+        with mock.patch.object(gd, "free_bytes", side_effect=[(gd.GIB, 100 * gd.GIB), OSError("df"),
+                                                              (30 * gd.GIB, 100 * gd.GIB)]), \
+                mock.patch.object(gd, "notify_disk") as notify:
+            gd.notify_remaining_pressure(volumes, {dev: held}, [family], [{"dev": dev, "accounting_gap": gd.GIB}])
+        notify.assert_called_once()
+        body = notify.call_args.args[1]
+        self.assertIn("free on /v0", body)
+        self.assertLess(body.index("/large:"), body.index("/middle:"))
+        self.assertLess(body.index("/middle:"), body.index("/small:"))
+        for absent in ("/v1", "/v2", "/nested", "/gone", "/tiny"):
+            self.assertNotIn(absent, body)
+        self.assertIn("open by job 42 (owner: runner)", body)
+        self.assertIn("last accounting gap", body)
+
+    def test_the_release_is_the_ota_generation_holding_these_exact_bytes(self) -> None:
+        state = self.root / "update"
+        own = Path(gd.__file__).read_bytes()
+
+        def generation(tag: str, body: bytes, source: str) -> None:
+            gen = state / "generations" / tag
+            (gen / "glaeda/scripts").mkdir(parents=True)
+            (gen / "glaeda/scripts/glaeda-disk").write_bytes(body)
+            (gen / "release.json").write_text(json.dumps({"source": source}))
+
+        generation("v-20261121-new", b"other bytes", "b" * 40)
+        generation("v-20261121-old", own, "a" * 40)
+        (state / "state.json").write_text(json.dumps({"current": "v-20261121-new", "previous": "v-20261121-old",
+                                                      "quarantined": []}))
+        sha = hashlib.sha256(own).hexdigest()
+        with mock.patch.object(gd, "UPDATE_STATE_DIR", state), mock.patch.object(gd, "_OWN_RELEASE", None):
+            # current holds other bytes (a setup that has not installed yet): the previous one is what runs
+            self.assertEqual(gd.glaeda_disk_release(), {"sha256": sha, "tag": "v-20261121-old", "source": "a" * 40})
+            self.assertIn("v-20261121-old (source " + "a" * 40, gd.version_line())
+        (state / "state.json").write_text(json.dumps({"current": "v-20261121-new", "previous": None,
+                                                      "quarantined": []}))
+        with mock.patch.object(gd, "UPDATE_STATE_DIR", state), mock.patch.object(gd, "_OWN_RELEASE", None):
+            # a hand install: no generation holds these bytes, and the line says so instead of guessing
+            self.assertEqual(gd.glaeda_disk_release(), {"sha256": sha, "tag": None, "source": None})
+            self.assertTrue(gd.version_line().startswith("glaeda-disk unreleased"))
 
     def test_every_applying_run_writes_one_run_line(self) -> None:
         blocked = gd.Item("code-sign-clones", "/x/c", 12 * gd.GIB, 1.0, "recent", [])
@@ -5304,6 +5652,7 @@ class GlaedaDiskTest(unittest.TestCase):
         self.assertEqual(row["target_bytes"], 170 * gd.GIB)
         self.assertEqual((row["targets"], row["default_targets"]), ({"/": 170 * gd.GIB}, True))  # the hook's skip
         self.assertEqual(row["config_sha256"], gd.config_sha256())
+        self.assertEqual(row["release"], gd.glaeda_disk_release())  # which bytes wrote the row: a deploy is provable
         self.assertEqual(row["reclaimed_gib"], 3.0)
         self.assertFalse(row["reached"])
         self.assertEqual(row["blocked"], {"code-sign-clones": 12.0})
@@ -5324,7 +5673,7 @@ class GlaedaDiskTest(unittest.TestCase):
         dev = gd.HOME.stat().st_dev
         if self.root.stat().st_dev != dev:
             self.skipTest("the fake volume is HOME's; this temp dir is on another")
-        for name in ("CACHE_BUDGET", "BUDGET_WARM_DEVS"):
+        for name in ("CACHE_BUDGET", "BUDGET_WARM_DEVS", "FLEET_CLAIMS_EXPIRE"):
             self.addCleanup(setattr, gd, name, getattr(gd, name))
         dd = gd.Family("xcode-derived-data", self.root / "dd", True, "", min_idle_hours=12)
         dd.root.mkdir()
@@ -5370,7 +5719,7 @@ class GlaedaDiskTest(unittest.TestCase):
         dev = gd.HOME.stat().st_dev
         if self.root.stat().st_dev != dev:
             self.skipTest("the fake volume is HOME's; this temp dir is on another")
-        for name in ("CACHE_BUDGET", "BUDGET_WARM_DEVS"):
+        for name in ("CACHE_BUDGET", "BUDGET_WARM_DEVS", "FLEET_CLAIMS_EXPIRE"):
             self.addCleanup(setattr, gd, name, getattr(gd, name))
         root = self.root / "xcode"
         (root / "node-store/cas/00").mkdir(parents=True)
@@ -5446,8 +5795,15 @@ class GlaedaDiskTest(unittest.TestCase):
             budget = gd.PRESSURE_MEASURE_BUDGET_S
             self.assertGreaterEqual(kw["deadline"], start + budget)
             self.assertAlmostEqual(kw["judge_deadline"] - kw["deadline"], budget, delta=0.01)
-            self.assertIs(apply.call_args[0][5], gd.host_saturated,
-                          "no deadline, no busy hold: only a saturated CPU halts the sweep's deletions")
+            halt = apply.call_args[0][5]
+            self.assertEqual(halt(), "")
+            self.assertNotIn("apply_stopped", gd.RUN)
+            with mock.patch.object(os, "getloadavg", return_value=(8.0, 0.0, 0.0)), \
+                    mock.patch.object(os, "cpu_count", return_value=4):
+                reason = gd.host_saturated()
+                self.assertTrue(reason)
+                self.assertEqual(halt(), reason)
+                self.assertEqual(gd.RUN["apply_stopped"], reason)
             self.assertFalse(rows[-1]["run_deadline_reached"])
             # the caller's deadline 5 min away: walks get a third of the 240 s before its margin, verdicts two thirds
             stamp.unlink()
@@ -5460,6 +5816,7 @@ class GlaedaDiskTest(unittest.TestCase):
                 self.assertLessEqual(kw["judge_deadline"], time.monotonic() + 161)
                 halt = apply.call_args[0][5]
                 self.assertEqual(halt(), "")
+                self.assertNotIn("apply_stopped", gd.RUN, "a previous pass's saturation must not mark this one stopped")
             # past it: nothing more is started, and the run line says why
             with mock.patch.dict(os.environ, {gd.RUN_DEADLINE_ENV: f"{time.time() + 10:.0f}"}):
                 self.assertIn(gd.RUN_DEADLINE_ENV, halt())
@@ -5965,10 +6322,67 @@ class GlaedaDiskTest(unittest.TestCase):
         lock = self.root / "measure.lock"
         with lock.open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            status, rows, survey, _ = self._main_run(["--pressure", "--apply"], free_gib=100.0)
+            status, rows, survey, _ = self._main_run(["--pressure", "--apply", "--refresh"], free_gib=100.0)
         survey.assert_not_called()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["skipped"], "measurement_busy")
+
+    def test_a_second_pressure_apply_on_the_host_skips_at_once(self) -> None:
+        self.addCleanup(setattr, gd, "_PRESSURE_PASS_HANDLE", None)
+        gd._PRESSURE_PASS_HANDLE = None
+        lock = self.root / "pressure-pass.lock"  # beside the EVICT_LOCK _main_run uses
+        with lock.open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            status, rows, survey, _ = self._main_run(["--pressure", "--apply"], free_gib=2.0)
+        survey.assert_not_called()
+        self.assertEqual(rows[-1]["skipped"], "pressure_pass_running")
+        self.assertIsNone(gd._PRESSURE_PASS_HANDLE)
+        status, rows, survey, _ = self._main_run(["--pressure", "--apply"], free_gib=2.0)
+        survey.assert_called()
+        self.assertIsNotNone(gd._PRESSURE_PASS_HANDLE, "the pass keeps the lock for the rest of its run")
+        os.close(gd._PRESSURE_PASS_HANDLE)
+
+    def test_a_skipped_pressure_apply_names_the_live_holder_and_the_last_pass(self) -> None:
+        # 2026-11-26: "another pressure pass is running" read as a stuck lock on two lane VMs at 95-96%; the holder
+        # was the timer's live pass, and every finished pass had freed 0 GiB with the rest held in use
+        self.addCleanup(setattr, gd, "_PRESSURE_PASS_HANDLE", None)
+        gd._PRESSURE_PASS_HANDLE = None
+        status, rows, survey, _ = self._main_run(["--pressure", "--apply"], free_gib=2.0)
+        lock = self.root / "pressure-pass.lock"
+        held = json.loads(lock.read_text())
+        self.assertEqual(held["pid"], os.getpid(), "the pass that takes the lock records itself in it")
+        os.close(gd._PRESSURE_PASS_HANDLE)
+        gd._PRESSURE_PASS_HANDLE = None
+        lock.write_text(json.dumps({"pid": os.getpid(), "started_at": time.time() - 130, "caller": "timer"}))
+        with (self.root / "runs.jsonl").open("a") as log:
+            log.write(json.dumps({"at": "2026-11-26T06:14:50+0000", "mode": "pressure", "skipped": None,
+                                  "reclaimed_gib": 0.0, "free_gib_after": 12.5,
+                                  "blocked": {"user-cache": 38.7, "projects": 24.7}}) + "\n")
+        self.said = ""
+        with lock.open("a") as busy:
+            fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            status, rows, survey, _ = self._main_run(["--pressure", "--apply"], free_gib=2.0)
+        survey.assert_not_called()
+        self.assertEqual(rows[-1]["skipped"], "pressure_pass_running")
+        self.assertIn(f"pid {os.getpid()} (alive), started 2 min", self.said)
+        self.assertIn("by timer", self.said)
+        self.assertIn("freed 0.0 GiB; it found in use: user-cache 38.7 GiB, projects 24.7 GiB", self.said)
+        holder = rows[-1]["pressure_pass_holder"]
+        self.assertTrue(holder["holder"]["alive"])
+        self.assertEqual(holder["last_pass"]["blocked"]["user-cache"], 38.7)
+
+    def test_a_second_pressure_apply_skips_before_queueing_behind_a_running_eviction(self) -> None:
+        # 2026-11-21: with the pass lock taken after the evict.lock queue, 8 to 14 pressure applies still waited
+        # in that queue at once on one mini; the second must leave at once, never join the queue
+        self.addCleanup(setattr, gd, "_PRESSURE_PASS_HANDLE", None)
+        gd._PRESSURE_PASS_HANDLE = None
+        with (self.root / "pressure-pass.lock").open("a") as held, (self.root / "evict.lock").open("a") as ev:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(ev, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mock.patch.object(gd, "wait_for_evict_lock", side_effect=AssertionError("queued")):
+                status, rows, survey, _ = self._main_run(["--pressure", "--apply"], free_gib=2.0)
+        survey.assert_not_called()
+        self.assertEqual(rows[-1]["skipped"], "pressure_pass_running")
 
     def test_the_kill_switch_deletes_nothing_and_says_so(self) -> None:
         off = self.root / "disk-off"
@@ -6242,6 +6656,10 @@ class GlaedaDiskTest(unittest.TestCase):
         roots = sorted(os.fspath(f.root.relative_to(home)) for f in fams)
         self.assertEqual(roots, ["actions-runner-glaeda-ios-internal/_work/_temp",
                                  "actions-runner-glaeda-nightly-next/_work/_temp"], "a pool runner's _temp is not this")
+        with mock.patch.object(gd, "HOME", home), mock.patch.object(gd, "DARWIN", True):
+            pool = [f for f in gd.default_families() if f.id == gd.RUNNER_TEMP_FAMILY]
+        # the pool runner's _temp is runner-temp; a linked runner or _temp is neither family's
+        self.assertEqual([os.fspath(f.root.relative_to(home)) for f in pool], ["actions-runner-glaeda-2/_work/_temp"])
         for fam in fams:  # at least DEFAULT_AGE_HOURS idle, however tight the disk (the pressure window is shorter)
             self.assertEqual(fam.min_idle_hours, gd.DEFAULT_AGE_HOURS)
             self.assertIsNone(fam.max_idle_hours)
@@ -6253,6 +6671,54 @@ class GlaedaDiskTest(unittest.TestCase):
             (big / f"f{i}").write_bytes(b"")
         self.assertTrue(gd.cmux_active(big), "the bounded search alone would call it busy")
         self.assertFalse(gd.job_busy(fams[0], big))
+
+    def test_a_pool_runners_temp_goes_by_age_only_while_its_runner_has_no_job(self) -> None:
+        """What a killed job left in a pool runner's _work/_temp (cmux17's actions-runner-glaeda-2, 2026-11-22: "No
+        space left on device" there) goes once idle DEFAULT_AGE_HOURS, on a pressure pass or a sweep, but never
+        while that runner has a Runner.Worker, and never the runner's own file-command or ci-derived-data entries."""
+        home = self.root / "home"
+        for name in ("actions-runner-glaeda", "actions-runner-glaeda-2"):
+            runner = home / name
+            (runner / "glaeda-hooks").mkdir(parents=True)
+            (runner / ".runner").write_text("{}")
+            temp = runner / "_work/_temp"
+            make(temp / "killed-job-scratch", age_hours=8)
+            make(temp / "_runner_file_commands", age_hours=8)
+            make(temp / "cmux-derived-data-tests-1", age_hours=8)
+            make(temp / "fresh-job-scratch", age_hours=0.1)
+            (temp / "leftover.tar").write_bytes(b"\0" * (2 * 1024 * 1024))
+            t = time.time() - 8 * 3600
+            os.utime(temp / "leftover.tar", (t, t))
+        with mock.patch.object(gd, "HOME", home), mock.patch.object(gd, "DARWIN", True):
+            fams = [f for f in gd.default_families() if f.id == gd.RUNNER_TEMP_FAMILY]
+        self.assertEqual(sorted(os.fspath(f.root.relative_to(home)) for f in fams),
+                         ["actions-runner-glaeda-2/_work/_temp", "actions-runner-glaeda/_work/_temp"])
+        for fam in fams:
+            self.assertEqual(fam.min_idle_hours, gd.DEFAULT_AGE_HOURS)
+            self.assertFalse(gd.job_busy(fam, fam.root / "killed-job-scratch"))
+        gd.process_evidence = lambda: ([], f"{home}/actions-runner-glaeda-2/bin/Runner.Worker spawnclient 1 2\n"
+                                           f"{home}/actions-runner-glaeda/bin/Runner.Listener run\n")
+        idle, live = "actions-runner-glaeda/_work/_temp/", "actions-runner-glaeda-2/_work/_temp/"
+        for mode in ("pressure", "sweep"):
+            with self.subTest(mode=mode), mock.patch.object(gd, "ACTIVITY_MODE", mode):
+                v = {os.fspath(Path(i.path).relative_to(home)): (i.verdict, i.reasons) for i in gd.survey(fams, 6, 0)}
+                for rel in ("killed-job-scratch", "leftover.tar"):
+                    self.assertEqual(v[idle + rel][0], "reclaimable", rel)
+                    self.assertEqual(v[live + rel],
+                                     ("in-use", ["actions-runner-glaeda-2 is running a job (Runner.Worker)"]), rel)
+                self.assertNotEqual(v[idle + "fresh-job-scratch"][0], "reclaimable")
+                for rel in ("_runner_file_commands", "cmux-derived-data-tests-1"):
+                    self.assertNotIn(idle + rel, v)
+        # apply: the runner that took a job since the survey keeps its _temp (a fresh ps before each delete)
+        with mock.patch.object(gd, "ACTIVITY_MODE", "pressure"):
+            items = [i for i in gd.survey(fams, 6, 0) if i.verdict == "reclaimable"]
+        self.assertEqual(sorted(os.fspath(Path(i.path).relative_to(home)) for i in items),
+                         [idle + "killed-job-scratch", idle + "leftover.tar"])
+        with mock.patch.object(gd, "command_lines",
+                               lambda: f"{home}/actions-runner-glaeda/bin/Runner.Worker spawnclient 1 2\n"):
+            # by name: default_families lists runners in HOME.glob's directory order, which the filesystem picks
+            glaeda = next(f for f in fams if gd.runner_temp_runner(f).name == "actions-runner-glaeda")
+            self.assertTrue(gd.runner_job_live(gd.runner_temp_runner(glaeda), gd.command_lines()))
 
     @twelve_hour_ages
     def test_stale_runner_checkouts_go_above_the_floor_and_without_one(self) -> None:
@@ -6916,6 +7382,65 @@ class GlaedaDiskTest(unittest.TestCase):
         with mock.patch.object(gd, "emergency_devs", return_value=frozenset()):
             self.assertIs(gd.saturation_halt({}, "10%"), gd.host_saturated)
 
+    def test_saturation_never_holds_a_filesystem_past_the_saturated_free_share(self) -> None:
+        total = 100 * gd.GIB
+        full = gd.Fs(1, "/", 10 * gd.GIB, total, 30 * gd.GIB, 40 * gd.GIB)
+        roomy = gd.Fs(1, "/", 40 * gd.GIB, total, 30 * gd.GIB, 40 * gd.GIB)
+        with mock.patch.object(gd, "emergency_devs", return_value=frozenset()):
+            self.assertIsNone(gd.saturation_halt({1: full}, "5%"))
+            self.assertIs(gd.saturation_halt({1: roomy}, "5%"), gd.host_saturated)
+            with mock.patch.dict(gd.POLICY, {"saturated_delete_below_free": "0"}):
+                self.assertIs(gd.saturation_halt({1: full}, "5%"), gd.host_saturated)
+
+    def test_a_lane_vm_under_pressure_deletes_while_saturated(self) -> None:
+        """A lane VM, 2026-11-27: 77% used under --low 30%, load 7.5 on 4 cores, every pass skipped."""
+        total = 63 * gd.GIB
+        under = gd.Fs(1, "/", 15 * gd.GIB, total, 19 * gd.GIB, 25 * gd.GIB)
+        over = gd.Fs(1, "/", 30 * gd.GIB, total, 19 * gd.GIB, 25 * gd.GIB)
+        with mock.patch.object(gd, "emergency_devs", return_value=frozenset()), \
+                mock.patch.dict(gd.POLICY, {"saturated_delete_below_free": "20%"}):
+            with mock.patch.object(gd, "ROLE", "devbox"), mock.patch.object(gd, "DARWIN", False):
+                self.assertIsNone(gd.saturation_halt({1: under}, "5%"))
+                self.assertIs(gd.saturation_halt({1: over}, "5%"), gd.host_saturated)
+            with mock.patch.object(gd, "ROLE", "devbox"), mock.patch.object(gd, "DARWIN", True):
+                self.assertIs(gd.saturation_halt({1: under}, "5%"), gd.host_saturated)
+            with mock.patch.object(gd, "ROLE", "fleet-mini"), mock.patch.object(gd, "DARWIN", False):
+                self.assertIs(gd.saturation_halt({1: under}, "5%"), gd.host_saturated)
+
+    def test_a_saturated_host_skips_the_apply_before_its_walks(self) -> None:
+        """An agent host at load 21-29 (2026-11-23): the 15-minute `--pressure --idle --apply` pass ran at 74-86% CPU
+        sizing trees its saturation halt then kept it from deleting. The halt is asked before the survey now."""
+        saturated = mock.patch.object(gd.os, "getloadavg", return_value=(64.0, 64.0, 64.0))
+        cores = mock.patch.object(gd.os, "cpu_count", return_value=16)
+        with saturated, cores:
+            # under pressure, above the emergency floor (50 GiB on this 460 GiB volume): no walk, nothing deleted
+            status, rows, survey, apply = self._main_run(["--pressure", "--apply"], free_gib=100.0)
+        self.assertEqual(status, 0)
+        survey.assert_not_called()
+        apply.assert_not_called()
+        self.assertEqual(rows[-1]["skipped"], gd.HOST_SATURATED)
+        self.assertIn(gd.HOST_SATURATED, gd.UNSERVED, "a runner hook's trigger stays for a pass that can delete")
+        self.assertIn("skipped before measuring", self.said)
+        with saturated, cores:
+            # below the emergency floor nothing holds: the pass walks and deletes as before
+            _, rows, survey, _ = self._main_run(["--pressure", "--apply"], free_gib=20.0)
+        survey.assert_called()
+        self.assertNotEqual(rows[-1]["skipped"], gd.HOST_SATURATED)
+        stamp = self.root / "idle.last"
+        with saturated, cores, mock.patch.object(gd, "IDLE_STAMP", stamp), \
+                mock.patch.object(gd, "host_busy", return_value=""):
+            # no pressure: the idle sweep skips too and leaves its stamp, so the next unsaturated pass sweeps
+            _, rows, survey, _ = self._main_run(["--pressure", "--idle", "--apply"], free_gib=300.0)
+        survey.assert_not_called()
+        self.assertEqual(rows[-1]["skipped"], gd.HOST_SATURATED)
+        self.assertFalse(stamp.exists())
+        with cores, mock.patch.object(gd.os, "getloadavg", return_value=(4.0, 4.0, 4.0)), \
+                mock.patch.object(gd, "IDLE_STAMP", stamp), mock.patch.object(gd, "host_busy", return_value=""), \
+                mock.patch.object(gd, "simulator_runtimes", return_value=[]):
+            _, rows, survey, _ = self._main_run(["--pressure", "--idle", "--apply"], free_gib=300.0)
+        survey.assert_called()
+        self.assertEqual(rows[-1]["mode"], "idle")
+
     def test_idle_runner_checkouts_go_between_the_floor_and_the_gates_resume_mark(self) -> None:
         # the gate holds until floor + 2 GiB; at 31 GiB it still holds, so the last resort still acts
         home, cos = self._idle_checkouts({"actions-runner-glaeda": 5, "actions-runner-glaeda-2": 5})
@@ -7100,6 +7625,132 @@ class GlaedaDiskTest(unittest.TestCase):
             gd.main(["--pressure", "--apply", "--no-snapshot", "--top", "0", *receipt])
             last.assert_called_once()
             self.assertEqual(last.call_args.args[1], 30.0)
+
+    def _web_archive(self, number: int, member: str | None = None, age: float = 48) -> Path:
+        path = self.root / f"cmux-web-update-AAAAAAAA-1111-2222-3333-{number:012X}.tar.gz"
+        with gd.tarfile.open(path, "w:gz") as bundle:
+            header = gd.tarfile.TarInfo(member or gd.WEB_UPDATE_FIRST_MEMBER)
+            payload = b"<html/>"
+            header.size = len(payload)
+            bundle.addfile(header, io.BytesIO(payload))
+        os.utime(path, (time.time() - age * 3600,) * 2)
+        return path
+
+    def test_web_update_pressure_removes_only_proven_downloads(self) -> None:
+        for name in ("ACTIVITY_MODE", "ROLE", "EMERGENCY_DEVS", "FLOOR_HOLD", "CMUX_NEXT_HOST_FLOOR",
+                     "OUT_OF_BAND_RUN", "RUNNER_CACHE_PROFILE", "BUILD_CACHES_UNWINDOWED", "FLEET_CLAIMS_EXPIRE"):
+            self.addCleanup(setattr, gd, name, getattr(gd, name))
+        old = self._web_archive(1)
+        keep = [self._web_archive(2, "index.html"), self._web_archive(3, age=2), self._web_archive(4)]
+        os.link(keep[-1], self.root / "linked")
+        wrong_case = self._web_archive(5)
+        wrong_case = wrong_case.rename(wrong_case.with_name(wrong_case.name.lower()))
+        link = self.root / "cmux-web-update-AAAAAAAA-1111-2222-3333-000000000006.tar.gz"
+        link.symlink_to(old)
+        junk = self._web_archive(7)
+        junk.write_bytes(b"not a gzip archive")
+        os.utime(junk, (time.time() - 48 * 3600,) * 2)
+        with mock.patch.object(gd, "DARWIN", True), mock.patch.object(gd, "darwin_user_tmp", return_value=self.root):
+            fam = next(f for f in gd.default_families("devbox") if f.id == gd.WEB_UPDATE_ARCHIVES)
+            items = gd.survey([fam], 1, 50 * 1024**2)
+            self.assertEqual([(i.path, i.verdict) for i in items], [(str(old), "reclaimable")])
+            dev = self.root.stat().st_dev
+            fss = {dev: gd.Fs(dev, "/", 10 * gd.GIB, 460 * gd.GIB, 34 * gd.GIB, 50 * gd.GIB)}
+            other_query = gd._owned_query_split
+
+            def query(argv, timeout, apart=True):
+                if argv == ["ps", "-axww", "-o", "command="] and apart:
+                    return 0, "idle\n", ""
+                return other_query(argv, timeout, apart)
+
+            with mock.patch.object(gd, "default_families", return_value=[fam]), \
+                    mock.patch.object(gd, "filesystems", return_value=fss), \
+                    mock.patch.object(gd, "free_bytes", return_value=(10 * gd.GIB, 460 * gd.GIB)), \
+                    mock.patch.object(gd, "runner_floor_gib", return_value=0), \
+                    mock.patch.object(gd, "EVICT_LOCK", self.root / "evict.lock"), \
+                    mock.patch.object(gd, "EVICT_OWNER", self.root / "owner.json"), \
+                    mock.patch.object(gd, "MEASURE_LOCK", self.root / "measure.lock"), \
+                    mock.patch.object(gd, "HEALTH_SUMMARY", self.root / "summary.json"), \
+                    mock.patch.object(gd, "ci_jobs", return_value=[]), \
+                    mock.patch.object(gd, "clear_stale_build_markers", return_value=0), \
+                    mock.patch.object(gd, "cleanup_paused_runner_work", return_value=0), \
+                    mock.patch.object(gd, "notify_disk"), \
+                    mock.patch.object(gd, "descriptor_holder_status", return_value="clear"), \
+                    mock.patch.object(gd, "_owned_query_split", side_effect=query), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                gd.main(["--pressure", "--apply", "--role", "devbox", "--family", fam.id,
+                         "--no-snapshot", "--receipt", str(self.receipt())])
+        self.assertFalse(old.exists())
+        self.assertTrue(all(p.exists() for p in [*keep, wrong_case, junk]))
+        self.assertTrue(link.is_symlink())
+        rows = [json.loads(s) for s in self.receipt().read_text().splitlines()]
+        self.assertEqual([r["outcome"] for r in rows if r.get("family") == fam.id], ["reclaimed"])
+
+    def test_web_update_checks_each_holder_inode_and_protected_path_at_unlink(self) -> None:
+        path = self._web_archive(1)
+        item = gd.WebUpdateArchiveItem(gd.WEB_UPDATE_ARCHIVES, str(path), 1, 48, "reclaimable",
+                                       identity=gd.web_update_identity(path.stat()))
+        idle = (0, "idle\n", "")
+        cases = [((0, str(path), ""), "clear", "changed:in-use"),
+                 (idle, "changed:in-use", "changed:in-use"),
+                 (idle, "blocked:lsof-incomplete", "blocked:lsof-incomplete"),
+                 ((1, "", ""), "clear", "blocked:ps-incomplete")]
+        with mock.patch.object(gd, "DARWIN", True), mock.patch.object(gd, "darwin_user_tmp", return_value=self.root):
+            for ps, holder, outcome in cases:
+                with self.subTest(outcome=outcome, ps=ps), mock.patch.object(gd, "_owned_query_split", return_value=ps), \
+                        mock.patch.object(gd, "descriptor_holder_status", return_value=holder):
+                    self.assertEqual(gd.remove_web_update_archive(self.root, item), outcome)
+                    self.assertTrue(path.is_file())
+            with mock.patch.object(gd, "never_delete", return_value=True):
+                self.assertIsNone(gd.web_update_archive(self.root, path))
+            def replace_during_lsof(fd):
+                self._web_archive(10).replace(path)
+                return "clear"
+            with mock.patch.object(gd, "_owned_query_split", return_value=idle), \
+                    mock.patch.object(gd, "descriptor_holder_status", side_effect=replace_during_lsof):
+                self.assertEqual(gd.remove_web_update_archive(self.root, item), "changed:identity")
+                self.assertTrue(path.is_file())
+
+    def test_archive_pressure_page_requires_a_complete_scan_and_holder_queries(self) -> None:
+        tmp = self.root / "downloads"
+        tmp.mkdir()
+        source = self._web_archive(1)
+        path = source.rename(tmp / source.name)
+        argv = ["--pressure", "--apply", "--role", "devbox"]
+        notify = mock.Mock()
+        survey, apply, original_query = gd.survey, gd.apply, gd._owned_query_split
+        with mock.patch.object(gd, "DARWIN", True), mock.patch.object(gd, "HOME", self.root), \
+                mock.patch.object(gd, "darwin_user_tmp", return_value=tmp):
+            family = next(f for f in gd.default_families("devbox") if f.id == gd.WEB_UPDATE_ARCHIVES)
+            run = dict(families=[family], survey_effect=survey, apply_effect=apply, notify=notify)
+            for outcome in ("blocked:ps-incomplete", "blocked:lsof-incomplete", "blocked:query-timeout", "changed:in-use"):
+                def query(args, timeout, apart=True):
+                    if args == ["ps", "-axww", "-o", "command="] and apart:
+                        return (1, "", "") if outcome == "blocked:ps-incomplete" else (0, "idle", "")
+                    return original_query(args, timeout, apart)
+                with self.subTest(outcome=outcome), mock.patch.object(gd, "_owned_query_split", side_effect=query), \
+                        mock.patch.object(gd, "descriptor_holder_status", return_value=outcome):
+                    self._main_run(argv, **run)
+                    rows = [json.loads(line) for line in self.receipt().read_text().splitlines()]
+                    row = next(r for r in reversed(rows) if r.get("family") == family.id)
+                    self.assertEqual(row["outcome"], outcome)
+                    self.assertIn(outcome, row["hold"]["by"])
+                    self.assertTrue(path.exists())
+                    if outcome == "changed:in-use":
+                        notify.assert_called_once()
+                        self.assertIn("another process has this archive open", notify.call_args.args[1])
+                    else:
+                        notify.assert_not_called()
+            notify.reset_mock()
+            scandir = os.scandir
+            def denied(directory):
+                if directory == tmp:
+                    raise PermissionError(directory)
+                return scandir(directory)
+            with mock.patch.object(os, "scandir", side_effect=denied):
+                self._main_run(argv, **run)
+            self.assertTrue(gd.RUN.get("survey_incomplete"))
+            notify.assert_not_called()
 
     def _tmp_residue(self) -> tuple[Path, dict[str, Path]]:
         """A fake $TMPDIR: named test scratch, old and new, beside entries the reaper must never take."""
@@ -7710,6 +8361,67 @@ class GlaedaDiskTest(unittest.TestCase):
                          ("failed:exit-128", "failed", "gc failed:exit-128"))
         self.assertIn("its last gc failed within 24h", second["reasons"][0])
 
+    def test_a_noindex_mirror_is_found_once_and_named(self) -> None:
+        # cmux16, 2026-11-27: spotlight_noindex moved ~/Projects/.wt-mirrors to .wt-mirrors.noindex and left a symlink;
+        # shared_mirrors skipped the symlink and never saw the real folder, so no mirror was ever folded
+        home = self.root / "home"
+        mirror = home / "Projects/.wt-mirrors.noindex/o/r.git"
+        mirror.parent.mkdir(parents=True)
+        self._git("init", "-q", "--bare", os.fspath(mirror))
+        (home / "Projects/.wt-mirrors").symlink_to(".wt-mirrors.noindex")
+        self.assertEqual(gd.shared_mirrors(home), [mirror])
+        self.assertEqual(gd.mirror_repo(mirror), "o/r")
+
+    def test_a_seed_lock_is_no_hold_but_any_other_lock_is(self) -> None:
+        # cmux16: ~/Library/Caches/cmux-worktree-seed/<key> read blocked:bundle-failed on every pass ("locked worktree")
+        rec = self.root / "rec"
+        rec.mkdir()
+        self.assertFalse(gd.worktree_locked(rec))  # no lock file
+        for reason, held in (("cmux-worktree seed: clean checkout new worktrees clone; never edit it", False),
+                             ("wt base: the tree new checkouts clone copy-on-write; nobody works here", False),
+                             ("wt new: checking out (pid 1 on h)", True), ("", True), ("a person's", True)):
+            (rec / "locked").write_text(reason + "\n")
+            self.assertEqual(gd.worktree_locked(rec), held, reason)
+
+    def test_removing_a_seed_drops_its_locked_record_but_not_a_persons(self) -> None:
+        root, origin = self.root / "trees", self.root / "origin"
+        root.mkdir()
+        self._git("init", "-q", "-b", "main", str(origin))
+        (origin / "f").write_text("x")
+        self._git("-C", str(origin), "add", "f")
+        self._git("-C", str(origin), "commit", "-qm", "c")
+        for name, reason in (("seed", "cmux-worktree seed: clean checkout new worktrees clone; never edit it"),
+                             ("mine", "kept by hand")):
+            self._git("-C", str(origin), "worktree", "add", "-q", "--detach", str(root / name))
+            self._git("-C", str(origin), "worktree", "lock", "--reason", reason, str(root / name))
+            shutil.rmtree(root / name)
+        gd.prune_removed_seed_records(str(origin / ".git"))
+        listed = self._git("-C", str(origin), "worktree", "list", "--porcelain")
+        self.assertNotIn(str(root / "seed"), listed)
+        self.assertIn(str(root / "mine"), listed)
+
+    def test_a_seed_keeps_no_reflog_bundle_but_a_persons_locked_worktree_keeps_the_item(self) -> None:
+        # cmux16: the seed's bundle asked for room for the whole 11.4 GiB mirror ("no room") for a clean seed tree
+        root, origin = self.root / "trees", self.root / "origin"
+        root.mkdir()
+        self._git("init", "-q", "-b", "main", str(origin))
+        (origin / "f").write_text("x")
+        self._git("-C", str(origin), "add", "f")
+        self._git("-C", str(origin), "commit", "-qm", "c")
+        for name, reason in (("seed", "cmux-worktree seed: clean checkout new worktrees clone; never edit it"),
+                             ("mine", "kept by hand")):
+            item = root / name
+            item.mkdir()
+            self._git("-C", str(origin), "worktree", "add", "-q", "--detach", str(item / "wt"))
+            self._git("-C", str(origin), "worktree", "lock", "--reason", reason, str(item / "wt"))
+            self._git("-C", str(item / "wt"), "commit", "-q", "--allow-empty", "-m", "reflog only")
+            self._git("-C", str(item / "wt"), "checkout", "-q", "--detach", "main")
+        external: dict = {}
+        why, gitdirs, trees = gd.mirror_repos(root / "seed", external)
+        self.assertEqual((why, external), ("", {}))
+        why, *_ = gd.mirror_repos(root / "mine", {})
+        self.assertIn("locked worktree", why)
+
     def _shared_mirror(self, packs: int = 4) -> tuple[Path, Path, str]:
         """A home whose tools/wt mirror ~/Projects/.wt-mirrors/o/r.git holds packs packs, one of them an object
         no ref names (a worktree's commit before its ref moves); returns home, the mirror and that object."""
@@ -7809,6 +8521,157 @@ class GlaedaDiskTest(unittest.TestCase):
             gd.compact_shared_mirrors(receipt, home)
         self.assertEqual(gd.git_pack_count(mirror), 1)
 
+    def test_shared_mirror_compact_judges_dominance_without_kept_packs(self) -> None:
+        # fs-agent-lane-22, 2026-11-27: a dead fetch's .keep pinned a 1.1 GiB pack that `repack -a` never folds; counted
+        # in the share, the 1.8 GiB fold pack read as 61% and the mirror was refolded every 15 min for 26 MiB a fold
+        home, mirror, _ = self._shared_mirror(4)
+        packdir = mirror / "objects/pack"
+
+        def add_pack(name: str, size: int) -> str:
+            blob = self.root / name
+            blob.write_bytes(os.urandom(size))  # incompressible: the pack stays this big
+            oid = self._git("--git-dir", os.fspath(mirror), "hash-object", "-w", os.fspath(blob)).strip()
+            out = subprocess.run(["git", "--git-dir", os.fspath(mirror), "pack-objects", "-q",
+                                  os.fspath(packdir / "pack")], input=oid + "\n", text=True, check=True,
+                                 capture_output=True).stdout.strip()
+            (mirror / "objects" / oid[:2] / oid[2:]).unlink()
+            return f"pack-{out}"
+
+        add_pack("big", 256 * 1024)
+        kept = add_pack("kept", 192 * 1024)
+        (packdir / f"{kept}.keep").write_text("fetch-pack 2254513 on fs-agent-lane-22\n")
+        self.assertNotIn(kept, gd.mirror_fold_packs(mirror))
+        # big is 256 of ~450 KiB on disk (57%), but 256 of ~258 KiB of what a fold rewrites
+        self.assertTrue(gd.one_pack_dominates(mirror))
+        receipt = self.receipt()
+        gd.process_evidence = lambda: ([], "")
+        with self._gc_log():
+            self.assertEqual(gd.compact_shared_mirrors(receipt, home), 0)
+        self.assertFalse(receipt.exists())
+        self.assertTrue((packdir / f"{kept}.pack").exists())
+        # once the fold packs' small rest passes a fifth, the fold runs and the kept pack stays as it was
+        for n in range(3):
+            add_pack(f"extra{n}", 64 * 1024)
+        self.assertFalse(gd.one_pack_dominates(mirror))
+        with self._gc_log(), contextlib.redirect_stdout(io.StringIO()):
+            gd.compact_shared_mirrors(receipt, home)
+        self.assertEqual(sorted(p.stem for p in packdir.glob("*.pack")), sorted([kept, *gd.mirror_fold_packs(mirror)]))
+        self.assertEqual(len(gd.mirror_fold_packs(mirror)), 1)
+        self.assertTrue((packdir / f"{kept}.pack").exists())
+
+    def _seed_fold(self, post, put=None) -> tuple[Path, list[str], dict]:
+        """Fold a 4-pack wt mirror with seed_release_url set and post/put standing in for the controller; returns
+        the mirror, the packs it held before and the receipt row."""
+        home, mirror, loose = self._shared_mirror(4)
+        before = gd.mirror_fold_packs(mirror)
+        receipt = self.receipt()
+        gd.process_evidence = lambda: ([], "")
+        with self._gc_log(), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.dict(gd.POLICY, {"seed_release_url": "http://controller.test:8080/"}), \
+                mock.patch.object(gd, "_seed_post", post), \
+                mock.patch.object(gd, "_seed_put", put or (lambda url, path: self.fail("no upload expected"))):
+            gd.compact_shared_mirrors(receipt, home)
+        self.assertEqual(self._git("--git-dir", os.fspath(mirror), "cat-file", "-t", loose).strip(), "blob")
+        return mirror, before, json.loads(receipt.read_text().splitlines()[-1])
+
+    def test_seed_release_is_off_by_default_and_the_fold_runs_as_before(self) -> None:
+        self.assertEqual(gd.POLICY_DEFAULTS["seed_release_url"], "")
+        home, mirror, _ = self._shared_mirror(4)
+        gd.process_evidence = lambda: ([], "")
+        with self._gc_log(), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(gd, "_seed_post", lambda url, doc: self.fail("no call while unset")):
+            gd.compact_shared_mirrors(self.receipt(), home)
+        self.assertEqual(gd.git_pack_count(mirror), 1)
+        policy = self.root / "disk-policy.json"
+        policy.write_text('{"seed_release_url": "http://controller.test:8080"}')
+        self.assertEqual(gd.policy_overrides(policy), {"seed_release_url": "http://controller.test:8080"})
+        policy.write_text('{"seed_release_url": ""}')
+        self.assertEqual(gd.policy_overrides(policy), {"seed_release_url": ""})
+
+    def test_seed_release_names_the_mirror_and_every_pack_the_fold_deletes(self) -> None:
+        # RFD 0008 "Eviction and glaeda-disk": "before glaeda-disk drops a pack ... it asks the controller
+        # `POST /v1/seeds/release` with the pack names"
+        asked = []
+
+        def post(url, doc):
+            asked.append((url, doc))
+            return {"packs": [{"pack": p, "answer": "ok", "why": "another live holder has it"} for p in doc["packs"]]}
+        mirror, before, rec = self._seed_fold(post)
+        self.assertEqual(len(before), 4)
+        self.assertEqual(asked, [("http://controller.test:8080/v1/seeds/release",
+                                  {"host": gd.platform.node(), "repo": "o/r", "packs": before})])
+        self.assertEqual((rec["outcome"], gd.git_pack_count(mirror)), ("reclaimed", 1))
+
+    def test_seed_release_unreachable_controller_keeps_the_packs(self) -> None:
+        # "a host that cannot reach the controller keeps the pack and evicts something else"
+        def post(url, doc):
+            raise OSError("connection refused")
+        mirror, before, rec = self._seed_fold(post)
+        self.assertEqual(rec["outcome"], "blocked:seed-release")
+        self.assertIn("did not answer", rec["reasons"][0])
+        self.assertEqual(gd.mirror_fold_packs(mirror), before)
+
+    def test_seed_release_keep_answer_keeps_the_packs(self) -> None:
+        def post(url, doc):
+            return {"packs": [{"pack": p, "answer": "ok" if i else "keep",
+                               "why": "no other live holder and the artifact store is not configured"}
+                              for i, p in enumerate(doc["packs"])]}
+        mirror, before, rec = self._seed_fold(post)
+        self.assertEqual(rec["outcome"], "blocked:seed-release")
+        self.assertIn("1 of 4 packs answered keep", rec["reasons"][0])
+        self.assertEqual(gd.mirror_fold_packs(mirror), before)
+
+    def test_seed_release_uploads_sole_packs_then_asks_again(self) -> None:
+        # the controller answers upload with a signed PUT for a sole pack, then ok once R2 has it
+        stored: set[str] = set()
+        put_bytes: dict[str, int] = {}
+
+        def post(url, doc):
+            return {"packs": [{"pack": p, "answer": "ok" if p in stored or p.endswith(("0", "2", "4", "6", "8"))
+                               else "upload", "put_url": f"https://r2.test/git-packs/o/r/{p}.pack"}
+                              for p in doc["packs"]]}
+
+        def put(url, path):
+            put_bytes[path.stem] = path.stat().st_size
+            stored.add(path.stem)
+            self.assertEqual(url, f"https://r2.test/git-packs/o/r/{path.stem}.pack")
+        mirror, before, rec = self._seed_fold(post, put)
+        sole = [p for p in before if not p.endswith(("0", "2", "4", "6", "8"))]
+        self.assertEqual(sorted(put_bytes), sole)
+        self.assertTrue(all(n > 0 for n in put_bytes.values()))
+        self.assertEqual((rec["outcome"], gd.git_pack_count(mirror)), ("reclaimed", 1))
+
+    def test_seed_release_failed_upload_or_still_sole_keeps_the_packs(self) -> None:
+        def always_upload(url, doc):
+            return {"packs": [{"pack": p, "answer": "upload", "put_url": "https://r2.test/x"} for p in doc["packs"]]}
+        _, before, rec = self._seed_fold(always_upload, lambda url, path: None)
+        self.assertEqual(rec["outcome"], "blocked:seed-release")
+        self.assertIn("still sole after their upload", rec["reasons"][0])
+
+        def failing_put(url, path):
+            raise OSError("403")
+        self.root = self.root / "again"
+        mirror, before, rec = self._seed_fold(always_upload, failing_put)
+        self.assertIn("failed (OSError: 403)", rec["reasons"][0])
+        self.assertEqual(gd.mirror_fold_packs(mirror), before)
+
+    def test_seed_release_asks_at_most_256_packs_at_once_and_checks_every_answer(self) -> None:
+        packs = [f"pack-{n:040x}" for n in range(300)]
+        sizes = []
+
+        def post(url, doc):
+            sizes.append(len(doc["packs"]))
+            return {"packs": [{"pack": p, "answer": "ok"} for p in doc["packs"]]}
+        self.assertEqual(gd.seed_release("http://c", "h", "o/r", self.root, packs, post=post), "")
+        self.assertEqual(sizes, [256, 44])
+        short = gd.seed_release("http://c", "h", "o/r", self.root, packs[:2],
+                                post=lambda url, doc: {"packs": [{"pack": packs[0], "answer": "ok"}]})
+        self.assertIn("does not name every pack", short)
+        self.assertIn("did not answer", gd.seed_release("http://c", "h", "o/r", self.root, packs[:1],
+                                                         post=lambda url, doc: {"no": "packs"}))
+        self.assertEqual(gd.mirror_repo(Path("/h/Projects/.wt-mirrors/manaflow-ai/cmux.git")), "manaflow-ai/cmux")
+        self.assertEqual(gd.mirror_repo(Path("/h/cmux/.git")), "")
+
     def test_shared_mirror_compact_waits_for_room_for_its_peak(self) -> None:
         # an agent lane host, 2026-11-12: a pressure repack of the 49 GB shared cmux mirror on a 97% full disk took free
         # space to 113 MB and the host's review service refused a review; a repack starts only with room for its peak
@@ -7866,6 +8729,54 @@ class GlaedaDiskTest(unittest.TestCase):
         with mock.patch.object(gd, "free_bytes", side_effect=OSError(errno.EIO, "eio")):  # unreadable: no room
             self.assertTrue(gd.relief_room(mirror, 0, slow=True).startswith("no room: cannot read"))
         self.assertEqual(gd.free_bytes, real)
+
+    def test_a_bundle_needs_room_for_its_unpushed_objects_not_the_whole_store(self) -> None:
+        # cmux17's ~/m2l-viewer: 13 unpushed commits (2 MB) in a 2.6 GB store needed 5.6 GB free to bundle
+        repo = self.root / "repo"
+        self._git("init", "-q", "-b", "main", os.fspath(repo))
+        (repo / "big.bin").write_bytes(os.urandom(4 * 1024**2))  # pushed history: incompressible, 4 MiB
+        self._git("-C", os.fspath(repo), "add", "big.bin")
+        self._git("-C", os.fspath(repo), "commit", "-qm", "pushed")
+        self._git("-C", os.fspath(repo), "update-ref", "refs/remotes/origin/main", "HEAD")
+        (repo / "small.txt").write_text("unpushed\n")
+        self._git("-C", os.fspath(repo), "add", "small.txt")
+        self._git("-C", os.fspath(repo), "commit", "-qm", "unpushed")
+        gitdir = repo / ".git"
+        whole = gd.git_relief_peak(gitdir, alternates=True)
+        self.assertGreater(whole, 4 * 1024**2)
+        with mock.patch.object(gd, "BUNDLE_PEAK_SLACK", 0):
+            unpushed = gd.bundle_peak(gitdir, ["refs/heads/main", "--not", "refs/remotes/origin/main"])
+            self.assertLess(unpushed, 64 * 1024)  # a commit, a tree and a blob, not the 4 MiB blob
+            self.assertGreater(unpushed, 0)
+            # everything unpushed: the bound is the whole history, never more than the store
+            self.assertLessEqual(gd.bundle_peak(gitdir, ["refs/heads/main"]), whole)
+            self.assertGreater(gd.bundle_peak(gitdir, ["refs/heads/main"]), 4 * 1024**2)
+            # a git that cannot count (too old for --disk-usage, a broken store): the whole store
+            with mock.patch.object(gd, "_git_dir_run", return_value=None):
+                self.assertEqual(gd.bundle_peak(gitdir, ["refs/heads/main"]), whole)
+
+    def test_a_sparse_checkouts_absent_paths_are_not_hidden_work(self) -> None:
+        root = self.root / "tree"
+        (root / "kept").mkdir(parents=True)
+        (root / "kept/here.txt").write_text("x")
+        # cmux17's ~/m2l-viewer: 41,592 skip-worktree entries for paths a sparse checkout left out
+        self.assertFalse(gd.hidden_from_status("H kept/here.txt\0S gone/a.txt\0S gone/dir/b.txt\0", root))
+        self.assertFalse(gd.hidden_from_status("", root))
+        # a skip-worktree file in the tree may hold edits status does not show
+        self.assertTrue(gd.hidden_from_status("S kept/here.txt\0", root))
+        # assume-unchanged (lowercase), with or without skip-worktree, always may
+        self.assertTrue(gd.hidden_from_status("h kept/here.txt\0", root))
+        self.assertTrue(gd.hidden_from_status("s gone/a.txt\0", root))
+        # a name with a newline or spaces is one entry under -z
+        (root / "kept/odd\nname x").write_text("y")
+        self.assertTrue(gd.hidden_from_status("S kept/odd\nname x\0", root))
+        self.assertFalse(gd.hidden_from_status("S kept/odd\nname y\0", root))
+
+    def test_a_failed_git_call_says_why_when_asked(self) -> None:
+        said: list[str] = []
+        self.assertIsNone(gd._git_dir_run(self.root / "no-such.git", "rev-parse", "HEAD", errors=said))
+        self.assertEqual(len(said), 1)
+        self.assertTrue(said[0])
 
     def test_every_git_relief_waits_for_room_for_its_peak(self) -> None:
         # the class: home clone gc and runner checkout repack go through the same gate as the mirror compact
@@ -8406,6 +9317,24 @@ class GlaedaDiskTest(unittest.TestCase):
         with mock.patch.object(gd, "BUILD_CACHES_UNWINDOWED", False):
             self.assertEqual(gd.item_window(dd, path, 1.0), 1.0)
 
+    def test_a_devbox_spares_a_fresh_xcode_build_under_pressure_a_fleet_mini_does_not(self) -> None:
+        # 2026-11-23: a devbox pressure pass deleted a live check's 14.5 GB DerivedData 0.1 h after its build
+        path = self.root / "cmux-try48231"
+        home = self.root / "home"
+        (home / "Library/Developer/Xcode/DerivedData").mkdir(parents=True)
+        with mock.patch.object(gd, "HOME", home):
+            devbox = next(f for f in gd.default_families("devbox") if f.id == "xcode-derived-data")
+            mini = next(f for f in gd.default_families("fleet-mini") if f.id == "xcode-derived-data")
+        pressure_idle = gd.POLICY["pressure_idle_hours"]
+        with mock.patch.object(gd, "ACTIVITY_MODE", "pressure"), mock.patch.object(gd, "job_starts", return_value=[]):
+            with mock.patch.object(gd, "BUILD_CACHES_UNWINDOWED", False):
+                window = gd.item_window(devbox, path, pressure_idle)
+                self.assertEqual(window, gd.FRESH_BUILD_HOURS)
+                self.assertFalse(gd.item_due(devbox, 1.0, window)[0])
+                self.assertTrue(gd.item_due(devbox, gd.FRESH_BUILD_HOURS + 0.5, window)[0])
+            with mock.patch.object(gd, "BUILD_CACHES_UNWINDOWED", True):  # Leo's no-window rule stands on a mini
+                self.assertTrue(gd.item_due(mini, 0.1, gd.item_window(mini, path, pressure_idle))[0])
+
     def test_outlived_build_caches_counts_only_unheld_build_caches_still_on_disk(self) -> None:
         dd = gd.Family("ci-derived-data", self.root, True, "rebuild")
         scratch = gd.Family("tmp", self.root, True, "rebuild")
@@ -8555,6 +9484,28 @@ class SimDeviceTest(unittest.TestCase):
         self.assertEqual(v["kit-kit-composer-red"], ("kept", ["its data is already small"]))
         self.assertEqual(v["iPhone 17"], ("kept", ["no last-boot time"]))
         self.assertEqual(v["pushopen-kit"], ("kept", ["simctl lists it unavailable"]))
+
+    @twelve_hour_ages
+    def test_no_last_boot_time_falls_back_to_the_device_plist(self) -> None:
+        """cmux21 2026-11-27 (Xcode 26.6, macOS 27): simctl listed no lastBootedAt for any of 32 devices, so 16 GB of
+        shutdown devices were never erased. The device.plist's mtime (rewritten on every boot, shutdown and erase)
+        stands in; no plist still keeps it."""
+        home = "/Users/cmux/Library/Developer/CoreSimulator/Devices/7C4FBE1E-CEF0-4C7D-B4AC-A7A06F3E58F5"
+        ages = {home: 30.0}
+        with mock.patch.object(gd, "_device_plist_age_hours", side_effect=lambda h, now: ages.get(h)) as age:
+            self.assertEqual(self.verdicts()["iPhone 17"], ("reclaimable", []))
+            ages[home] = 0.5
+            self.assertEqual(self.verdicts()["iPhone 17"], ("recent", []))
+            ages.clear()
+            self.assertEqual(self.verdicts()["iPhone 17"], ("kept", ["no last-boot time"]))
+        self.assertNotIn("/Users/cmux/Library/Developer/CoreSimulator/Devices/11592F6E-1A41-4215-BF7D-8BE182D2922E",
+                         [c.args[0] for c in age.call_args_list], "a listed lastBootedAt wins")
+        plist = Path(self.tmp.name) / "dev" / "device.plist"
+        plist.parent.mkdir()
+        plist.write_text("x")
+        os.utime(plist, (SIM_NOW - 7200, SIM_NOW - 7200))
+        self.assertAlmostEqual(gd._device_plist_age_hours(str(plist.parent), SIM_NOW), 2.0)
+        self.assertIsNone(gd._device_plist_age_hours(str(plist.parent / "gone"), SIM_NOW))
 
     def test_a_job_or_lease_that_names_a_device_keeps_it(self) -> None:
         udid = "11592F6E-1A41-4215-BF7D-8BE182D2922E"
@@ -8810,6 +9761,38 @@ class VolumeCensusTest(unittest.TestCase):
         self.assertEqual(got["accounting_gap"], 0)
         self.assertEqual(got["residual"]["category"], gd.OPEN_DELETED)  # a Linux volume: no purgeable space
 
+    def test_a_linux_gap_is_measured_not_named_open_deleted(self) -> None:
+        # a lane VM said 55.9G open-deleted while /proc held 2 KB: the bytes sat under overlay mounts
+        info = self.root / "mountinfo"
+        info.write_text(
+            "20 1 259:1 / / rw - ext4 /dev/root rw\n"
+            "31 20 0:40 / /home/u/.wt/checkouts/a rw - overlay overlay rw\n"
+            "32 20 0:41 / /home/u/.wt/checkouts/b rw - overlay overlay rw\n"
+            "33 20 0:42 / /home/u/mnt rw - fuse.cmux-projection p rw\n"
+            "34 31 0:43 / /home/u/.wt/checkouts/a/x rw - tmpfs t rw\n")
+        fs = gd.Fs(1, "/", 0, 100 * gd.GIB, 0, 0)
+        real = gd.mounts_over
+        with mock.patch.object(gd, "open_deleted_held", return_value=({"7": 2 * gd.GIB, "9": 2048}, 0)), \
+                mock.patch.object(gd, "mounts_over", lambda m: real(m, str(info))):
+            label = gd.linux_gap_residual(fs, 50 * gd.GIB)
+        self.assertTrue(label.startswith("open-deleted 2.0G measured in /proc (top holders: pid 7 2.0G)"), label)
+        self.assertIn("48.0G under mount points or unmeasured (3 mounts on this fs: 2 overlay, 1 fuse.cmux-projection)",
+                      label)
+        self.assertNotIn("pid 9", label)  # a few KB is no holder worth naming
+        self.assertEqual(gd.linux_gap_residual(fs, 0), gd.OPEN_DELETED)
+
+    def test_open_deleted_counts_a_held_file_once(self) -> None:
+        held = self.write("held", 4096 * 8)
+        dev = self.root.stat().st_dev
+        # The runner's process may already hold other deleted files on this fs (an earlier test's
+        # temp file not yet collected): measure the change this file makes, not the absolute total.
+        before, _ = gd.open_deleted_local(dev)
+        with open(held, "rb") as one, open(held, "rb") as two:
+            held.unlink()
+            got, _ = gd.open_deleted_local(dev)
+        pid = str(os.getpid())
+        self.assertEqual(got.get(pid, 0) - before.get(pid, 0), 4096 * 8)
+
     def test_a_complete_walk_leaves_no_gap(self) -> None:
         sized = self.write("sized/a").parent
         self.write("sized/b", 16384)
@@ -9016,6 +9999,51 @@ class VolumeCensusTest(unittest.TestCase):
         with mock.patch.object(gd.subprocess, "Popen") as popen:
             self.assertTrue(gd.launch_background_census())
         self.assertIn("--census-lock-fd", popen.call_args.args[0])
+
+    def scoped_launch(self, env: dict[str, str], wait) -> list[list[str]]:
+        saved = (gd.CENSUS_LOCK, gd.CENSUS_AUTOLAUNCH, gd.census_roots, gd.DARWIN)
+        gd.CENSUS_LOCK, gd.CENSUS_AUTOLAUNCH, gd.DARWIN = Path(self.tmp.name) / "census.lock", True, False
+        gd.census_roots = lambda: [self.root]
+        self.addCleanup(lambda: (setattr(gd, "CENSUS_LOCK", saved[0]), setattr(gd, "CENSUS_AUTOLAUNCH", saved[1]),
+                                  setattr(gd, "census_roots", saved[2]), setattr(gd, "DARWIN", saved[3])))
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(gd.shutil, "which", side_effect=lambda n: f"/usr/bin/{n}"), \
+                mock.patch.object(gd.subprocess, "Popen") as popen:
+            if "INVOCATION_ID" not in env:
+                os.environ.pop("INVOCATION_ID", None)
+            popen.return_value.wait.side_effect = wait
+            self.assertTrue(gd.launch_background_census())
+        return [c.args[0] for c in popen.call_args_list]
+
+    def test_a_census_started_by_a_systemd_unit_runs_in_its_own_scope(self) -> None:
+        # a oneshot unit's KillMode=control-group killed the slice with the pass that started it (fs-agent-lane-2)
+        calls = self.scoped_launch({"INVOCATION_ID": "abc"}, subprocess.TimeoutExpired("systemd-run", 1))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "/usr/bin/systemd-run")
+        self.assertIn("--scope", calls[0])
+        self.assertIn("--census-lock-fd", calls[0])
+        if os.getuid():
+            self.assertIn("--user", calls[0])
+
+    def test_a_scoped_census_has_a_hard_runtime_bound(self) -> None:
+        # outliving the unit must not mean running forever: systemd kills a slice past its budget and last du
+        calls = self.scoped_launch({"INVOCATION_ID": "abc"}, subprocess.TimeoutExpired("systemd-run", 1))
+        bound = [a for a in calls[0][:calls[0].index("--")] if a.startswith("--property=RuntimeMaxSec=")]
+        self.assertEqual(len(bound), 1, calls[0])
+        seconds = int(bound[0].rsplit("=", 1)[1])
+        self.assertGreater(seconds, gd.CENSUS_BUDGET_S + gd.CENSUS_DU_TIMEOUT_S)
+        self.assertLessEqual(seconds, 2 * (gd.CENSUS_BUDGET_S + gd.CENSUS_DU_TIMEOUT_S))
+
+    def test_a_scope_that_cannot_start_falls_back_to_the_plain_launch(self) -> None:
+        calls = self.scoped_launch({"INVOCATION_ID": "abc"}, lambda timeout=None: 1)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("/usr/bin/systemd-run", calls[1])
+        self.assertIn("--census-lock-fd", calls[1])
+
+    def test_a_census_outside_systemd_is_launched_plainly(self) -> None:
+        calls = self.scoped_launch({}, AssertionError("waited"))
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("/usr/bin/systemd-run", calls[0])
 
     def test_a_large_opened_dir_resumes_at_its_cursor(self) -> None:
         for n in range(30):
@@ -9645,6 +10673,131 @@ class MediaTourDerivedDataTest(unittest.TestCase):
             self.assertTrue(gd.floor_hold_only(self.fam, item, 12), "it waits for the floor stop like warm builds")
 
 
+class TipLoopWorkTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(os.path.realpath(self.tmp.name))
+        self.state = self.home / "Library/Application Support/hq-tip-loop/state"
+        (self.state / "work").mkdir(parents=True)
+        for key, value in (("HOME", self.home), ("DARWIN", True), ("ROLE", "fleet-mini")):
+            patch = mock.patch.object(gd, key, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        with mock.patch.object(gd, "enrolled_runners", return_value=[]):
+            self.fam = next(f for f in gd.default_families() if f.id == "hq-tip-loop-work")
+            self.assertNotIn(self.fam.id, [f.id for f in gd.default_families("devbox")])
+
+    def work(self, name, hours):
+        path = self.fam.root / name
+        make(path / "nightly/build/Products/nested", age_hours=hours)
+        stamp = time.time() - hours * 3600
+        for folder, dirs, files in os.walk(path):
+            for child in dirs + files:
+                os.utime(Path(folder) / child, (stamp, stamp))
+            os.utime(folder, (stamp, stamp))
+        return path
+
+    def test_old_work_goes_but_recent_deep_writes_and_sibling_receipts_stay(self):
+        old, recent, deep = self.work("old", 48), self.work("recent", 0.5), self.work("deep", 48)
+        (deep / "nightly/build/Products/nested/blob").touch()
+        receipts = [make(self.state / name / "receipt", age_hours=96)
+                    for name in ("receipts", "outbox", "candidates")]
+        with mock.patch.object(gd, "process_evidence", return_value=([], "")):
+            items = gd.survey([self.fam], 1, 0)
+            self.assertEqual(next(i.verdict for i in items if i.path == str(old)), "reclaimable")
+            gd.apply(items, {self.fam.id: self.fam}, self.home / "receipt.jsonl", None, 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(all(p.exists() for p in [recent, deep, *receipts]))
+
+    def test_work_opened_after_the_survey_is_kept(self):
+        path = self.work("inflight", 48)
+        with mock.patch.object(gd, "process_evidence", return_value=([], "")):
+            items = gd.survey([self.fam], 1, 0)
+        self.assertEqual([i.verdict for i in items], ["reclaimable"])
+        with mock.patch.object(gd, "process_evidence", return_value=([str(path / "build-a1.log")], "")):
+            gd.apply(items, {self.fam.id: self.fam}, self.home / "receipt.jsonl", None, 1)
+        self.assertTrue(path.exists())
+
+    def test_symlinked_root_or_ancestor_is_never_enumerated(self):
+        for root in (self.fam.root, self.state, self.state.parent, self.home / "Library"):
+            with self.subTest(root=root):
+                aside = root.with_name(root.name + "-original")
+                root.rename(aside)
+                root.symlink_to(aside, target_is_directory=True)
+                try:
+                    self.assertEqual(gd.candidates(self.fam), [])
+                    self.assertEqual(gd.interrupted_families([self.fam]), [])
+                finally:
+                    root.unlink()
+                    aside.rename(root)
+
+    def test_root_redirected_to_outbox_after_survey_is_kept(self):
+        old = self.work("old", 48)
+        with mock.patch.object(gd, "process_evidence", return_value=([], "")):
+            items = gd.survey([self.fam], 1, 0)
+            self.assertEqual([i.verdict for i in items], ["reclaimable"])
+            outbox = self.state / "outbox"
+            self.fam.root.rename(outbox)
+            self.fam.root.symlink_to(outbox, target_is_directory=True)
+            gd.apply(items, {self.fam.id: self.fam}, self.home / "receipt.jsonl", None, 1)
+        self.assertTrue((outbox / old.name).is_dir())
+        self.assertIn("changed:root-boundary", (self.home / "receipt.jsonl").read_text())
+
+    def test_unreadable_ancestor_does_not_abort_family_discovery(self):
+        original = Path.is_symlink
+        def inaccessible(path):
+            if path == self.state:
+                raise PermissionError("state is not traversable")
+            return original(path)
+        with mock.patch.object(Path, "is_symlink", inaccessible), mock.patch.object(gd, "enrolled_runners", return_value=[]):
+            families = gd.default_families()
+        self.assertNotIn(self.fam.id, [f.id for f in families])
+        self.assertTrue(families, "other cleanup families remain available")
+
+    def test_final_delete_cannot_follow_a_root_redirect(self):
+        old = self.work("old", 48)
+        saved = make(self.state / "outbox" / f"{gd.DELETING_PREFIX}old-{os.getpid()}" / "saved-receipt", age_hours=48)
+        original = gd.shutil.rmtree
+        def redirect(name, *args, **kwargs):
+            self.fam.root.rename(self.state / "work-original")
+            self.fam.root.symlink_to(self.state / "outbox", target_is_directory=True)
+            return original(name, *args, **kwargs)
+        with mock.patch.object(gd, "process_evidence", return_value=([], "")):
+            items = gd.survey([self.fam], 1, 0)
+            with mock.patch.object(gd.shutil, "rmtree", side_effect=redirect):
+                gd.apply(items, {self.fam.id: self.fam}, self.home / "receipt.jsonl", None, 1)
+        self.assertTrue(saved.exists(), "deletion is relative to the pinned parent, never the redirected outbox")
+        self.assertFalse((self.state / "work-original" / old.name).exists())
+
+    def test_interrupted_delete_inherits_and_pins_the_original_boundary(self):
+        name = f"{gd.DELETING_PREFIX}old-99999"
+        aside = self.work(name, 48)
+        families = gd.interrupted_families([self.fam])
+        self.assertEqual(len(families), 1)
+        interrupted = families[0]
+        self.assertEqual(interrupted.boundary_root, self.fam.root)
+        saved = make(self.state / "outbox" / name / "saved-receipt", age_hours=48)
+        original = gd.shutil.rmtree
+        def redirect(child, *args, **kwargs):
+            self.fam.root.rename(self.state / "work-original")
+            self.fam.root.symlink_to(self.state / "outbox", target_is_directory=True)
+            return original(child, *args, **kwargs)
+        with mock.patch.object(gd.shutil, "rmtree", side_effect=redirect):
+            gd.finish_deletion(aside, boundary_root=interrupted.boundary_root)
+        self.assertTrue(saved.exists())
+        self.assertFalse((self.state / "work-original" / name).exists())
+        self.assertEqual(gd.candidates(interrupted), [])
+
+    def test_unknown_process_evidence_preserves_old_work(self):
+        path = self.work("unknown", 48)
+        with mock.patch.object(gd, "process_evidence", return_value=([], "")):
+            items = gd.survey([self.fam], 1, 0)
+        with mock.patch.object(gd, "process_evidence", side_effect=gd.NoEvidence("probe unavailable")):
+            gd.apply(items, {self.fam.id: self.fam}, self.home / "receipt.jsonl", None, 1)
+        self.assertTrue(path.exists())
+
+
 class SparkleAppcastTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -9694,6 +10847,86 @@ class SparkleAppcastTest(unittest.TestCase):
         self.assertTrue(path.exists(), "live appcast generation keeps its extraction")
 
 
+class BenchCachesTest(unittest.TestCase):
+    """cmux20 (2026-11-26): perf-bench app copies, rival copies, CEF runtimes and vphone IPSWs held 38 GiB no family reached."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(os.path.realpath(self.tmp.name))
+        for root in ("Library/Caches/cmux-perf-bench/apps", "Library/Caches/cmux-perf-bench/rivals-copies",
+                     "Library/Caches/cmux/cef", ".vphone/ipsws"):
+            (self.home / root).mkdir(parents=True)
+        for key, value in (("HOME", self.home), ("DARWIN", True), ("ROLE", "fleet-mini")):
+            patch = mock.patch.object(gd, key, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        with mock.patch.object(gd, "enrolled_runners", return_value=[]):
+            self.families = {f.id: f for f in gd.default_families()}
+
+    def age(self, path: Path, hours: float) -> Path:
+        stamp = time.time() - hours * 3600
+        for folder, dirs, files in os.walk(path):
+            for child in dirs + files:
+                os.utime(Path(folder) / child, (stamp, stamp))
+            os.utime(folder, (stamp, stamp))
+        return path
+
+    def test_declared_and_library_caches_leaves_the_bench_root_to_them(self) -> None:
+        for fid in (gd.PERF_BENCH_APPS, gd.PERF_BENCH_COPIES, gd.CMUX_CEF_RUNTIMES, gd.VPHONE_IPSWS):
+            self.assertIn(fid, self.families)
+            self.assertIn(fid, gd.OUT_OF_BAND_FAMILY_IDS)
+        self.assertIn("cmux-perf-bench", self.families["library-caches"].skip)
+
+    def test_app_versions_go_idle_and_a_used_one_stays(self) -> None:
+        fam = self.families[gd.PERF_BENCH_APPS]
+        old, new = fam.root / "chrome/2026-10-20", fam.root / "chrome/2026-11-24"
+        make(old / "Google Chrome.app/Contents/Frameworks/X.framework/Versions/A")
+        make(new / "Google Chrome.app/Contents/MacOS")
+        self.age(old, 100)
+        self.age(new, 5)
+        for path in (old, new):
+            os.chmod(path / "Google Chrome.app", 0o555)  # fetch_browsers makes the copy read-only
+        with mock.patch.object(gd, "process_evidence", return_value=([], "")):
+            items = {i.path: i for i in gd.survey([fam], 24, 0)}
+            self.assertEqual(items[str(old)].verdict, "reclaimable", items[str(old)].reasons)
+            self.assertEqual(items[str(new)].verdict, "recent")
+            gd.apply(list(items.values()), {fam.id: fam}, self.home / "receipt.jsonl", None, 24)
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+
+    def test_rival_copies_go_after_their_session(self) -> None:
+        fam = self.families[gd.PERF_BENCH_COPIES]
+        done, live = fam.root / "cmux-r1-3861", fam.root / "cmux-r1-99"
+        make(done / "cmux.app/Contents/MacOS")
+        make(live / "cmux.app/Contents/MacOS")
+        self.age(done, 5)
+        self.age(live, 0.5)
+        with mock.patch.object(gd, "process_evidence", return_value=([], "")):
+            items = {i.path: i for i in gd.survey([fam], 24, 0)}
+        self.assertEqual(items[str(done)].verdict, "reclaimable", items[str(done)].reasons)
+        self.assertEqual(items[str(live)].verdict, "recent")
+
+    def test_only_cef_runtimes_and_ipsw_files_are_candidates(self) -> None:
+        cef, ipsw = self.families[gd.CMUX_CEF_RUNTIMES], self.families[gd.VPHONE_IPSWS]
+        old, shim = cef.root / "cef-154.0.28-cmux.28", cef.root / "shim"
+        make(old / "Frameworks")
+        make(shim / "bin")
+        self.age(old, 24 * 8)
+        self.age(shim, 24 * 8)
+        image = ipsw.root / "iPhone.ipsw"
+        image.parent.mkdir(parents=True, exist_ok=True)
+        image.write_bytes(b"x" * 4096)
+        stamp = time.time() - 24 * 15 * 3600
+        os.utime(image, (stamp, stamp))
+        with mock.patch.object(gd, "process_evidence", return_value=([], "")):
+            cef_items = {i.path: i for i in gd.survey([cef], 24, 0)}
+            ipsw_items = {i.path: i for i in gd.survey([ipsw], 24, 0)}
+        self.assertEqual(cef_items[str(old)].verdict, "reclaimable", cef_items[str(old)].reasons)
+        self.assertNotIn(str(shim), cef_items)
+        self.assertEqual(ipsw_items[str(image)].verdict, "reclaimable", ipsw_items[str(image)].reasons)
+
+
 class LinuxLayoutTest(unittest.TestCase):
     """The Linux layout, checked on every platform by pointing HOME and DARWIN at a fake host."""
 
@@ -9738,7 +10971,7 @@ class LinuxLayoutTest(unittest.TestCase):
                          ["botany-sim-worktrees", "glaeda-worktrees"])
         reclaimable = {f.id for f in fams if f.reclaimable}
         self.assertTrue(reclaimable <= {"tmp", "claude-scratchpad", "user-cache", "home-caches", "checkout-build",
-                                       *gd.LANE_TMP_FAMILY_IDS})
+                                       gd.STALE_TMP_SCRATCH, *gd.LANE_TMP_FAMILY_IDS})
         self.assertEqual(next(f for f in fams if f.id == "tmp").platform, "linux")
         self.assertEqual(next(f for f in fams if f.id == "user-cache").platform, "linux")
         self.assertEqual(next(f for f in fams if f.id == "home-caches").platform, "linux")
@@ -10031,7 +11264,7 @@ class LinuxLayoutTest(unittest.TestCase):
         self.assertIn("held by 2 that still exist", why)
         for w in live:
             self.assertIn(str(w), why)
-        self.assertIn("1 whose tree is gone", why)
+        self.assertNotIn("whose tree is gone", why)  # its HEAD a branch reaches: nothing to lose through it
         self.assertNotIn(str(gone), why)
         held = self.survey_mirror(unit)  # kept by the plan itself, before any bundle (git_used_from_outside)
         self.assertEqual(held.verdict, "in-use")
@@ -10097,6 +11330,12 @@ class LinuxLayoutTest(unittest.TestCase):
         gd.RUN.pop("bundle_failed", None)
         fam = next(f for f in gd.default_families() if f.id == "cmux-job-cache")
         items = [i for i in gd.survey([fam], 24, 0) if i.path == os.fspath(unit)]
+        self.assertEqual(items[0].verdict, "bundle-failed")
+        self.assertIn("Retry at", items[0].hold["by"])
+        self.assertIn(memo["why"], items[0].hold["by"])
+        cached = {os.fspath(unit): memo["size"]}
+        sized = next(i for i in gd.survey([fam], 24, 0, cached) if i.path == os.fspath(unit))
+        self.assertEqual(sized.verdict, "bundle-failed")
         mtime = gd.item_mtime(fam, unit)
         self.assertEqual(memo["mtime"], mtime)
         # unchanged: neither bundled again nor walked with du, and still listed as failed
@@ -10106,6 +11345,12 @@ class LinuxLayoutTest(unittest.TestCase):
             self.assertEqual([i.path for i in gd.survey([fam], 24, 0, {}) if i.path == os.fspath(unit)],
                              [os.fspath(unit)])
         self.assertNotIn(unit, walked)
+        # If the hold expires after the survey, these held items still have no authority to remove the tree.
+        with mock.patch.object(gd, "recent_bundle_failure", return_value=None), \
+                mock.patch.object(gd, "archive_mirror", side_effect=AssertionError("bundled a held item")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            gd.apply([sized], {fam.id: fam}, self.home / "expired-hold.jsonl", None, 24)
+        self.assertTrue(unit.is_dir())
         receipt, err = self.home / "receipt2.jsonl", io.StringIO()
         with mock.patch.object(gd, "archive_mirror", side_effect=AssertionError("bundled again")), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
@@ -10122,7 +11367,7 @@ class LinuxLayoutTest(unittest.TestCase):
         (clone / "touched").write_text("x")
         os.utime(clone, (mtime + 10, mtime + 10))
         self.assertIsNone(gd.recent_bundle_failure(os.fspath(unit), gd.item_mtime(fam, unit)))
-        self.assertEqual(gd.remembered_failure_sizes([(fam, unit)]), {})
+        self.assertEqual(gd.remembered_bundle_failures([(fam, unit)]), {})
 
     def test_a_bundle_that_failed_on_a_silent_remote_is_retried_after_an_hour(self) -> None:
         """cmux11s, 2026-11-05: a SwiftPM repository's ls-remote timed out once on the loaded uplink; that is not
@@ -10133,6 +11378,29 @@ class LinuxLayoutTest(unittest.TestCase):
         self.assertIsNone(gd.recent_bundle_failure(path, mtime, now=time.time() + 3700))
         gd.remember_bundle_failure(path, mtime, "unreadable refs", 5)
         self.assertIsNotNone(gd.recent_bundle_failure(path, mtime, now=time.time() + 3700))
+
+    def test_a_remembered_failure_is_retried_by_a_new_glaeda_disk_or_once_free_space_has_grown(self) -> None:
+        """cmux17, 2026-11-21: ~/m2l-viewer's bundle failed "no room" at 5.1G free and stayed kept at 16G free, and the
+        hot-verify mirror stayed kept on a judgement #2277 had fixed: 9.8G reclaimable, 0 reclaimed every pass."""
+        path, mtime = os.fspath(self.home / "tree"), 100.0
+        gd.remember_bundle_failure(path, mtime, "x: has linked worktrees outside it or missing; kept", 5)
+        self.assertIsNotNone(gd.recent_bundle_failure(path, mtime))
+        self.assertEqual(gd.load_bundle_failures()[path]["glaeda"], gd.glaeda_disk_sha256())
+        with mock.patch.object(gd, "_OWN_SHA256", "another"):
+            self.assertIsNone(gd.recent_bundle_failure(path, mtime))
+        doc = gd.load_bundle_failures()
+        del doc[path]["glaeda"]  # recorded by a glaeda-disk before this field
+        gd.bundle_failures_path().write_text(json.dumps(doc))
+        self.assertIsNone(gd.recent_bundle_failure(path, mtime))
+        free = 50 * gd.GIB
+        with mock.patch.object(gd, "free_bytes", lambda p: (free, 100 * gd.GIB)):
+            gd.remember_bundle_failure(path, mtime, "bundle of x/.git: no room: its peak needs 5.6G free", 5)
+            self.assertEqual(gd.load_bundle_failures()[path]["free"], free)
+            self.assertIsNotNone(gd.recent_bundle_failure(path, mtime))
+            free += gd.GIB // 2
+            self.assertIsNotNone(gd.recent_bundle_failure(path, mtime))
+            free += gd.GIB
+            self.assertIsNone(gd.recent_bundle_failure(path, mtime))
 
     def test_a_worktree_reflog_only_commit_of_an_outside_repository_goes_to_a_bundle(self) -> None:
         """cmux10s ~/cnx-macnext, cmux13s chiefinv/src, cmuxs-3 ~/cnx-hybrid: a worktree of ~/cmux whose detached
@@ -10601,6 +11869,41 @@ class LinuxLayoutTest(unittest.TestCase):
         self.assertEqual(sorted(p for p in archive.iterdir() if p.name != "manifest.jsonl"), [files[0]])
         self.assertEqual(files[0].read_bytes(), b"changed since")
 
+    def test_a_killed_writers_leftovers_are_reclaimed_and_a_live_ones_kept(self) -> None:
+        # cmux22, 2026-11-26: 3.7 GB of `.<archive>.<pid>.tmp` from passes killed mid-write, which no expiry reached
+        unit, _, _ = self.dirty_mirror()
+        self.assertEqual(gd.archive_mirror(unit)[0], "")
+        archive = self.home / "archive/glaeda-disk"
+        archives = sorted(p.name for p in archive.iterdir())
+        listed = next(n for n in archives if n != "manifest.jsonl")
+        dead = 2 ** 22 + 7  # no such process
+        stale = archive / f".20261107T112734-{dead}-ab-x.expires-2026-12-07.tar.gz.{dead}.tmp"
+        stale.write_bytes(b"half a tar")
+        live = archive / f".20261126T112734-{os.getpid()}-ab-y.expires-2026-12-26.bundle.{os.getpid()}.tmp"
+        live.write_bytes(b"being written")
+        old_live = archive / f".20261101T000000-{os.getpid()}-ab-z.expires-2026-12-01.bundle.{os.getpid()}.tmp"
+        old_live.write_bytes(b"pid reused")
+        os.utime(old_live, (time.time() - gd.ARCHIVE_LEFTOVER_STALE_S - 60,) * 2)
+        open_one = archive / f".held.{dead}.tmp"
+        open_one.write_bytes(b"open")
+        (archive / listed).rename(aside := archive / f".{listed}.{dead}.expiring")
+        link = archive / f".elsewhere.{dead}.tmp"
+        link.symlink_to(self.home / "elsewhere")
+        other = archive / ".note.txt"
+        other.write_text("someone's")
+        done = gd.prune_archive_leftovers(in_use=lambda p: p == open_one)
+        self.assertEqual(sorted(done), sorted([stale.name, old_live.name, aside.name]))
+        self.assertFalse(stale.exists())
+        self.assertFalse(old_live.exists())
+        self.assertFalse(aside.exists())
+        self.assertTrue((archive / listed).is_file())  # back under its name; the manifest still lists it
+        self.assertTrue(open_one.exists() and other.exists() and link.is_symlink())
+        self.assertEqual(sorted(p.name for p in archive.iterdir() if p.name in archives), archives)
+        # a live writer is kept while it writes
+        self.assertTrue(live.exists())
+        self.assertEqual(gd.prune_archive_leftovers(in_use=lambda p: False), [open_one.name])
+        self.assertTrue(live.exists())
+
     def test_a_checkout_in_ignored_files_has_its_local_refs_bundled(self) -> None:
         unit, clone, env = self.mirror_unit()
         with (clone / ".git/info/exclude").open("a") as f:
@@ -10905,8 +12208,28 @@ class LinuxLayoutTest(unittest.TestCase):
             rec, _ = self.apply_mirror(unit)
         self.assertEqual(rec["outcome"], "blocked:bundle-failed")
         self.assertTrue((outside / ".git").is_file())
-        shutil.rmtree(outside)  # a stale record: git worktree prune would drop it, but its HEAD is not judged here
+        shutil.rmtree(outside)  # a stale record whose HEAD a branch reaches: git worktree prune drops it, nothing lost
+        self.assertEqual(gd.mirror_repos(unit)[0], "")
+
+    def test_a_gone_worktree_record_holding_its_own_commit_goes_with_that_commit_bundled(self) -> None:
+        """cmux17, 2026-11-21: the 4.7G hot-verify mirror stayed kept for 1 gone record of an ended step whose HEAD
+        held a commit no branch reached. bundle_unpushed bundles that commit with the repository, so the record no
+        longer keeps it; a locked record (its tree may be on an unmounted volume) still does."""
+        unit, clone, env = self.mirror_unit()
+        outside = self.home / "elsewhere-own"
+        self.git(clone, "worktree", "add", "-q", "--detach", str(outside), env=env)
+        self.git(outside, "commit", "-q", "--allow-empty", "-m", "only in this worktree", env=env)
+        own = self.git(outside, "rev-parse", "HEAD", env=env).strip()
+        shutil.rmtree(outside)
+        self.assertEqual(gd.mirror_repos(unit)[0], "")
+        record = next((clone / ".git/worktrees").iterdir())
+        (record / "locked").write_text("")
         self.assertIn("has linked worktrees outside it or missing", gd.mirror_repos(unit)[0])
+        (record / "locked").unlink()
+        with mock.patch.object(gd, "git_used_from_outside", return_value=""):
+            rec, err = self.apply_mirror(unit)
+        self.assertEqual(rec["outcome"], "reclaimed", (rec["reasons"], err))
+        self.assertIn(own, self.bundle_heads().values())
 
     def test_tree_git_dir_reads_a_moved_gitfile_only_while_renamed(self) -> None:
         old, doomed = self.home / "item", self.home / "aside"
@@ -11088,6 +12411,8 @@ class LinuxLayoutTest(unittest.TestCase):
         self.assertNotIn(name(1, "2026-10-01"), (archive / "manifest.jsonl").read_text())
         self.assertTrue((self.home / "archive/other.bundle").exists())
 
+    @mock.patch.object(gd, "ACTIVITY_MODE", None)
+    @mock.patch.object(gd, "BUILD_CACHES_UNWINDOWED", False)
     def test_interrupted_deletions_finish_once_their_deleter_is_gone(self) -> None:
         """cmux8s and cmuxs-mac-mini-3, 2026-10-11: 9.3 and 7.8 GiB renamed aside by a killed glaeda-disk sat
         in the fleet CI store, where cmux-kept-build lists only its own names."""
@@ -12850,6 +14175,25 @@ class NightlyNextFallbackTest(unittest.TestCase):
         # other families' items keep their usual shallow look
         self.assertLess(gd.item_mtime(gd.Family("x", self.root, True, "x"), tree), old + 1)
 
+    def test_a_disposable_checkouts_git_writes_do_not_restart_its_idle_clock(self) -> None:
+        """cmux17, 2026-11-21: the mirror rule's archive step wrote refs/glaeda-archive in ~/m2l-viewer/src/.git on
+        every attempt, so the tree read idle 0.5 h for days and was never due."""
+        tree = self.root / "m2l-viewer"
+        gitdir = tree / "src/.git"
+        (gitdir / "refs/glaeda-archive").mkdir(parents=True)
+        work = tree / "src/main.c"
+        work.write_text("int main(void) { return 0; }\n")
+        old = time.time() - 30 * 24 * 3600
+        for p in [tree, *tree.rglob("*")]:
+            os.utime(p, (old, old), follow_symlinks=False)
+        now = time.time() - 60
+        os.utime(gitdir, (now, now))
+        disposable = gd.Family("home-scratch", self.root, True, "x", git_disposable=True)
+        self.assertLess(gd.item_mtime(disposable, tree), old + 1)
+        self.assertGreaterEqual(gd.item_mtime(gd.Family("x", self.root, True, "x"), tree), now - 1)  # as before
+        os.utime(work, (now, now))  # a work tree write is use
+        self.assertGreaterEqual(gd.item_mtime(disposable, tree), now - 1)
+
     def test_runner_cache_profile(self) -> None:
         with mock.patch.object(gd, "POLICY", {**gd.POLICY, "nightly_next_dedicated_label": "off"}):
             self.assertNotIn(gd.NIGHTLY_NEXT_FAMILY, {f.id for f in gd.runner_cache_families()})
@@ -12974,7 +14318,8 @@ class ActivityClockTest(unittest.TestCase):
 MAIN_GLOBALS = ("ROLE", "RUNNER_CACHE_PROFILE", "CMUX_NEXT_CI_DRAIN", "ACTIVITY_MODE", "EMERGENCY_DEVS", "FLOOR_HOLD",
                 "CMUX_NEXT_HOST_FLOOR", "CMUX_NEXT_CI_OVER", "_JOB_STARTS", "_JOB_STARTS_READ", "_RUNNING_JOB_HOURS",
                 "_MEASURE_BUDGET_REACHED", "_EVICT_HANDLE", "_HOOK_PASS_FD", "OUT_OF_BAND_RUN", "CACHE_BUDGET",
-                "BUDGET_WARM_DEVS")
+                "BUDGET_WARM_DEVS", "FLEET_CLAIMS_EXPIRE", "PRESSURE_WORKER_BUILD_OUTPUT", "PRESSURE_NEWEST_SEED",
+                "PRESSURE_SIM_RUNTIMES")
 
 
 def keep_main_globals(stack: contextlib.ExitStack) -> None:
@@ -13022,6 +14367,42 @@ class HostReservationTest(unittest.TestCase):
         self.assertEqual(self.reserved({"cmux30"}, gd.reservation_time("2026-10-29T00:00:00Z")), "", "lapsed")
         self.assertEqual(self.reserved({"cmux30"}, gd.reservation_time("2026-10-25T21:59:59Z")), "", "not yet")
 
+    def test_an_expired_list_is_released_and_only_a_live_entry_in_it_holds(self) -> None:
+        """2026-11-23: a list 24 h past its expires printed "fleet reservations expired at ...; kept as reserved" on a
+        mini at 90% used, so keepup --runner-caches --dedupe-builds neither deduped nor evicted. Expired means
+        released: an expired list holds nothing unless an entry in it is still live by its own from/until."""
+        doc = json.loads(self.list.read_text())
+        after = gd.reservation_time("2026-10-28T00:00:00Z")  # past expires (10-27T13:00Z), inside r1 (to 10-28T23:59Z)
+        late = gd.reservation_time("2026-10-29T06:00:00Z")  # past expires and past r1
+        for absent in ([], [dict(doc["reservations"][0], hosts=["cmux31"])]):
+            with self.subTest(expired_absent=absent):  # expired, no entry naming this host: not reserved
+                self.list.write_text(json.dumps(dict(doc, reservations=absent)))
+                self.assertEqual(self.reserved({"cmux30"}, after), "")
+                self.assertIsNone(gd.RESERVATION_SINCE)
+        self.list.write_text(json.dumps(doc))
+        self.assertEqual(self.reserved({"cmux30"}, late), "", "expired list, its only entry lapsed: released")
+        self.assertEqual(self.reserved({"cmux31"}, after), "", "expired list, entry for another host: released")
+        held = self.reserved({"cmux30"}, after)  # expired list, entry still live: the live reservation still holds
+        self.assertEqual(held, "reserved for someone until 2026-10-28T23:59:59Z (r1) "
+                               "(list expired at 2026-10-27T13:00:00Z)")
+        self.assertEqual(gd.RESERVATION_SINCE, gd.reservation_time("2026-10-25T22:00:00Z"))
+        live = self.reserved({"cmux30"})  # a live list and entry: exactly today's message
+        self.assertEqual(live, "reserved for someone until 2026-10-28T23:59:59Z (r1)")
+        now = int(after)
+        self.local.write_text(json.dumps({"schema": "glaeda-reservation/v1", "owner": "fleet", "since": now - 60,
+                                          "until": now + 60}))
+        self.assertIn("host reservation by fleet", self.reserved({"cmux31"}, after),
+                      "an expired list still reads the host-local marker")
+        self.local.unlink()
+        self.list.write_text(json.dumps(dict(doc, reservations=[{"hosts": "cmux31"}])))
+        self.assertIn("kept as reserved", self.reserved({"cmux31"}, after), "expired and malformed: fails closed")
+        self.list.write_text(json.dumps({"reservations": []}))
+        self.assertIn("kept as reserved", self.reserved({"cmux31"}, after), "no expires at all: fails closed")
+        self.list.unlink()
+        self.assertIn("kept as reserved", self.reserved({"cmux31"}, after), "absent on a worker host: fails closed")
+        with mock.patch.object(gd, "controller_worker_host", return_value=False):
+            self.assertEqual(self.reserved({"cmux31"}, after), "", "absent with no worker: no reservations")
+
     def test_an_unreadable_list_fails_closed(self) -> None:
         self.list.write_text("{nope")
         self.assertIn("unreadable", self.reserved({"cmux31"}))
@@ -13056,10 +14437,9 @@ class HostReservationTest(unittest.TestCase):
                                               "since": now - 60, "until": now + 60}))
             self.assertIn("host reservation by fleet", self.reserved({"cmux31"}), "a host-local marker still holds")
             self.local.unlink()
-            for broken in ("{nope", json.dumps({"reservations": []}), json.dumps(
-                    {"reservations": [], "expires": "2026-10-26T00:00:00Z"})):
+            for broken in ("{nope", json.dumps({"reservations": []})):
                 with self.subTest(broken=broken):
-                    self.list.write_text(broken)  # there but unreadable, malformed or expired: fails closed
+                    self.list.write_text(broken)  # there but unreadable or malformed: fails closed
                     self.assertIn("kept as reserved", self.reserved({"cmux31"}))
             self.list.write_bytes(b"\xff\xfe")
             self.assertIn("kept as reserved", self.reserved({"cmux31"}), "undecodable bytes")
@@ -13151,7 +14531,7 @@ class HostReservationTest(unittest.TestCase):
         fresh = "2026-10-27T13:00:00Z"
         self.list.write_text(json.dumps({"reservations": [good], "expires": fresh}))
         self.assertEqual(self.reserved({"cmux31"}), "", "a well-formed list without this host")
-        for expires in (None, "2026-10-26T23:59:59Z", "soon", 12):
+        for expires in (None, "soon", 12):  # an expired one is released (test_an_expired_list_is_released_...)
             with self.subTest(expires=expires):
                 doc = {"reservations": [good]} if expires is None else {"reservations": [good], "expires": expires}
                 self.list.write_text(json.dumps(doc))
@@ -13354,13 +14734,14 @@ class DeadItemsTest(unittest.TestCase):
         self.root = Path(os.path.realpath(self.tmp.name))
         self.home = self.root / "home"
         self.home.mkdir()
-        self.saved = (gd.HOME, gd.FLEET_ROOT)
-        gd.HOME, gd.FLEET_ROOT = self.home, self.root / "shared-fleet"
+        self.saved = (gd.HOME, gd.FLEET_ROOT, gd.FLEET_CLAIMS_EXPIRE)
+        # A test that ran main() may leave FLEET_CLAIMS_EXPIRE set; these tests read claims as off a fleet mini.
+        gd.HOME, gd.FLEET_ROOT, gd.FLEET_CLAIMS_EXPIRE = self.home, self.root / "shared-fleet", False
         gd._DISCOVERED.clear()
         gd._ENDED_STEPS.clear()
 
     def tearDown(self) -> None:
-        gd.HOME, gd.FLEET_ROOT = self.saved
+        gd.HOME, gd.FLEET_ROOT, gd.FLEET_CLAIMS_EXPIRE = self.saved
         gd._DISCOVERED.clear()
         self.tmp.cleanup()
 
@@ -13566,6 +14947,43 @@ class DeadItemsTest(unittest.TestCase):
         self.assertEqual(gd.candidates(fam), [], "an instance that is a symlink is never followed")
         self.assertTrue((store / "slot-0").exists())
 
+    def test_an_idle_bench_lume_image_goes_unless_a_lume_vm_or_the_bench_runs(self) -> None:
+        """The computer-use bench's pinned Lume images (/Users/Shared/cu-driver-bench/.lume/<vm>): a pull brings one
+        back, so an idle one goes; the bench running, a lume run, or a lume command naming it keeps it."""
+        root = self.root / "cu-driver-bench/.lume"
+        image = root / "cu-bench-base-26-5-2"
+        (image / "disk.img").parent.mkdir(parents=True)
+        (image / "disk.img").write_bytes(b"x" * 4096)
+        (root / ".cache").mkdir()
+        self.age(root, 26)
+        self.assertTrue(gd.lume_root_safe(root))
+        fam = gd.lume_bench_family(root)
+        self.assertEqual([p.name for p in gd.candidates(fam)], ["cu-bench-base-26-5-2"], "dot entries are no items")
+        self.assertIn(fam.id, gd.REMOTE_COPY_FAMILIES)
+        for cmds, held in (("", False),
+                           ("/bin/bash scripts/measure/cu-driver-bench.sh --runs 3\n", True),
+                           ("/opt/homebrew/bin/lume run cu-bench-base-26-5-2 --no-display\n", True),
+                           ("/opt/homebrew/bin/lume run some-other-vm\n", True),
+                           ("/opt/homebrew/bin/lume pull ghcr.io/x/cu-bench-base-26-5-2:pinned\n", False),
+                           ("/opt/homebrew/bin/lume stop cu-bench-base-26-5-2\n", True),
+                           ("/usr/bin/vim notes-on-lume.txt\n", False)):
+            self.assertEqual(bool(gd.lume_vm_held(image, cmds)), held, cmds)
+        with mock.patch.object(gd, "process_evidence", return_value=([], "/opt/homebrew/bin/lume run cu-bench-base-26-5-2\n")):
+            items = {Path(i.path).name: i for i in gd.survey([fam], 12, 0)}
+        self.assertEqual(items["cu-bench-base-26-5-2"].verdict, "in-use", items["cu-bench-base-26-5-2"].reasons)
+        with mock.patch.object(gd, "process_evidence", return_value=([], "")):
+            items = {Path(i.path).name: i for i in gd.survey([fam], 12, 0)}
+        self.assertEqual(items["cu-bench-base-26-5-2"].verdict, "reclaimable", items["cu-bench-base-26-5-2"].reasons)
+        receipt = self.root / "receipt.jsonl"
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(gd, "process_evidence",
+                                                                          return_value=([], "")):
+            gd.apply([items["cu-bench-base-26-5-2"]], {fam.id: fam}, receipt, None, 12)
+        self.assertFalse(image.exists())
+        link = self.root / "linked/.lume"
+        link.parent.mkdir()
+        link.symlink_to(root)
+        self.assertFalse(gd.lume_root_safe(link), "a symlinked root is never walked")
+
     def test_journey_cache_entries_unused_for_days_go(self) -> None:
         cache = self.home / gd.JOURNEY_CACHE
         old = cache / "builds/23ee510cbc3ac7c7a8eb22ad"
@@ -13722,6 +15140,26 @@ class CacheBudgetTest(unittest.TestCase):
         self.assertEqual((row["over"], row["free_short_left"]), (0, row["free_short"]))
         gd.POLICY["cache_budget_free"] = "0"  # the share alone: under it, nothing to give back
         self.assertEqual(gd.cache_budget_state([fam], {self.dev: fs}, sizes, {})[self.dev]["over"], 0)
+
+    def test_a_fleet_cas_over_its_cap_closes_a_free_shortfall_no_survey_item_can(self) -> None:
+        # cmux17, 2026-11-27: 36 GiB free on a 228 GB mini, 16 GiB of fleet CAS, nothing else reclaimable; the
+        # volume read over 0, so fleet_cas_budget_cap never ran and every floor eviction freed 0.0 GiB
+        fs = gd.Fs(self.dev, "/", 36 * gd.GIB, 228 * 10**9, 100 * gd.GIB, 150 * gd.GIB)
+        fam = gd.Family("cmux-seeds", self.root, True, "")
+        cas = {"at": 1000.0, "dev": self.dev, "bytes": 16 * gd.GIB}
+        row = gd.cache_budget_state([fam], {self.dev: fs}, {}, cas, now=1000.0, reclaimable={})[self.dev]
+        excess = 16 * gd.GIB - gd.fleet_cas_cap_bytes(fs.total)
+        self.assertGreater(excess, 0)
+        self.assertEqual(row["over"], excess)
+        self.assertEqual(row["free_short_left"], row["free_short"] - excess)
+        # a CAS under its cap closes nothing: the volume stays not over, as before
+        small = {**cas, "bytes": gd.fleet_cas_cap_bytes(fs.total)}
+        row = gd.cache_budget_state([fam], {self.dev: fs}, {}, small, now=1000.0, reclaimable={})[self.dev]
+        self.assertEqual(row["over"], 0)
+        # no free shortfall: the share alone decides, the CAS excess adds nothing
+        roomy = gd.Fs(self.dev, "/", 150 * gd.GIB, 228 * 10**9, 100 * gd.GIB, 150 * gd.GIB)
+        row = gd.cache_budget_state([fam], {self.dev: roomy}, {}, cas, now=1000.0, reclaimable={})[self.dev]
+        self.assertEqual(row["over"], 0)
 
     def test_reclaimable_counts_only_reclaimable_budget_family_items_once(self) -> None:
         dd = gd.Family("xcode-derived-data", self.root, True, "")
@@ -13889,7 +15327,7 @@ class HeldReasonTest(unittest.TestCase):
 
 
 class LeaseHoldsOnlyItsJobTest(unittest.TestCase):
-    """A fleet lease no longer turns the budget off: only what its job used since it began stays (Leo, 2026-11-18)."""
+    """A fleet lease no longer turns the budget off: only what its job names or has open stays (Leo, 2026-11-18)."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -13911,15 +15349,26 @@ class LeaseHoldsOnlyItsJobTest(unittest.TestCase):
         self.assertIn("unreadable", gd.host_reservation(self.during, self.list, {"mini-a"}, self.root / "none.json"))
         self.assertIsNone(gd.RESERVATION_SINCE, "fails closed: floor-only, as before")
 
-    def test_only_what_was_used_since_the_lease_began_is_held(self) -> None:
-        fam = gd.Family("xcode-derived-data", self.root, True, "")
-        old, new = make(self.root / "old", age_hours=48), make(self.root / "new", age_hours=0)
-        gd.LEASE.update(why="reserved for node:lane", since=time.time() - 3600)
-        self.assertEqual(gd.lease_holds(fam, old), "")
-        self.assertIn("the leased job's own", gd.lease_holds(fam, new))
-        self.assertEqual(gd.lease_holds(fam, new, used=time.time() - 7200), "", "the survey's own last use counts")
-        gd.LEASE.clear()
-        self.assertEqual(gd.lease_holds(fam, new), "", "no lease: nothing held by one")
+    def test_a_lease_holds_what_it_names_never_what_runner_jobs_left_after_it_began(self) -> None:
+        """2026-11-21: a drain lease on a mini at 17 GiB free kept 26.5 GiB of SwiftPM scratch, unheld by any lock,
+        because runner jobs admitted before the lease finished after it began; every pass freed nothing."""
+        fleet = self.root / "fleet"
+        fam = gd.Family(gd.SPM_SCRATCH, fleet / "ci/spm-scratch", True, "")
+        job, left = make(fleet / "cache/job-a", age_hours=0), make(fleet / "ci/spm-scratch/71c65b48", age_hours=0.05)
+        marker = fleet / "reservation.json"
+        marker.write_text(json.dumps({"schema": "glaeda-reservation/v1", "since": int(time.time()) - 3600,
+                                      "until": int(time.time()) + 3600, "owner": "node:lane",
+                                      "paths": [os.fspath(job)]}))
+        with mock.patch.object(gd, "FLEET_ROOT", fleet):
+            gd._LIVE_REFERENCES.clear()
+            self.addCleanup(gd._LIVE_REFERENCES.clear)
+            gd.LEASE.update(why="reserved for node:lane", since=time.time() - 3600)
+            self.assertEqual(gd.lease_holds(fam, left), "", "used since the lease began, named by nothing")
+            self.assertEqual(gd.lease_holds(fam, left, fresh=True), "", "apply's re-check agrees")
+            self.assertIn("the leased job's own", gd.lease_holds(fam, job))
+            self.assertIn("the leased job's own", gd.lease_holds(fam, job, fresh=True))
+            gd.LEASE.clear()
+            self.assertEqual(gd.lease_holds(fam, job), "", "no lease: nothing held by one")
 
     def test_a_host_reservation_references_only_the_paths_it_names_never_the_fleet_root(self) -> None:
         fleet = self.root / "fleet"
@@ -14087,6 +15536,7 @@ class TartLimaReferencesTest(unittest.TestCase):
         stack.enter_context(mock.patch.object(gd, "HOME", self.home))
         stack.enter_context(mock.patch.object(gd, "FLEET_ROOT", self.root / "shared-fleet"))
         stack.enter_context(mock.patch.dict(gd._LAUNCHD_INSTALLED, {}, clear=True))
+        stack.enter_context(mock.patch.object(gd, "FLEET_CLAIMS_EXPIRE", False))  # a test turns it on itself
         gd._DISCOVERED.clear()
         self.addCleanup(gd._DISCOVERED.clear)
 
@@ -14162,6 +15612,68 @@ class TartLimaReferencesTest(unittest.TestCase):
             sizes = {os.fspath(build): 29 * gd.GIB, os.fspath(running): 30 * gd.GIB, os.fspath(bake): 40 * gd.GIB}
             fams = [self.fam(gd.TART_VMS), self.fam(gd.LIMA_VMS)]
             self.assertEqual(gd._budget_dev_bytes(fams, sizes), {})
+
+    def test_a_persons_claim_on_a_fleet_mini_holds_only_until_its_until(self) -> None:
+        """Leo, 2026-11-22: "it's the fleet. they dont have anything protected"."""
+        forever = self.lima_vm("leo-scratch", 26 * 24)
+        self.claim(forever, "leo", 26 * 24)
+        bare = self.lima_vm("no-owner", 26 * 24)
+        self.claim(bare, None, 26 * 24)
+        dated = self.lima_vm("leo-dated", 26 * 24)
+        (dated / gd.ROLE_KEEP_MARKER).write_text(json.dumps({"owner": "leo", "until": time.time() + 3 * 3600}))
+        self.age(dated, 26 * 24)
+        lapsed = self.lima_vm("leo-lapsed", 26 * 24)
+        (lapsed / gd.ROLE_KEEP_MARKER).write_text(json.dumps({"owner": "leo", "until": time.time() - 60}))
+        self.age(lapsed, 26 * 24)
+        with mock.patch.object(gd, "FLEET_CLAIMS_EXPIRE", True):
+            items = self.survey(gd.LIMA_VMS)
+        self.assertEqual(items["leo-scratch"].verdict, "reclaimable", items["leo-scratch"].reasons)
+        self.assertIn("claim by leo on a fleet mini is stale: it names no until", items["leo-scratch"].reasons[-1])
+        self.assertEqual(items["no-owner"].verdict, "reclaimable", items["no-owner"].reasons)
+        self.assertEqual(items["leo-dated"].verdict, "kept", items["leo-dated"].reasons)
+        self.assertIn("claimed by leo until", items["leo-dated"].reasons[-1])
+        self.assertEqual(items["leo-lapsed"].verdict, "reclaimable", items["leo-lapsed"].reasons)
+        self.assertIn("its until has passed", items["leo-lapsed"].reasons[-1])
+        with mock.patch.object(gd, "FLEET_CLAIMS_EXPIRE", False):
+            items = self.survey(gd.LIMA_VMS)
+        self.assertEqual(items["leo-scratch"].verdict, "kept", "off a fleet mini a person's claim still holds")
+        policy = self.root / "disk-policy.json"
+        policy.write_text(json.dumps({"fleet_claims_expire": False}))
+        self.assertEqual(gd.disk_policy(policy)["fleet_claims_expire"], False, "one host can turn it off")
+
+    def test_a_launchd_jobs_claim_on_a_fleet_mini_holds_only_until_its_until(self) -> None:
+        """RFD 0028 rule 1, no protected VMs: the Linux VM supervisor's slot record (until = stopped + 30 min) is
+        a claim like a person's on a fleet mini; the base stays by name and a running slot by its ha.pid."""
+        now = time.time()
+
+        def slot(name: str, until: float | None) -> Path:
+            path = self.lima_vm(name, 26 * 24)
+            doc: dict[str, object] = {"owner": self.LVM_LABEL, "why": "Linux worker VM slot", "state": "stopped"}
+            if until is not None:
+                doc["until"] = until
+            (path / gd.ROLE_KEEP_MARKER).write_text(json.dumps(doc))
+            self.age(path, 26 * 24)
+            return path
+
+        slot("cmux21-lvm-1", now + 600)  # stopped 20 min ago: inside its bound
+        slot("cmux21-lvm-2", now - 60)  # stopped 31 min ago
+        slot("cmux21-lvm-3", None)  # an old supervisor's claim, no until
+        bake = self.lima_vm("cmux-linux-bake", 26 * 24)
+        self.claim(bake, self.LVM_LABEL, 26 * 24)
+        with mock.patch.object(gd, "launchd_job_installed", side_effect=lambda label: label == self.LVM_LABEL):
+            with mock.patch.object(gd, "FLEET_CLAIMS_EXPIRE", True):
+                items = self.survey(gd.LIMA_VMS)
+            self.assertEqual(items["cmux21-lvm-1"].verdict, "kept", items["cmux21-lvm-1"].reasons)
+            self.assertIn(f"claimed by {self.LVM_LABEL} until", items["cmux21-lvm-1"].reasons[-1])
+            self.assertEqual(items["cmux21-lvm-2"].verdict, "reclaimable", items["cmux21-lvm-2"].reasons)
+            self.assertIn("its until has passed", items["cmux21-lvm-2"].reasons[-1])
+            self.assertEqual(items["cmux21-lvm-3"].verdict, "reclaimable", items["cmux21-lvm-3"].reasons)
+            self.assertIn("it names no until", items["cmux21-lvm-3"].reasons[-1])
+            self.assertEqual(items["cmux-linux-bake"].verdict, "kept", items["cmux-linux-bake"].reasons)
+            self.assertIn("the Linux worker VMs' base", "; ".join(items["cmux-linux-bake"].reasons))
+            with mock.patch.object(gd, "FLEET_CLAIMS_EXPIRE", False):
+                items = self.survey(gd.LIMA_VMS)
+            self.assertEqual(items["cmux21-lvm-2"].verdict, "kept", "off a fleet mini an installed job's claim holds")
 
     def test_a_stopped_clone_an_orphaned_clone_and_a_stale_claim_are_stale_and_say_why(self) -> None:
         base = self.tart_vm("ubase", 30 * 24, self.ECID)
@@ -14501,6 +16013,94 @@ class EvictLockQueueTest(unittest.TestCase):
         self.assertIn(f"> {gd.EVICT_TICKET_STALE_S:g}:", text, "the same stale age for a ticket")
 
 
+class TmpTranscriptHoldTest(unittest.TestCase):
+    """A live agent session's notes folder in the temp dir stays while a transcript that names it is being written: the
+    "tmp" family took /tmp/<notes> (40 files, an hour untouched) under a live session that waited on a model gateway
+    outage, because nothing held a file open there between tool calls (2026-11-27)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(os.path.realpath(self.tmp.name))
+        self.home = self.base / "home"
+        self.fake_tmp = self.base / "tmp"
+        self.fake_tmp.mkdir()
+        self.transcripts = self.home / ".claude/projects/-home-x"
+        self.transcripts.mkdir(parents=True)
+        self.saved = (gd.HOME, gd.DARWIN, gd.ROLE)
+        gd.HOME, gd.DARWIN, gd.ROLE = self.home, False, "devbox"
+        gd._TRANSCRIPT_TMP_NAMES = None
+        gd._DISCOVERED.clear()
+        for name, value in (("stale_tmp_enabled", lambda: False), ("TRANSCRIPT_TMP_FRESH_S", 0.0)):
+            patcher = mock.patch.object(gd, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.fam = gd.Family("tmp", self.fake_tmp, True, "agent scratch under the temp dir", files=True,
+                             max_idle_hours=1.0, git_disposable=True, owner="agents and tools", rebuild_minutes=0.5)
+
+    def tearDown(self) -> None:
+        gd.HOME, gd.DARWIN, gd.ROLE = self.saved
+        gd._TRANSCRIPT_TMP_NAMES = None
+        gd._DISCOVERED.clear()
+        self.tmp.cleanup()
+
+    def entry(self, name: str, hours: float = 2.0) -> Path:
+        d = self.fake_tmp / name
+        d.mkdir()
+        (d / "notes.md").write_bytes(b"n" * 4096)
+        t = time.time() - hours * 3600
+        os.utime(d / "notes.md", (t, t))
+        os.utime(d, (t, t))
+        return d
+
+    def transcript(self, name: str, text: str, hours: float = 0.0) -> Path:
+        t = self.transcripts / f"{name}.jsonl"
+        t.write_text(text)
+        os.utime(t, (time.time() - hours * 3600,) * 2)
+        return t
+
+    def survey(self) -> dict[str, gd.Item]:
+        with mock.patch.object(gd, "process_evidence", return_value=([], "")):
+            return {Path(i.path).name: i for i in gd.survey([self.fam], 0.5, 0)}
+
+    def test_a_folder_a_live_session_names_stays_and_an_unnamed_one_goes(self) -> None:
+        self.entry("notes-10919")
+        self.entry("left-behind")
+        self.transcript("live", json.dumps({"cmd": f"cat > {self.fake_tmp}/x; ls /tmp/notes-10919/a.md"}) + "\n")
+        items = self.survey()
+        self.assertEqual(items["notes-10919"].verdict, "in-use")
+        self.assertIn("named by an agent session written in the last 6h (live.jsonl)", items["notes-10919"].reasons)
+        self.assertEqual(items["left-behind"].verdict, "reclaimable", items["left-behind"].reasons)
+
+    def test_a_session_silent_past_the_hold_no_longer_holds_it(self) -> None:
+        self.entry("notes-old", hours=9.0)
+        self.transcript("gone", '{"cmd": "ls /tmp/notes-old"}\n', hours=7.0)
+        self.assertEqual(self.survey()["notes-old"].verdict, "reclaimable")
+
+    def test_the_index_reads_only_appended_whole_lines(self) -> None:
+        t = self.transcript("live", '{"cmd": "ls /tmp/first"}\n{"cmd": "ls /tmp/half')
+        self.assertEqual(set(gd.transcript_tmp_names(fresh=True)), {"first"})
+        index = json.loads(gd.transcript_tmp_index_path().read_text())
+        self.assertEqual(index[os.fspath(t)]["offset"], len('{"cmd": "ls /tmp/first"}\n'))
+        with open(t, "a") as f:
+            f.write('-done"}\n')
+        self.assertEqual(set(gd.transcript_tmp_names(fresh=True)), {"first", "half-done"})
+        t.write_text('{"cmd": "ls /tmp/other"}\n')  # rewritten smaller: read again from the start
+        self.assertEqual(set(gd.transcript_tmp_names(fresh=True)), {"other"})
+
+    def test_apply_rechecks_a_name_written_after_the_survey(self) -> None:
+        notes = self.entry("notes-late")
+        items = self.survey()
+        self.assertEqual(items["notes-late"].verdict, "reclaimable")
+        self.transcript("live", '{"cmd": "mkdir -p /tmp/notes-late"}\n')
+        receipt = self.home / ".receipt.jsonl"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(gd, "process_evidence", return_value=([], "")), \
+                mock.patch.object(gd, "command_lines", return_value="ps"):
+            gd.apply(list(items.values()), {self.fam.id: self.fam}, receipt, None, 0.5)
+        self.assertTrue(notes.exists())
+        self.assertFalse(receipt.exists() and "reclaimed" in receipt.read_text())
+
+
 class LaneVmFamiliesTest(unittest.TestCase):
     """A Linux lane VM's own scratch, one item per session or tree: a dead acpmux session's TMPDIR, an abandoned
     /tmp/wt-* worktree and /tmp/bsz go once nothing holds them and nothing below changed for 6 h; a live, unknown,
@@ -14631,6 +16231,122 @@ class LaneVmFamiliesTest(unittest.TestCase):
         self.assertTrue(dead.exists())
         self.assertTrue(wt.exists())
         self.assertFalse((self.home / ".receipt.jsonl").exists())
+
+    def wt_checkout(self, name: str, hours: float, tagged: bool = True, repo: str = "cmux") -> Path:
+        checkout = self.home / ".wt/checkouts" / repo / name
+        (checkout / "src").mkdir(parents=True)
+        (checkout / ".git").write_text("gitdir: /nowhere\n")
+        (checkout / "src/main.rs").write_text("fn main() {}\n")
+        target = checkout / "cmux-tui/target"
+        (target / "debug/deps").mkdir(parents=True)
+        (target / "debug/deps/libbig.rlib").write_bytes(b"x" * 8192)
+        if tagged:
+            (target / "CACHEDIR.TAG").write_bytes(
+                gd.CACHEDIR_TAG + b"\n# This file is a cache directory tag created by cargo.\n")
+        self.age(checkout, hours)
+        return checkout
+
+    def git_cache(self) -> Path:
+        root = self.base / "var-cache-cmux-git-cache"
+        patcher = mock.patch.object(gd, "GIT_CACHE_ROOT", root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return root
+
+    def git_cache_mirror(self, root: Path, repo: str, hours: float, partial: dict[str, float] | None = None) -> Path:
+        mirror = root / "lane-vm/github.com" / repo
+        pack = mirror / "objects/pack"
+        pack.mkdir(parents=True)
+        (mirror / "HEAD").write_text("ref: refs/heads/main\n")
+        (pack / "pack-a.pack").write_bytes(b"p" * 8192)
+        (pack / "pack-a.idx").write_bytes(b"i" * 1024)
+        self.age(mirror, hours)
+        for name, age in (partial or {}).items():
+            (pack / name).write_bytes(b"t" * 4096)
+            os.utime(pack / name, (time.time() - age * 3600,) * 2)
+        return mirror
+
+    def test_the_git_cache_gives_back_its_left_partial_packs_any_run_and_its_mirrors_under_pressure(self) -> None:
+        # fs-agent-lane-24, 2026-11-26: 24G in /var/cache/cmux/git-cache, 7.9G of it tmp_pack_* a stopped fetch's
+        # index-pack left; cmux-disk counted it "unclassified" and found 0.0G reclaimable at 83%
+        self.assertEqual(self.lane(gd.GIT_CACHE_MIRRORS), [], "no cache, no family")
+        root = self.git_cache()
+        cmux = self.git_cache_mirror(root, "manaflow-ai/cmux.git", 4,
+                                     {"tmp_pack_left": 4.5, "tmp_pack_live": 0.1, ".tmp-9-pack-old.pack": 2,
+                                      "tmp_pack_open": 3})
+        served = self.git_cache_mirror(root, "manaflow-ai/ghostty.git", 4)
+        fresh = self.git_cache_mirror(root, "teamleaderleo/glaeda.git", 0.1)
+        (root / "crates/dl/serde").mkdir(parents=True)
+        (root / "crates/dl/serde/1.0.0.crate").write_bytes(b"c" * 2048)
+        self.age(root / "crates", 4)
+        fams = self.lane()
+        ids = {f.id for f in fams}
+        self.assertTrue({gd.GIT_CACHE_MIRRORS, gd.GIT_CACHE_CRATES, gd.GIT_CACHE_PARTIAL} <= ids, ids)
+        cache_fams = [f for f in fams if f.id.startswith("git-cache-")]
+        opened = [str(cmux / "objects/pack/tmp_pack_open"), str(served / "objects/pack/pack-a.pack")]
+        items = self.survey(cache_fams, opened)
+        # partial writes: any run, once nothing wrote them for an hour and nothing holds them
+        self.assertEqual(items["tmp_pack_left"].verdict, "reclaimable", items["tmp_pack_left"].reasons)
+        self.assertEqual(items[".tmp-9-pack-old.pack"].verdict, "reclaimable")
+        self.assertEqual(items["tmp_pack_live"].verdict, "recent")
+        self.assertEqual(items["tmp_pack_open"].verdict, "in-use")
+        self.assertNotIn("pack-a.pack", items, "a real pack is never a partial-write item")
+        # whole mirrors and the crates store: kept outside a pressure run
+        for name in ("cmux.git", "ghostty.git", "glaeda.git", "dl"):
+            self.assertEqual(items[name].verdict, "kept", (name, items[name].reasons))
+        self.apply(cache_fams, list(items.values()), opened)
+        self.assertFalse((cmux / "objects/pack/tmp_pack_left").exists())
+        self.assertFalse((cmux / "objects/pack/.tmp-9-pack-old.pack").exists())
+        for kept in ("tmp_pack_live", "tmp_pack_open", "pack-a.pack", "pack-a.idx"):
+            self.assertTrue((cmux / "objects/pack" / kept).exists(), kept)
+        with mock.patch.object(gd, "ACTIVITY_MODE", "pressure"):
+            items = self.survey(cache_fams, opened)
+            self.assertEqual(items["cmux.git"].verdict, "in-use", "a process holds a file in it")
+            self.assertEqual(items["ghostty.git"].verdict, "in-use", "an upload-pack serving it holds its pack")
+            self.assertEqual(items["glaeda.git"].verdict, "recent")
+            self.assertEqual(items["dl"].verdict, "reclaimable", items["dl"].reasons)
+            self.apply(cache_fams, list(items.values()), opened)
+            self.assertTrue(cmux.exists() and served.exists() and fresh.exists())
+            self.assertFalse((root / "crates/dl").exists())
+            items = self.survey(cache_fams, [])  # nothing open now: the idle mirrors go, the fresh one stays
+            self.assertEqual(items["ghostty.git"].verdict, "reclaimable", items["ghostty.git"].reasons)
+            self.apply(cache_fams, list(items.values()), [])
+        self.assertFalse(served.exists())
+        self.assertTrue(fresh.exists())
+
+    def test_an_idle_wt_worktrees_cargo_target_goes_and_a_live_worktrees_stays(self) -> None:
+        # fs-agent-lane-2, 2026-11-22: 178G under ~/.wt that no family reached ("unwalked"), 0 B reclaimable
+        idle = self.wt_checkout("lane--idle", 8)
+        opened = self.wt_checkout("lane--open", 8)
+        session = self.wt_checkout("lane--session", 8)
+        named = self.wt_checkout("lane--named", 8)
+        recent = self.wt_checkout("lane--recent", 1)
+        untagged = self.wt_checkout("lane--untagged", 8, tagged=False)
+        spare = self.wt_checkout(".wt-spare-abc", 8)
+        self.rows = [{"sessionId": "s1", "status": "idle", "name": "lane-session", "cwd": str(session / "src")}]
+        fams = self.lane(gd.WT_CARGO_TARGET)
+        self.assertEqual(len(fams), 1)
+        targets = gd.wt_cargo_targets(fams[0].root)
+        self.assertEqual(sorted(targets), sorted(c / "cmux-tui/target" for c in (idle, opened, session, named, recent)))
+        self.assertNotIn(untagged / "cmux-tui/target", targets)
+        self.assertNotIn(spare / "cmux-tui/target", targets)
+        cmds = f"cargo test --manifest-path {named}/cmux-tui/Cargo.toml"
+        with mock.patch.object(gd, "process_evidence", return_value=([str(opened / "src")], cmds)):
+            items = {Path(i.path).parent.parent.name: i for i in gd.survey(fams, 0.5, 0)}
+        self.assertEqual(items["lane--idle"].verdict, "reclaimable", items["lane--idle"].reasons)
+        self.assertEqual(items["lane--open"].verdict, "in-use")
+        self.assertIn("its worktree is open by a process (cwd or open file)", items["lane--open"].reasons)
+        self.assertEqual(items["lane--session"].verdict, "in-use")
+        self.assertIn("the cwd of open acpmux session lane-session", items["lane--session"].reasons)
+        self.assertEqual(items["lane--named"].verdict, "in-use")
+        self.assertIn("its worktree is named by a running command", items["lane--named"].reasons)
+        self.assertEqual(items["lane--recent"].verdict, "recent")
+        self.apply(fams, list(items.values()), [str(opened / "src")], cmds)
+        self.assertFalse((idle / "cmux-tui/target").exists())
+        self.assertTrue((idle / "src/main.rs").exists())  # the worktree, its sources and git stay
+        self.assertTrue((idle / ".git").exists())
+        for kept in (opened, session, named, recent):
+            self.assertTrue((kept / "cmux-tui/target").exists(), kept)
 
     def test_an_unreadable_session_list_or_process_table_keeps_every_session(self) -> None:
         dead = self.session("01a1d212-4250-7272-94b4-33a324d4aed3")
@@ -15106,6 +16822,23 @@ class OwnedElsewhereTest(unittest.TestCase):
         self.assertIn("apply:   python3 ~/Projects/leo-workspace/tools/worktree_reclaim.py pressure", text)
         self.assertTrue(all(p.exists() for p in self.store.iterdir()))  # report only
 
+    def test_a_pass_skipped_for_the_lock_says_it_did_not_run_beside_the_last_that_ran(self) -> None:
+        log = self.home / gd.WORKTREE_RECLAIM_STATE_REL / "log.jsonl"
+        with open(log, "a") as fh:
+            fh.write(json.dumps({"kind": "summary", "mode": "pressure", "at": "2026-11-21T21:40:00+0000",
+                                 "skipped": "locked", "ran": False,
+                                 "why": "did not run: the cleaner lock is held by pid 7 (disk_hygiene.py run)"}) + "\n")
+        with mock.patch.object(gd, "acpmux_rows", return_value=[]):
+            text = "\n".join(gd.owned_elsewhere_lines())
+        self.assertIn("worktree_reclaim's last attempt: pressure at 2026-11-21T21:40:00+0000 did not run (did not run: "
+                      "the cleaner lock is held by pid 7 (disk_hygiene.py run)); the last pass that ran: pressure at "
+                      "2026-11-18T19:51:33+0000, freed 0.0 GB", text)
+        self.assertNotIn("(locked)", text)
+        log.write_text(json.dumps({"kind": "summary", "mode": "pressure", "at": "T", "skipped": "locked"}) + "\n")
+        with mock.patch.object(gd, "acpmux_rows", return_value=[]):
+            text = "\n".join(gd.owned_elsewhere_lines())
+        self.assertIn("did not run (skipped: locked); no pass that ran in the log's last 1 MiB", text)
+
     def test_an_unreadable_session_list_is_named_not_guessed(self) -> None:
         gd.ACPMUX_ROWS_ERROR = "`acpmux ls` exited 3: no daemon"
         self.addCleanup(setattr, gd, "ACPMUX_ROWS_ERROR", "")
@@ -15143,6 +16876,1585 @@ class OwnedElsewhereTest(unittest.TestCase):
             tree.chmod(0o755)
             (tree / "x/locked").chmod(0o755)
         self.assertIn("cannot stat", gd.unreadable_why(str(self.home / "gone")))
+
+
+
+class QueuedDiskWantTest(unittest.TestCase):
+    """QUEUED_WANT: the fleet worker's live fleet-disk.want-<pid> markers set the pressure target."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cap = Path(self.tmp.name)
+
+    def write(self, pid: int, body: object, age: float = 0.0, name: str | None = None) -> Path:
+        marker = self.cap / (name or f"fleet-disk.want-{pid}")
+        marker.write_text(body if isinstance(body, str) else json.dumps(body))
+        if age:
+            at = time.time() - age
+            os.utime(marker, (at, at))
+        return marker
+
+    def test_largest_live_fresh_want(self) -> None:
+        self.write(os.getpid(), {"schema": "cmux-fleet-disk-want/v1", "since": 1, "want_bytes": 30 * gd.GIB})
+        self.write(os.getppid(), {"since": 1, "want_bytes": 50 * gd.GIB})
+        self.assertEqual(gd.queued_disk_want(self.cap), 50 * gd.GIB)
+
+    def test_stale_dead_and_malformed_markers_are_no_want(self) -> None:
+        self.write(os.getpid(), {"since": 1, "want_bytes": 90 * gd.GIB}, age=gd.QUEUED_WANT_FRESH_S + 5)
+        self.write(2 ** 31 - 2, {"since": 1, "want_bytes": 80 * gd.GIB})  # no such process
+        self.write(os.getppid(), {"since": 1, "want_bytes": True})
+        self.write(0, {"want_bytes": 70 * gd.GIB}, name=f"fleet-disk.want-{os.getpid()}.tmp")
+        self.write(0, "not json", name="fleet-disk.want-x")
+        self.assertEqual(gd.queued_disk_want(self.cap), 0)
+        self.assertEqual(gd.queued_disk_want(self.cap / "missing"), 0)
+
+
+class StaleTmpScratchTest(unittest.TestCase):
+    """Top-level /tmp scratch no class owns (Leo, 2026-11-21: "evict stale scratch dirs: /tmp entries older than N h
+    that no live process holds open or has as its cwd"): a stale, unheld tree goes; a fresh one, one a process has
+    as its cwd or holds an open fd in, one whose holders cannot all be read, and a protected name stay."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(os.path.realpath(self.tmp.name))
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.fake_tmp = self.base / "tmp"
+        self.fake_tmp.mkdir()
+        saved = (gd.HOME, gd.DARWIN, gd.ROLE, gd.STALE_TMP_CTIME, gd._STALE_TMP_ENABLED, gd._STALE_HOLDERS,
+                 gd._SUDO_READS, gd.NESTED_KEEP)
+        gd.HOME, gd.DARWIN, gd.ROLE, gd.STALE_TMP_CTIME = self.home, False, "devbox", False
+        gd._STALE_TMP_ENABLED, gd._STALE_HOLDERS, gd._SUDO_READS = True, None, False
+        gd.NESTED_KEEP = self.home / ".nested-keep.json"
+        gd._DISCOVERED.clear()
+
+        def restore() -> None:
+            (gd.HOME, gd.DARWIN, gd.ROLE, gd.STALE_TMP_CTIME, gd._STALE_TMP_ENABLED, gd._STALE_HOLDERS,
+             gd._SUDO_READS, gd.NESTED_KEEP) = saved
+            gd._DISCOVERED.clear()
+        self.addCleanup(restore)
+        self.addCleanup(self.tmp.cleanup)
+        # the holder proof reads only this test process's /proc entry: every other process is out of scope here
+        real = gd.proc_links
+        patcher = mock.patch.object(gd, "proc_links", side_effect=lambda proc="/proc", only=None:
+                                    real(proc, only={os.getpid()}))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def age(tree: Path, hours: float) -> None:
+        t = time.time() - hours * 3600
+        for dirpath, dirnames, filenames in os.walk(tree):
+            for n in dirnames + filenames:
+                os.utime(os.path.join(dirpath, n), (t, t), follow_symlinks=False)
+        os.utime(tree, (t, t))
+
+    def scratch(self, name: str, hours: float = 19.0) -> Path:
+        d = self.fake_tmp / name
+        (d / "deep/er").mkdir(parents=True)
+        (d / "deep/er/blob").write_bytes(b"x" * (2 * 1024 * 1024))
+        self.age(d, hours)
+        return d
+
+    def families(self) -> list[gd.Family]:
+        fams = [f for f in gd.default_families("devbox") if f.id in ("tmp", gd.STALE_TMP_SCRATCH)]
+        return [replace(f, root=self.fake_tmp) for f in fams]
+
+    def survey(self, fams: list[gd.Family]) -> dict[str, gd.Item]:
+        with mock.patch.object(gd, "process_evidence", return_value=(["/nonexistent"], "ps")):
+            return {Path(i.path).name: i for i in gd.survey(fams, 0.5, 0)}
+
+    def apply(self, fams: list[gd.Family], items: list[gd.Item]) -> str:
+        receipt = self.home / ".receipt.jsonl"
+        with contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(gd, "process_evidence", return_value=(["/nonexistent"], "ps")), \
+                mock.patch.object(gd, "command_lines", return_value="ps"):
+            gd.apply(items, {f.id: f for f in fams}, receipt, None, 0.5, all_families=fams)
+        return receipt.read_text() if receipt.exists() else ""
+
+    def test_a_stale_unheld_entry_goes_through_the_deletion_path_with_a_receipt(self) -> None:
+        stale = self.scratch("hq-bootstrap-test-2327741")
+        fams = self.families()
+        self.assertIn(gd.STALE_TMP_SCRATCH, [f.id for f in fams])
+        items = self.survey(fams)
+        item = items["hq-bootstrap-test-2327741"]
+        self.assertEqual((item.family, item.verdict), (gd.STALE_TMP_SCRATCH, "reclaimable"), item.reasons)
+        self.assertEqual(sum(1 for i in items.values() if i.path == str(stale)), 1)  # not judged by "tmp" too
+        receipt = self.apply(fams, list(items.values()))
+        self.assertFalse(stale.exists())
+        rec = [json.loads(line) for line in receipt.splitlines()]
+        self.assertTrue(any(r["family"] == gd.STALE_TMP_SCRATCH and r["path"] == str(stale) for r in rec), rec)
+
+    def test_a_fresh_entry_stays(self) -> None:
+        old_top = self.scratch("tmp.TIZHFrNfa4")
+        os.utime(old_top / "deep/er/blob", (time.time() - 3600,) * 2)  # its top is old, a file below is not
+        young = self.scratch("tmp.s2t7C9arjn", hours=3.0)
+        items = self.survey(self.families())
+        self.assertEqual(items["tmp.TIZHFrNfa4"].family, gd.STALE_TMP_SCRATCH)
+        self.assertEqual(items["tmp.TIZHFrNfa4"].verdict, "recent")
+        self.assertEqual(items["tmp.s2t7C9arjn"].family, "tmp")  # young at its top: the generic family's
+        self.assertTrue(old_top.exists() and young.exists())
+
+    def test_a_just_changed_ctime_keeps_it_whatever_its_mtime(self) -> None:
+        gd.STALE_TMP_CTIME = True
+        d = self.scratch("codex-windows-clippy-repo")  # mtime 19 h back, ctime now (utime itself sets it)
+        self.assertFalse(gd.stale_tmp_claims(d))
+        self.assertGreater(gd.deep_newest_mtime(d, ctime=True), time.time() - 60)
+
+    def test_an_entry_a_process_has_as_its_cwd_stays(self) -> None:
+        held = self.scratch("cwd-held")
+        here = os.getcwd()
+        os.chdir(held / "deep")
+        try:
+            items = self.survey(self.families())
+        finally:
+            os.chdir(here)
+        self.assertEqual(items["cwd-held"].verdict, "in-use")
+        self.assertIn("held by a process (its cwd, root or an open file is inside)", items["cwd-held"].reasons)
+
+    def test_an_entry_a_process_holds_an_open_fd_in_stays_even_when_it_opens_after_the_survey(self) -> None:
+        held = self.scratch("fd-held")
+        fams = self.families()
+        items = self.survey(fams)
+        self.assertEqual(items["fd-held"].verdict, "reclaimable")
+        with open(held / "deep/er/blob", "rb"):  # opened between the survey and the delete: apply re-reads /proc
+            gd._STALE_HOLDERS = None
+            receipt = self.apply(fams, list(items.values()))
+        self.assertTrue(held.exists())
+        self.assertIn("changed:in-use", receipt)
+
+    def test_an_incomplete_holder_proof_holds_it(self) -> None:
+        self.scratch("unprovable")
+        with mock.patch.object(gd, "proc_links", return_value=([], ["1"])):
+            items = self.survey(self.families())
+        self.assertEqual(items["unprovable"].verdict, "in-use")
+        self.assertIn("not proven unheld: 1 processes' open files unreadable", items["unprovable"].reasons)
+
+    def test_without_a_complete_proof_there_is_no_stale_family(self) -> None:
+        gd._STALE_TMP_ENABLED = None
+        with mock.patch.object(gd, "proc_links", return_value=([], ["1"])):
+            self.assertFalse(gd.stale_tmp_enabled())
+        gd._STALE_TMP_ENABLED = None
+        with mock.patch.object(gd, "proc_links", return_value=([], ["1"])), \
+                mock.patch.object(gd, "sudo_reads", return_value=True):
+            self.assertTrue(gd.stale_tmp_enabled())
+
+    def test_protected_names_stay(self) -> None:
+        names = [".X11-unix", "acpmux-peer-scratch-1000-x", f"claude-{os.getuid()}", "systemd-private-abc",
+                 "tmux-1000", "ssh-XXXXabc", "acae-1", "wt-mirror"]
+        for name in names:
+            self.scratch(name)
+        mirrors = self.scratch("layout-root")
+        (mirrors / ".wt-mirrors").mkdir()
+        self.age(mirrors, 19.0)
+        fam = [f for f in self.families() if f.id == gd.STALE_TMP_SCRATCH][0]
+        self.assertEqual(gd.candidates(fam), [])
+        items = self.survey(self.families())
+        self.assertFalse(any(i.family == gd.STALE_TMP_SCRATCH for i in items.values()), items)
+
+    def test_a_nested_checkout_with_unpushed_work_stays(self) -> None:
+        d = self.scratch("mktemp-checkout")
+        repo = d / "deep/repo"
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+        (repo / "f").write_text("work")
+        subprocess.run(["git", "-C", str(repo), "add", "f"], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "unpushed"], check=True, env=env)
+        self.age(d, 19.0)
+        items = self.survey(self.families())
+        self.assertEqual(items["mktemp-checkout"].family, gd.STALE_TMP_SCRATCH)
+        self.assertNotEqual(items["mktemp-checkout"].verdict, "reclaimable", items["mktemp-checkout"].reasons)
+
+    def test_the_real_proc_read_sees_this_process_cwd_and_open_fd(self) -> None:
+        d = self.scratch("real-proc")
+        with open(d / "deep/er/blob", "rb"):
+            links, denied = gd._proc_ns["proc_links"](only={os.getpid()})
+        self.assertEqual(denied, [])
+        self.assertIn(str(d / "deep/er/blob"), links)
+        self.assertIn(os.getcwd(), links)
+
+class DarwinStaleTmpScratchTest(unittest.TestCase):
+    """On a Mac the tmp-stale-scratch holder proof is one bounded lsof listing that must cover every live process a
+    login session started (cmux16, 2026-11-22: 95% full with finished jobs' scratch in /private/tmp, which the
+    family never took because its proof read /proc)."""
+
+    # pid ppid uid ruid stat: launchd, a root daemon and its root child, cmux's shell, a sudo it ran and sudo's
+    # root child, a zombie, another person's session
+    PS = """    1     0     0     0 Ss
+  112     1     0     0 Ss
+  375   112     0     0 S
+  500     1   501   501 S
+  501   500     0   501 S
+  502   501     0     0 S
+  503   500   501   501 Z
+  600     1   502   502 S
+"""
+
+    def setUp(self) -> None:
+        saved = (gd.DARWIN, gd._STALE_TMP_ENABLED, gd._STALE_HOLDERS, gd.STALE_TMP_CTIME, dict(gd.POLICY))
+
+        def restore() -> None:
+            gd.DARWIN, gd._STALE_TMP_ENABLED, gd._STALE_HOLDERS, gd.STALE_TMP_CTIME = saved[:4]
+            gd.POLICY.clear()
+            gd.POLICY.update(saved[4])
+        self.addCleanup(restore)
+        gd.DARWIN, gd._STALE_TMP_ENABLED, gd._STALE_HOLDERS = True, None, None
+
+    def lsof(self, pids: list[int], paths: dict[int, list[str]] | None = None) -> str:
+        out = []
+        for pid in pids:
+            out += [f"p{pid}", "cbash", *(f"n{p}" for p in (paths or {}).get(pid, ["/"]))]
+        return "\n".join(out) + "\n"
+
+    def run_proof(self, lsof_out: str, lsof_code: int = 0, after: str | None = None,
+                  alive: bool = True) -> tuple[list[str], int]:
+        ps = [(0, self.PS), (0, self.PS if after is None else after)]  # ps before and after the listing
+        with mock.patch.object(gd, "_owned_query", side_effect=ps), \
+                mock.patch.object(gd, "_owned_query_split", return_value=(lsof_code, lsof_out, "")), \
+                mock.patch.object(gd, "pid_alive", return_value=alive):
+            return gd.darwin_holder_links()
+
+    def test_the_session_processes_are_the_ones_a_login_account_started(self) -> None:
+        pids = gd.darwin_session_pids(gd.darwin_processes(self.PS))
+        self.assertEqual(pids, {500, 501, 502, 600})  # not launchd, its daemons or a zombie; sudo's child is in
+
+    def test_a_listing_that_covers_every_session_process_proves_it(self) -> None:
+        paths, unread = self.run_proof(self.lsof([500, 501, 502, 600], {500: ["/private/tmp/held/x"]}))
+        self.assertEqual(unread, 0)
+        self.assertIn("/private/tmp/held/x", paths)
+
+    def test_a_session_process_lsof_could_not_read_holds_everything(self) -> None:
+        _, unread = self.run_proof(self.lsof([500, 600]), lsof_code=1)  # sudo (501) and its root child unread
+        self.assertEqual(unread, 2)
+
+    def test_a_process_that_exited_or_turned_zombie_during_the_listing_was_not_missed(self) -> None:
+        after = self.PS.replace("  502   501     0     0 S", "  502   501     0     0 Z").replace(
+            "  501   500     0   501 S\n", "")
+        _, unread = self.run_proof(self.lsof([500, 600]), after=after)
+        self.assertEqual(unread, 0)
+        _, unread = self.run_proof(self.lsof([500, 600]), alive=False)
+        self.assertEqual(unread, 0)
+
+    def test_a_failed_or_empty_listing_is_incomplete(self) -> None:
+        self.assertEqual(self.run_proof(self.lsof([500, 501, 502, 600]), lsof_code=2), ([], 1))
+        self.assertEqual(self.run_proof(""), ([], 1))
+
+    def test_the_family_exists_on_a_mac_only_when_the_proof_is_complete(self) -> None:
+        with mock.patch.object(gd, "darwin_holder_links", return_value=(["/"], 0)):
+            self.assertTrue(gd.stale_tmp_enabled())
+        gd._STALE_TMP_ENABLED, gd._STALE_HOLDERS = None, None
+        with mock.patch.object(gd, "darwin_holder_links", return_value=(["/"], 3)):
+            self.assertFalse(gd.stale_tmp_enabled())
+            self.assertEqual(gd.stale_scratch_held(Path("/private/tmp/x")),
+                             "not proven unheld: 3 processes' open files unreadable")
+
+    def test_a_path_lsof_lists_holds_its_top_level_entry(self) -> None:
+        with mock.patch.object(gd, "darwin_holder_links", return_value=(["/private/tmp/held/deep/f"], 0)):
+            self.assertIn("held by a process", gd.stale_scratch_held(Path("/private/tmp/held")))
+            self.assertEqual(gd.stale_scratch_held(Path("/private/tmp/free")), "")
+
+    def test_the_window_is_6_h_on_a_mac_and_12_h_on_linux(self) -> None:
+        self.assertEqual(gd.stale_tmp_hours(), 6.0)
+        gd.DARWIN = False
+        self.assertEqual(gd.stale_tmp_hours(), 12.0)
+        gd.DARWIN = True
+        gd.POLICY["stale_tmp_scratch_hours_macos"] = 0
+        self.assertFalse(gd.stale_tmp_enabled())
+
+    def test_an_mtime_stamped_past_its_ctime_counts_as_its_ctime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "typing-bench"
+            (d / "app").mkdir(parents=True)
+            f = d / "app/cmux DEV"
+            f.write_bytes(b"x")
+            ahead = time.time() + 8 * 3600
+            os.utime(f, (ahead, ahead))
+            newest = gd.deep_newest_mtime(d, ctime=True)
+            self.assertLessEqual(newest, time.time() + 1)  # its ctime (the utime just now), not 8 h from now
+            self.assertGreaterEqual(newest, time.time() - 60)  # and a real change (that utime) still counts
+            self.assertGreaterEqual(gd.deep_newest_mtime(d), ahead - 1)  # mtime alone still counts it
+
+
+class CensusSudoTest(unittest.TestCase):
+    """The census measures a directory it cannot read with `sudo -n du` where sudo needs no password, so the
+    accounting gap is real (Leo, 2026-11-21: "make it count the unreadable dirs with sudo"); without sudo it keeps
+    du's lower bound as "unreadable", as before."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(os.path.realpath(self.tmp.name)) / "vol"
+        self.root.mkdir()
+        self.state = Path(self.tmp.name) / "census.json"
+        saved = (gd.DARWIN, gd.CENSUS_STATE, gd._SUDO_READS)
+        gd.DARWIN, gd.CENSUS_STATE = False, self.state
+        locked = self.root / "locked"
+        (locked / "inner").mkdir(parents=True)
+        (locked / "inner/blob").write_bytes(os.urandom(64 * 1024))
+        (self.root / "open").mkdir()
+        os.chmod(locked, 0)
+        self.locked = locked
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(lambda: os.chmod(locked, 0o755))
+        self.addCleanup(lambda: (setattr(gd, "DARWIN", saved[0]), setattr(gd, "CENSUS_STATE", saved[1]),
+                                 setattr(gd, "_SUDO_READS", saved[2])))
+
+    def run_census(self) -> dict:
+        return gd.census_pass([self.root], set(), None, now=50.0, path=self.state)
+
+    def test_sudo_measures_an_unreadable_dir_as_measured_not_gap(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root reads everything")
+        gd._SUDO_READS = True
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout=f"123456\t{argv[-1]}\n", stderr="")
+        with mock.patch.object(gd.subprocess, "run", side_effect=fake_run):
+            state = self.run_census()
+        row = state["rows"][str(self.locked)]
+        self.assertEqual(row, [123456, "unclassified", True])
+        self.assertIn(str(self.locked), state["sudo_measured"])
+        argv = calls[-1]
+        self.assertEqual(argv[:2], ["sudo", "-n"])
+        self.assertIn("timeout", argv)
+        self.assertEqual(argv[-4:], ["-xs", "-B1", "--", str(self.locked)], argv)
+
+    def test_without_sudo_the_old_lower_bound_stays(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root reads everything")
+        gd._SUDO_READS = False
+        state = self.run_census()
+        row = state["rows"][str(self.locked)]
+        self.assertEqual(row[1:], ["unreadable", False])
+        self.assertNotIn("sudo_measured", state)
+
+    def test_a_refused_sudo_keeps_the_lower_bound_and_a_later_remeasure_fills_it(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root reads everything")
+        gd._SUDO_READS = False
+        state = self.run_census()
+        self.assertTrue(state["complete"])
+        gd._SUDO_READS = True
+        self.assertTrue(gd.census_sudo_pending({**state, "sudo_tried": []}))
+        state["sudo_tried"] = []
+        with mock.patch.object(gd.subprocess, "run", side_effect=lambda argv, **kw: subprocess.CompletedProcess(
+                argv, 0, stdout=f"4096\t{argv[-1]}\n", stderr="")):
+            self.assertEqual(gd.census_sudo_remeasure(state, path=self.state), 1)
+        self.assertEqual(state["rows"][str(self.locked)], [4096, "unclassified", True])
+        self.assertFalse(gd.census_sudo_pending(state))
+        with mock.patch.object(gd.subprocess, "run", side_effect=lambda argv, **kw: subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr="sudo: a password is required")):
+            self.assertIsNone(gd._census_sudo_du(self.locked, 5))
+
+
+
+class CargoStaleArtifactsTest(unittest.TestCase):
+    """cargo-stale-artifacts: stale units inside a live Cargo target go, the newest per crate stem, open files,
+    build/ and the top-level binaries stay (an agent lane VM, 2026-11-22: a live worktree's target/debug at 137 GiB)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.receipt = self.root / "receipts.jsonl"
+        wt = self.root / ".wt/checkouts/cmux/lane--live/cmux-tui"
+        (wt / "src").mkdir(parents=True)
+        self.target = wt / "target"
+        self.debug = self.target / "debug"
+        for d in ("deps", "incremental", "build/foo-0123456789abcdef/out", ".fingerprint"):
+            (self.debug / d).mkdir(parents=True)
+        (self.target / "CACHEDIR.TAG").write_text(
+            "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n")
+        (self.debug / ".cargo-lock").write_text("")
+        self.files: dict[str, Path] = {}
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def put(self, rel: str, hours: float, data: bytes = b"x" * 8192) -> Path:
+        p = self.debug / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.name.startswith("s-") or rel.startswith("incremental/") and rel.count("/") == 1:
+            p.mkdir(exist_ok=True)
+            (p / "query-cache.bin").write_bytes(data)
+            when = time.time() - hours * 3600
+            os.utime(p / "query-cache.bin", (when, when))
+            os.utime(p, (when, when))
+        else:
+            p.write_bytes(data)
+            when = time.time() - hours * 3600
+            os.utime(p, (when, when))
+        return p
+
+    def sweep(self, apply: bool = True, **kw):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return gd.sweep_cargo_targets(self.receipt, [self.root / ".wt/checkouts"], apply=apply,
+                                          stale_hours=6.0, **kw)
+
+    def fixture(self) -> dict[str, Path]:
+        f = {}
+        # four test binaries of acpmux: the three past the window go, the newest (2h, "recent" below) stays
+        f["old_bin"] = self.put("deps/acpmux-1111111111111111", 30)
+        f["old_bin_d"] = self.put("deps/acpmux-1111111111111111.d", 30)
+        f["mid_bin"] = self.put("deps/acpmux-2222222222222222", 10)
+        f["new_bin"] = self.put("deps/acpmux-3333333333333333", 8)
+        # acpmux's library: one unit, old, but the newest of its stem (lib), so it stays
+        f["lib_rlib"] = self.put("deps/libacpmux-4444444444444444.rlib", 40)
+        f["lib_rmeta"] = self.put("deps/libacpmux-4444444444444444.rmeta", 40)
+        f["lib_d"] = self.put("deps/acpmux-4444444444444444.d", 40)
+        # a stale library unit of serde beside a newer one: the old one goes whole
+        f["serde_old"] = self.put("deps/libserde-5555555555555555.rlib", 20)
+        f["serde_old_meta"] = self.put("deps/libserde-5555555555555555.rmeta", 20)
+        f["serde_new"] = self.put("deps/libserde-6666666666666666.rlib", 1)
+        # the newest acpmux test binary
+        f["recent"] = self.put("deps/acpmux-7777777777777777", 2)
+        # incremental: two old crate dirs of acpmux, the newest stays
+        f["inc_old"] = self.put("incremental/acpmux-1abcdefgh2ij", 30)
+        f["inc_new"] = self.put("incremental/acpmux-3klmnopqr4st", 20)
+        # never touched: build/, the top-level binary, .fingerprint, a name no pattern matches
+        f["build"] = self.put("build/foo-0123456789abcdef/out/gen.rs", 99)
+        f["top"] = self.put("acpmux", 99)
+        f["fingerprint"] = self.put(".fingerprint/acpmux-1111111111111111", 99)
+        f["odd"] = self.put("deps/notes.txt", 99)
+        return f
+
+    def test_stale_units_go_and_the_newest_per_stem_stays(self) -> None:
+        f = self.fixture()
+        res = self.sweep()
+        gone = {n for n, p in f.items() if not p.exists()}
+        self.assertEqual(gone, {"old_bin", "old_bin_d", "mid_bin", "new_bin", "serde_old", "serde_old_meta",
+                                "inc_old"})
+        self.assertEqual((res["targets"], res["units"]), (1, 5))
+        self.assertGreater(res["bytes"], 0)
+        self.assertEqual(list(res["by_target"]), [os.fspath(self.target)])
+        rec = json.loads(self.receipt.read_text().splitlines()[-1])
+        self.assertEqual((rec["family"], rec["outcome"], rec["items"]), (gd.CARGO_STALE_FAMILY, "reclaimed", 5))
+
+    def test_a_used_within_the_window_unit_stays_beside_a_newer_one(self) -> None:
+        f = self.fixture()
+        self.put("deps/acpmux-8888888888888888", 1)  # newest now; "recent" (2h) is inside the 6h window
+        self.sweep()
+        self.assertTrue(f["recent"].exists())
+        self.assertFalse(f["new_bin"].exists())
+
+    def test_a_dry_run_counts_and_removes_nothing(self) -> None:
+        f = self.fixture()
+        res = self.sweep(apply=False)
+        self.assertEqual(res["units"], 5)
+        self.assertTrue(all(p.exists() for p in f.values()))
+        self.assertFalse(self.receipt.exists())
+
+    def test_a_recent_atime_keeps_an_old_unit(self) -> None:
+        f = self.fixture()
+        old = time.time() - 30 * 3600
+        os.utime(f["old_bin"], (time.time(), old))  # read just now (a test run), written long ago
+        self.sweep()
+        self.assertTrue(f["old_bin"].exists())
+        self.assertTrue(f["old_bin_d"].exists(), "a unit goes whole or not at all")
+        self.assertFalse(f["mid_bin"].exists())
+
+    def test_an_open_file_keeps_its_unit(self) -> None:
+        f = self.fixture()
+        with f["mid_bin"].open("rb"):
+            res = self.sweep()
+            self.assertTrue(f["mid_bin"].exists())
+        self.assertEqual(res["kept"].get("open in a process"), 1)
+        self.assertFalse(f["old_bin"].exists())
+
+    def test_a_cargo_build_holding_the_lock_keeps_the_profile(self) -> None:
+        f = self.fixture()
+        with (self.debug / ".cargo-lock").open("r+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            pid = os.fork()
+            if pid == 0:  # another process's flock, as cargo's would be
+                try:
+                    res = gd.sweep_cargo_targets(self.receipt, [self.root / ".wt/checkouts"], stale_hours=6.0)
+                    os._exit(0 if res["units"] == 0 else 1)
+                except BaseException:
+                    os._exit(2)
+            _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        self.assertTrue(all(p.exists() for p in f.values()))
+
+    def test_targets_are_found_through_wt_checkouts_and_links_are_not_followed(self) -> None:
+        elsewhere = self.root / "elsewhere/target"
+        elsewhere.mkdir(parents=True)
+        (elsewhere / "CACHEDIR.TAG").write_text("# This file is a cache directory tag created by cargo.\n")
+        (self.root / ".wt/checkouts/cmux/lane--live/link").symlink_to(elsewhere.parent)
+        found = gd.find_cargo_targets([self.root / ".wt/checkouts"])
+        self.assertEqual(found, [self.target])
+
+    def test_the_hq_workers_untagged_shared_target_is_found_and_trimmed(self) -> None:
+        # the hq worker's CARGO_TARGET_DIR, cache/cmux-tui-target/src-<hash>, is made before cargo runs, so it has no
+        # CACHEDIR.TAG; 2026-11-27 its release/incremental held 26 GiB on a gui-light carrier under its disk floor
+        cache = self.root / "fleet-cache"
+        rel = cache / "cmux-tui-target/src-681de312a68b64a3/release"
+        for d in ("deps", "incremental"):
+            (rel / d).mkdir(parents=True)
+        (rel / ".cargo-lock").write_text("")
+        old, new = rel / "incremental/acpmux-0fjl8gce3js7d", rel / "incremental/acpmux-24cir4ig20wvn"
+        for unit, hours in ((old, 3), (new, 0.1)):
+            unit.mkdir()
+            (unit / "query-cache.bin").write_bytes(b"x" * 8192)
+            when = time.time() - hours * 3600
+            os.utime(unit / "query-cache.bin", (when, when))
+            os.utime(unit, (when, when))
+        no_lock = cache / "not-a-target/release/deps"  # a release/deps with no cargo lock is no target
+        no_lock.mkdir(parents=True)
+        self.assertEqual(gd.find_cargo_targets([cache]), [rel.parent])
+        self.assertIn("/Users/Shared/cmux-build-fleet/cache", gd.POLICY_DEFAULTS["cargo_stale_roots"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            gd.sweep_cargo_targets(self.receipt, [cache], stale_hours=6.0)
+        self.assertTrue(old.exists(), "3 h unused is inside cargo_stale_hours")
+        with contextlib.redirect_stdout(io.StringIO()):
+            gd.sweep_cargo_targets(self.receipt, [cache], stale_hours=gd.POLICY_DEFAULTS["pressure_cargo_stale_hours"])
+        self.assertFalse(old.exists(), "a pressure pass trims what sat unused past its shorter window")
+        self.assertTrue(new.exists(), "the newest unit of the crate stem stays")
+
+    def fixture_in(self, cache: Path) -> dict[str, Path]:
+        rel = cache / "cmux/debug"
+        for d in ("deps", "incremental"):
+            (rel / d).mkdir(parents=True)
+        (rel / ".cargo-lock").write_text("")
+        old, new = rel / "incremental/acpmux-0fjl8gce3js7d", rel / "incremental/acpmux-24cir4ig20wvn"
+        for unit, hours in ((old, 2), (new, 0.001)):  # 2 h: inside cargo_stale_hours, past the cap's 1 h step
+            unit.mkdir()
+            (unit / "query-cache.bin").write_bytes(b"x" * 8192)
+            when = time.time() - hours * 3600
+            os.utime(unit / "query-cache.bin", (when, when))
+            os.utime(unit, (when, when))
+        return {"old": old, "new": new}
+
+    def test_cap_trims_a_root_over_its_size_oldest_first_and_stops_under_90_percent(self) -> None:
+        cache = self.root / "cache/cargo-target"
+        f = self.fixture_in(cache)
+        sizes = iter([100 * gd.GIB])  # measured once; later bytes come from what the sweeps removed
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = gd.enforce_cargo_target_cap(self.receipt, [cache], cap_gib=50, size=lambda p: next(sizes))
+        (root, rec), = res["roots"].items()
+        self.assertEqual(root, os.fspath(cache))
+        self.assertEqual(rec["before"], 100 * gd.GIB)
+        self.assertGreater(res["units"], 0, "units older than the shortest window go")
+        self.assertFalse(f["old"].exists())
+        self.assertTrue(f["new"].exists(), "the newest unit of a crate stem stays whatever the cap says")
+        self.assertIn(gd.CARGO_CAP_FAMILY, self.receipt.read_text())
+
+    def test_cap_leaves_a_root_under_it_and_report_mode_removes_nothing(self) -> None:
+        cache = self.root / "cache/cargo-target"
+        f = self.fixture_in(cache)
+        under = gd.enforce_cargo_target_cap(self.receipt, [cache], cap_gib=50, size=lambda p: 10 * gd.GIB)
+        self.assertEqual((under["roots"], under["units"]), ({}, 0))
+        over = gd.enforce_cargo_target_cap(self.receipt, [cache], cap_gib=50, apply=False,
+                                           size=lambda p: 99 * gd.GIB)
+        self.assertEqual(over["units"], 0)
+        self.assertTrue(f["old"].exists())
+        self.assertEqual(gd.enforce_cargo_target_cap(self.receipt, [cache], cap_gib=0, size=lambda p: 10**15)["roots"], {})
+
+    def test_cap_default_names_the_shared_target(self) -> None:
+        self.assertIn("~/.cache/cargo-target", gd.POLICY_DEFAULTS["cargo_cap_roots"])
+        self.assertGreater(gd.POLICY_DEFAULTS["cargo_cap_gib"], 0)
+
+    def test_policy_roots_reach_lane_worktrees(self) -> None:
+        self.assertIn("~/.wt/checkouts", gd.POLICY_DEFAULTS["cargo_stale_roots"])
+        self.assertIn(self.root / ".wt/checkouts", gd.cargo_stale_roots(self.root))
+        self.assertEqual(gd.POLICY_DEFAULTS["cargo_stale_hours"], 6.0)
+
+    def test_zero_hours_turns_it_off(self) -> None:
+        f = self.fixture()
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = gd.sweep_cargo_targets(self.receipt, [self.root / ".wt/checkouts"], stale_hours=0)
+        self.assertEqual(res["units"], 0)
+        self.assertTrue(all(p.exists() for p in f.values()))
+class PressureHeldBytesTest(unittest.TestCase):
+    """Leo, 2026-11-22: "5 Mac minis that stopped taking work because their disks are low. find the useful solutions to
+    prevent these" / "fleet's own cleanup tools, which never delete VMs or protected folders. this is not good enough.
+    it's the fleet. they dont have anything protected." cmux17 and cmux23 read 0 bytes reclaimable at 1.4 GiB free
+    while the live worker's cmux-tui-target, each root's newest seed and two unused simulator runtimes held ~57 GiB."""
+
+    PINNED = ("PRESSURE_WORKER_BUILD_OUTPUT", "PRESSURE_NEWEST_SEED", "PRESSURE_SIM_RUNTIMES")
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(os.path.realpath(self.tmp.name))
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        # a test that ran main() may leave them set: each test here turns on only the rule it reads
+        for name in self.PINNED:
+            stack.enter_context(mock.patch.object(gd, name, False))
+        stack.enter_context(mock.patch.object(gd, "process_evidence", return_value=([], "")))
+        stack.enter_context(mock.patch.object(gd, "command_lines", return_value=""))
+        stack.enter_context(mock.patch.object(gd, "BUILD_CACHES_UNWINDOWED", False))
+        stack.enter_context(mock.patch.object(gd, "FLEET_ROOT", self.root / "shared-fleet"))
+        gd._DISCOVERED.clear()
+        self.addCleanup(gd._DISCOVERED.clear)
+
+    def age(self, path: Path, hours: float) -> Path:
+        t = time.time() - hours * 3600
+        for p in sorted(path.rglob("*"), reverse=True):
+            os.utime(p, (t, t), follow_symlinks=False)
+        os.utime(path, (t, t))
+        return path
+
+    def cargo_target(self, path: Path, hours: float = 2.0) -> Path:
+        (path / "debug/.fingerprint").mkdir(parents=True)
+        (path / "debug/cmux-tui").write_bytes(b"\0" * 1024 * 1024)
+        (path / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n"
+                                           "# This file is a cache directory tag created by cargo.\n")
+        return self.age(path, hours)
+
+    def verdicts(self, fams: list) -> dict[tuple[str, str], gd.Item]:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return {(i.family, Path(i.path).name): i for i in gd.survey(fams, 1.0, 0)}  # a pressure pass's window
+
+    def receipt(self) -> Path:
+        return self.root / "receipt.jsonl"
+
+    def test_the_live_workers_cargo_target_is_build_output_under_pressure(self) -> None:
+        cache = self.root / "cache"
+        target = self.cargo_target(cache / "cmux-tui-target")
+        self.cargo_target(cache / "linked-target")
+        (cache / "workspaces" / "k" / "src" / ".git").mkdir(parents=True)  # the worker's clone: not build output
+        self.age(cache / "workspaces", 2.0)
+        (cache / "tagless").mkdir()  # a directory with no cargo marker
+        (cache / "tagless" / "debug").mkdir()
+        self.age(cache / "tagless", 2.0)
+        (cache / "with-git").mkdir()
+        self.cargo_target(cache / "with-git" / "t")
+        (cache / "with-git" / ".git").mkdir()
+        self.age(cache / "with-git", 2.0)
+        hq = gd.hq_cache_family(cache)
+        artifacts = gd.Family("fleet-artifacts", cache, True, "rebuild", depth=1, files=True,
+                              reference_root=self.root, platform="macos")
+        with mock.patch.object(gd, "owner_retired", return_value=False), \
+                mock.patch.object(gd, "family_git_state", return_value="unchecked"):
+            off = self.verdicts([hq, artifacts])
+            self.assertEqual(off[(hq.id, "cmux-tui-target")].verdict, "report-only", "the worker is loaded")
+            self.assertEqual(off[("fleet-artifacts", "cmux-tui-target")].verdict, "unchecked")
+            with mock.patch.object(gd, "PRESSURE_WORKER_BUILD_OUTPUT", True):
+                on = self.verdicts([hq, artifacts])
+                for fid in (hq.id, "fleet-artifacts"):
+                    item = on[(fid, "cmux-tui-target")]
+                    self.assertEqual(item.verdict, "reclaimable", (fid, item.reasons))
+                    self.assertIn(gd.WORKER_BUILD_OUTPUT_REASON, item.reasons)
+                self.assertEqual(on[(hq.id, "workspaces")].verdict, "report-only", "a clone stays the worker's")
+                self.assertEqual(on[(hq.id, "tagless")].verdict, "report-only", "only cargo's own marker counts")
+                self.assertEqual(on[(hq.id, "with-git")].verdict, "report-only", "version control of its own")
+                # a running cargo names its target dir, an open file holds it: both still keep it
+                with mock.patch.object(gd, "process_evidence",
+                                       return_value=([], f"rustc --out-dir {target}/debug/deps\n")):
+                    self.assertEqual(self.verdicts([hq])[(hq.id, "cmux-tui-target")].verdict, "in-use")
+                with mock.patch.object(gd, "process_evidence",
+                                       return_value=([os.fspath(target / "debug/cmux-tui")], "")):
+                    self.assertEqual(self.verdicts([hq])[(hq.id, "cmux-tui-target")].verdict, "in-use")
+                items = [on[(hq.id, "cmux-tui-target")]]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    gd.apply(items, {hq.id: hq}, self.receipt(), None, 1.0, all_families=[hq])
+            self.assertFalse(target.exists(), "apply's own recheck lets it go too")
+            self.assertTrue((cache / "workspaces" / "k" / "src" / ".git").is_dir())
+            rec = [json.loads(line) for line in self.receipt().read_text().splitlines()]
+            self.assertEqual([r["outcome"] for r in rec], ["reclaimed"])
+            self.assertIn(gd.WORKER_BUILD_OUTPUT_REASON, rec[0]["reasons"])
+
+    def test_the_workers_per_source_targets_dir_is_build_output_under_pressure(self) -> None:
+        # the hq worker's layout: cache/cmux-tui-target/src-<hash> is the CARGO_TARGET_DIR, with .rustc_info.json and
+        # no CACHEDIR.TAG; cmux21 and cmux17 (2026-11-27) read 0.0G reclaimable under their disk floor with 8.5 GiB there
+        cache = self.root / "cache"
+        per_source = cache / "cmux-tui-target"
+        src = per_source / "src-681de312a68b64a3"
+        (src / "release/deps").mkdir(parents=True)
+        (src / "release/deps/libx.rlib").write_bytes(b"\0" * 1024 * 1024)
+        (src / ".rustc_info.json").write_text("{}")
+        (src / ".source").write_text("x")
+        self.age(per_source, 2.0)
+        mixed = cache / "mixed"  # a target beside something that is none: not build output
+        (mixed / "src-a").mkdir(parents=True)
+        (mixed / "src-a" / ".rustc_info.json").write_text("{}")
+        (mixed / "notes").mkdir()
+        self.age(mixed, 2.0)
+        (cache / "empty").mkdir()
+        self.age(cache / "empty", 2.0)
+        hq = gd.hq_cache_family(cache)
+        artifacts = gd.Family("fleet-artifacts", cache, True, "rebuild", depth=1, files=True,
+                              reference_root=self.root, platform="macos")
+        self.assertTrue(gd.worker_cargo_target(per_source))
+        self.assertFalse(gd.worker_cargo_target(mixed))
+        self.assertFalse(gd.worker_cargo_target(cache / "empty"))
+        self.assertFalse(gd.worker_cargo_target(cache), "one level of nesting only")
+        with mock.patch.object(gd, "owner_retired", return_value=False), \
+                mock.patch.object(gd, "family_git_state", return_value="unchecked"):
+            self.assertEqual(self.verdicts([hq])[(hq.id, "cmux-tui-target")].verdict, "report-only")
+            with mock.patch.object(gd, "PRESSURE_WORKER_BUILD_OUTPUT", True):
+                on = self.verdicts([hq, artifacts])
+                for fid in (hq.id, "fleet-artifacts"):
+                    self.assertEqual(on[(fid, "cmux-tui-target")].verdict, "reclaimable", fid)
+                self.assertEqual(on[(hq.id, "mixed")].verdict, "report-only")
+                with mock.patch.object(gd, "process_evidence",
+                                       return_value=([], f"cargo build --target-dir {src}\n")):
+                    self.assertEqual(self.verdicts([hq])[(hq.id, "cmux-tui-target")].verdict, "in-use",
+                                     "a live build in one source's target keeps the whole item")
+
+    def test_the_newest_seed_goes_under_pressure_only_when_nothing_holds_it(self) -> None:
+        seeds = self.root / "ci" / "seeds"
+        old = make(seeds / "seed-old", age_hours=60)
+        newest = make(seeds / "seed-new", age_hours=30)
+        fam = gd.Family("cmux-seeds", seeds, True, "fetch", build_output=True, platform="macos")
+        off = self.verdicts([fam])
+        self.assertEqual(off[(fam.id, "seed-old")].verdict, "reclaimable")
+        self.assertEqual(off[(fam.id, "seed-new")].verdict, "kept")
+        self.assertIn("its root's newest current seed", off[(fam.id, "seed-new")].reasons)
+        with mock.patch.object(gd, "PRESSURE_NEWEST_SEED", True):
+            on = self.verdicts([fam])
+            self.assertEqual(on[(fam.id, "seed-new")].verdict, "reclaimable", on[(fam.id, "seed-new")].reasons)
+            self.assertIn(gd.PRESSURE_NEWEST_SEED_REASON, on[(fam.id, "seed-new")].reasons)
+            self.assertNotIn(gd.PRESSURE_NEWEST_SEED_REASON, on[(fam.id, "seed-old")].reasons)
+            with mock.patch.object(gd, "process_evidence", return_value=([os.fspath(newest / "blob")], "")):
+                self.assertEqual(self.verdicts([fam])[(fam.id, "seed-new")].verdict, "in-use", "a job adopting it")
+            with contextlib.redirect_stdout(io.StringIO()):
+                gd.apply([on[(fam.id, "seed-new")]], {fam.id: fam}, self.receipt(), None, 1.0, all_families=[fam])
+        self.assertFalse(newest.exists())
+        self.assertTrue(old.exists())
+
+    def runner(self, state: Path, n: int, labels: list[str]) -> None:
+        rdir = self.root / "runners" / f"r{n}"
+        rdir.mkdir(parents=True, exist_ok=True)
+        (rdir / ".runner").write_text("{}")
+        receipt = state / f"instance-{n}" / "receipt.json"
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text(json.dumps({"mode": "install", "runnerDir": str(rdir),
+                                       "registration": {"labels": ["self-hosted", "glaeda-mini", *labels]}}))
+
+    def test_a_simulator_job_host_is_read_from_enrolled_runner_labels(self) -> None:
+        state = self.root / "state"
+        self.assertIsNone(gd.sim_job_host(state), "no runner enrolled: unknown, nothing goes")
+        self.runner(state, 1, ["glaeda-std-xcode-26.6"])
+        self.assertIs(gd.sim_job_host(state), False)
+        self.runner(state, 2, [gd.IOS_SIM_RUNNER_LABEL])
+        self.assertIs(gd.sim_job_host(state), True)
+        shutil.rmtree(state / "instance-2")
+        (state / "instance-0").mkdir()
+        (state / "instance-0" / "receipt.json").write_text("{not json")
+        self.assertIsNone(gd.sim_job_host(state), "an unreadable receipt: unknown")
+
+    def test_the_glaeda_runner_label_for_simulators_is_the_installers(self) -> None:
+        spec = importlib.util.spec_from_file_location("glaeda_fleet_labels", ROOT / "scripts" / "glaeda_fleet_labels.py")
+        labels = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(labels)
+        self.assertEqual(gd.IOS_SIM_RUNNER_LABEL, labels.IOS_SIM_LABEL)
+
+    def test_unrouted_simulator_runtimes_go_even_their_platforms_newest(self) -> None:
+        now = time.time()
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 30 * 86400))
+        new = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60))
+
+        def rt(version, used, deletable=True):
+            return {"runtimeIdentifier": f"ios-{version}", "platformIdentifier": "iphonesimulator",
+                    "version": version, "deletable": deletable, "lastUsedAt": used, "sizeBytes": 16 * gd.GIB}
+        runtimes = {"A": rt("26.5", old), "B": rt("26.2", old), "C": rt("26.1", new), "E": rt("17.0", old, False)}
+        devices = {"devices": {"ios-26.2": [{"state": "Shutdown"}]}}
+        routed = {i.path: i.verdict for i in gd.runtime_items(runtimes, devices, now)}
+        self.assertEqual(routed, {"A": "kept", "B": "kept", "C": "recent", "E": "kept"})
+        items = {i.path: i for i in gd.runtime_items(runtimes, devices, now, unrouted=True)}
+        self.assertEqual({p: i.verdict for p, i in items.items()},
+                         {"A": "reclaimable", "B": "reclaimable", "C": "recent", "E": "kept"})
+        self.assertIn(gd.UNROUTED_RUNTIME_REASON, items["A"].reasons)
+        devices["devices"]["ios-26.2"][0]["state"] = "Booted"
+        self.assertNotIn("reclaimable", {i.verdict for i in gd.runtime_items(runtimes, devices, now, unrouted=True)})
+
+    def test_apply_runtimes_asks_again_and_stops_at_the_target(self) -> None:
+        item = lambda p: gd.Item("simulator-runtimes", p, 16 * gd.GIB, 700.0, "reclaimable", [], platform="macos")
+        items = [item("A"), item("B")]
+        ran = []
+
+        def run(argv, **kw):
+            ran.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        short = iter([True, False])
+        with mock.patch.object(gd, "simulator_runtimes", side_effect=lambda unrouted=False: items if unrouted else []), \
+                mock.patch.object(gd, "sim_job_host", return_value=False), \
+                mock.patch.object(gd.subprocess, "run", side_effect=run), contextlib.redirect_stdout(io.StringIO()):
+            released = gd.apply_runtimes(items, self.receipt(), unrouted=True, below_target=lambda: next(short))
+        self.assertEqual((ran, released), (["A"], 16 * gd.GIB), "the target was met after the first")
+        self.assertEqual(json.loads(self.receipt().read_text().splitlines()[0])["sweep"], "pressure")
+        ran.clear()
+        with mock.patch.object(gd, "simulator_runtimes", side_effect=lambda unrouted=False: items if unrouted else []), \
+                mock.patch.object(gd, "sim_job_host", return_value=None), \
+                mock.patch.object(gd.subprocess, "run", side_effect=run), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gd.apply_runtimes(items, self.receipt(), unrouted=True), 0)
+        self.assertEqual(ran, [], "a mini that may take a simulator job now keeps them")
+
+    def test_main_turns_each_rule_on_only_for_an_unreserved_fleet_mini_under_pressure(self) -> None:
+        dd = make(self.root / "dd" / "x", age_hours=0.01)
+        fam = gd.Family("xcode-derived-data", dd.parent, True, "rebuild")
+        seen: list[tuple[bool, bool, bool]] = []
+        survey = gd.survey
+
+        def watch(*args, **kwargs):
+            seen.append((gd.PRESSURE_WORKER_BUILD_OUTPUT, gd.PRESSURE_NEWEST_SEED, gd.PRESSURE_SIM_RUNTIMES))
+            return survey(*args, **kwargs)
+
+        def run(args: list[str], free_gib: float, policy: dict) -> tuple[bool, bool, bool] | None:
+            seen.clear()
+            with mock.patch.object(gd, "default_families", return_value=[fam]), \
+                    mock.patch.object(gd, "free_bytes", return_value=(int(free_gib * gd.GIB), 228 * gd.GIB)), \
+                    mock.patch.object(gd, "EVICT_LOCK", self.root / "evict.lock"), \
+                    mock.patch.object(gd, "HEALTH_SUMMARY", self.root / "summary.json"), \
+                    mock.patch.object(gd, "IDLE_STAMP", self.root / "idle.last"), \
+                    mock.patch.object(gd, "simulator_runtimes", return_value=[]), \
+                    mock.patch.object(gd, "survey", side_effect=watch), mock.patch.dict(gd.POLICY, policy), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                gd.main(args)
+            return seen[0] if seen else None
+
+        base = ["--pressure", "--no-snapshot", "--top", "0", "--min-mib", "0", "--low", "10", "--target", "20",
+                "--receipt", os.fspath(self.receipt())]
+        darwin = gd.DARWIN
+        self.assertEqual(run(base, 1.4, {}), (True, True, darwin))
+        self.assertEqual(run(base, 1.4, {"pressure_worker_build_output": False, "pressure_newest_seed": False,
+                                         "pressure_sim_runtimes": False}), (False, False, False))
+        self.assertEqual(run(base, 1.4, {"pressure_newest_seed": False}), (True, False, darwin))
+        self.assertEqual(run([*base, "--role", "devbox"], 1.4, {}), (False, False, False))
+        self.assertIn(run([*base, "--idle"], 100, {}), (None, (False, False, False)), "no pressure: an idle sweep")
+        for name in self.PINNED:
+            self.assertFalse(getattr(gd, name), "main leaves them off after its run")
+
+    def test_policy_keys_default_on_and_a_host_turns_each_off(self) -> None:
+        for key in ("pressure_worker_build_output", "pressure_newest_seed", "pressure_sim_runtimes"):
+            self.assertIs(gd.POLICY_DEFAULTS[key], True)
+            path = self.root / f"{key}.json"
+            path.write_text(json.dumps({key: False}))
+            self.assertIs(gd.disk_policy(path)[key], False)
+
+
+class RunnerAccountsTest(unittest.TestCase):
+    """RUNNER_ACCOUNTS: a pool or dedicated runner account's home is counted and reclaimed by a pass run as it."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.users = self.root / "Users"
+        self.users.mkdir()
+        saved = {k: getattr(gd, k) for k in ("DARWIN", "_RUNNER_ACCOUNTS_ENABLED", "RUNNER_ACCOUNT_MODE",
+                                             "USERS_ROOT", "RUNNER_HYGIENE_DAEMONS", "RUNNER_ACCOUNTS_STATE",
+                                             "HOME")}
+        self.addCleanup(lambda: [setattr(gd, k, v) for k, v in saved.items()])
+        gd.DARWIN, gd._RUNNER_ACCOUNTS_ENABLED, gd.RUNNER_ACCOUNT_MODE = True, True, False
+        gd.USERS_ROOT = self.users
+        gd.RUNNER_HYGIENE_DAEMONS = self.root / "LaunchDaemons"
+        gd.RUNNER_HYGIENE_DAEMONS.mkdir()
+        gd.RUNNER_ACCOUNTS_STATE = self.root / "state" / "runner-accounts.json"
+        gd.HOME = self.users / "fleet"
+        gd.HOME.mkdir()
+
+    def entry(self, name: str, uid: int, home: Path | None = None, gid: int = 20) -> pwd.struct_passwd:
+        home = self.users / name if home is None else home
+        home.mkdir(parents=True, exist_ok=True)
+        return pwd.struct_passwd((name, "*", uid, gid, "", os.fspath(home), "/bin/zsh"))
+
+    def test_candidates_are_other_non_admin_login_accounts_without_their_own_hygiene_job(self) -> None:
+        pool = self.entry("cmux-pr-runner", 502)
+        own = self.entry("fleet", 501)
+        admin = self.entry("ops", 503)
+        hygiene = self.entry("person", 504)
+        (gd.RUNNER_HYGIENE_DAEMONS / f"{gd.RUNNER_HYGIENE_LABEL}.504.plist").write_text("")
+        daemon = self.entry("_svc", 300)
+        shared = self.entry("shared", 505, self.users / "Shared")
+        elsewhere = self.entry("away", 506, self.root / "var" / "away")
+        with mock.patch.object(gd, "_account_is_admin", side_effect=lambda e: e.pw_name == "ops"):
+            got = gd.runner_account_candidates([pool, own, admin, hygiene, daemon, shared, elsewhere], own_uid=501)
+        self.assertEqual([e.pw_name for e in got], ["cmux-pr-runner"])
+
+    def test_no_candidates_off_macos_by_policy_or_inside_a_runner_account_pass(self) -> None:
+        pool = self.entry("cmux-pr-runner", 502)
+        with mock.patch.object(gd, "_account_is_admin", return_value=False):
+            self.assertEqual(len(gd.runner_account_candidates([pool], own_uid=501)), 1)
+            gd.RUNNER_ACCOUNT_MODE = True
+            self.assertEqual(gd.runner_account_candidates([pool], own_uid=501), [])
+            gd.RUNNER_ACCOUNT_MODE, gd.DARWIN = False, False
+            self.assertEqual(gd.runner_account_candidates([pool], own_uid=501), [])
+            gd.DARWIN = True
+            with mock.patch.dict(gd.POLICY, {"runner_accounts": False}):
+                self.assertEqual(gd.runner_account_candidates([pool], own_uid=501), [])
+
+    def test_argv_keeps_the_mode_and_drops_this_runs_own_outputs(self) -> None:
+        got = gd.runner_account_argv(["--dead", "--apply", "--json", "--receipt", "/tmp/r.json",
+                                      "--root-override=/x", "--runner-caches", "--top", "0"])
+        self.assertEqual(got, ["--runner-account", "--dead", "--apply", "--top", "0"])
+
+    def test_sudo_refused_is_named_not_reached(self) -> None:
+        pool = self.entry("cmux-pr-runner", 502)
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 1, b"", b"sudo: a password is required\n"))
+        with mock.patch.object(gd, "runner_account_root_copy", return_value=None):
+            row = gd.run_runner_account(pool, ["--pressure", "--apply"], run=run)
+        self.assertEqual(row["state"], "not reached")
+        self.assertIn("password", row["why"])
+        self.assertEqual(run.call_count, 1)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:6], [gd.SUDO, "-n", "-u", "cmux-pr-runner", "-H", "/bin/sh"])
+
+    def test_pass_runs_as_the_account_and_its_summary_is_counted(self) -> None:
+        pool = self.entry("cmux-pr-runner", 502)
+        line = gd.RUNNER_ACCOUNT_LINE + json.dumps({"state": "ran", "reclaimed_bytes": 40 * gd.GIB,
+                                                     "home_bytes": 150 * gd.GIB, "runners": 2})
+        calls = []
+
+        def run(argv, **kw):
+            calls.append((argv, kw))
+            if argv[5] == "/bin/sh":
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            return subprocess.CompletedProcess(argv, 0, f"progress\n{line}\n".encode(), b"")
+        with mock.patch.object(gd, "runner_account_candidates", return_value=[pool]), \
+                mock.patch.object(gd, "runner_account_root_copy", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            rows = gd.delegate_runner_accounts(["--dead", "--apply"], run=run)
+        self.assertEqual(rows[0]["state"], "ran")
+        self.assertEqual(rows[0]["reclaimed_bytes"], 40 * gd.GIB)
+        self.assertIn("runner account cmux-pr-runner: ran: reclaimed", out.getvalue())
+        install, pass_ = calls
+        self.assertEqual(install[1]["input"], Path(gd.__file__).read_bytes())
+        self.assertEqual(pass_[0][:5], [gd.SUDO, "-n", "-u", "cmux-pr-runner", "-H"])
+        self.assertIn("--runner-account", pass_[0])
+        self.assertEqual(pass_[0][-2:], ["--dead", "--apply"])
+        self.assertEqual(pass_[1]["timeout"], gd.RUNNER_ACCOUNT_TIMEOUT_S)
+        state = json.loads(gd.RUNNER_ACCOUNTS_STATE.read_text())
+        self.assertEqual(state[pool.pw_dir]["bytes"], 150 * gd.GIB)
+
+    def test_a_root_owned_copy_runs_as_exactly_the_sudoers_command_with_no_install(self) -> None:
+        # /etc/sudoers.d/glaeda-runner-account-disk names only this argv (glaeda-runner-account-disk-root)
+        pool = self.entry("cmuxci-gui-01", 5101)
+        line = gd.RUNNER_ACCOUNT_LINE + json.dumps({"state": "ran", "reclaimed_bytes": 3 * gd.GIB})
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, f"{line}\n".encode(), b""))
+        copy = Path("/usr/local/libexec/glaeda/glaeda-disk")
+        row = gd.run_runner_account(pool, ["--pressure", "--apply"], run=run, root_copy=copy)
+        self.assertEqual(row["state"], "ran")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], [gd.SUDO, "-n", "-u", "cmuxci-gui-01", "-H", "/usr/bin/python3",
+                                                 "-I", os.fspath(copy), "--runner-account", "--pressure", "--apply"])
+
+    def test_only_a_root_owned_unwritable_copy_counts(self) -> None:
+        mine = self.root / "glaeda-disk"
+        mine.write_text("")
+        self.assertIsNone(gd.runner_account_root_copy(mine), "this account owns it: not the root step's copy")
+        self.assertIsNone(gd.runner_account_root_copy(self.root / "absent"))
+        if os.path.exists("/usr/bin/true"):  # a root-owned, 755 file on any Mac or Linux host
+            self.assertEqual(gd.runner_account_root_copy(Path("/usr/bin/true")), Path("/usr/bin/true"))
+
+    def test_a_pass_past_its_bound_is_a_timeout_row(self) -> None:
+        pool = self.entry("cmux-pr-runner", 502)
+
+        def run(argv, **kw):
+            if argv[5] == "/bin/sh":
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        with mock.patch.object(gd, "runner_account_root_copy", return_value=None):
+            row = gd.run_runner_account(pool, ["--apply"], run=run)
+        self.assertEqual(row["state"], "timeout")
+
+    def test_a_home_without_enrolled_runners_deletes_nothing(self) -> None:
+        with mock.patch.object(gd, "enrolled_runners", return_value=[]), \
+                mock.patch.object(gd, "_logged_main") as logged, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(gd.runner_account_main(["--runner-account", "--dead", "--apply"]), 0)
+        logged.assert_not_called()
+        self.assertIn('"not a runner account"', out.getvalue())
+
+    def test_a_runner_account_pass_runs_the_full_pass_and_reports_its_home(self) -> None:
+        def logged(args):
+            gd.RUN.clear()
+            gd.RUN["released"] = 5 * gd.GIB
+            self.assertEqual(args, ["--dead", "--apply"])
+            self.assertTrue(gd.RUNNER_ACCOUNT_MODE)
+            return 0
+        with mock.patch.object(gd, "enrolled_runners", return_value=[gd.HOME / "actions-runner"]), \
+                mock.patch.object(gd, "_logged_main", side_effect=logged), \
+                mock.patch.object(gd, "du_bytes", return_value=90 * gd.GIB), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(gd.runner_account_main(["--runner-account", "--dead", "--apply"]), 0)
+        summary = json.loads(out.getvalue().splitlines()[-1][len(gd.RUNNER_ACCOUNT_LINE):])
+        self.assertEqual((summary["state"], summary["reclaimed_bytes"], summary["home_bytes"]),
+                         ("ran", 5 * gd.GIB, 90 * gd.GIB))
+
+    def test_a_hook_pass_never_delegates(self) -> None:
+        with mock.patch.object(gd, "_main_impl", side_effect=lambda a: gd.RUN.update(apply=True) or 0), \
+                mock.patch.object(gd, "delegate_runner_accounts", return_value=[]) as delegate, \
+                mock.patch.object(gd, "write_run_line"), mock.patch.object(gd, "release_hook_pass"), \
+                mock.patch.object(gd, "release_full_disk_reserve", return_value=0), \
+                mock.patch.object(gd, "refill_full_disk_reserve"), \
+                mock.patch.object(gd, "launch_background_census"):
+            with mock.patch.dict(os.environ, {gd.HOOK_PASS_ENV: "1"}):
+                gd._logged_main(["--pressure", "--apply"])
+            delegate.assert_not_called()
+            with mock.patch.dict(os.environ, {gd.HOOK_PASS_ENV: ""}):
+                gd._logged_main(["--pressure", "--apply", "--need", "20"])
+                delegate.assert_not_called()
+                gd._logged_main(["--pressure", "--apply"])
+            delegate.assert_called_once_with(["--pressure", "--apply"])
+
+    def test_accounting_counts_a_runner_account_home_its_pass_sized(self) -> None:
+        pool = self.entry("cmux-pr-runner", 502)
+        dev = Path(pool.pw_dir).stat().st_dev
+        fs = gd.Fs(dev, str(self.root), 2 * gd.GIB, 200 * gd.GIB, 3 * gd.GIB, 4 * gd.GIB)
+        saved = gd.ACCOUNTING
+        gd.ACCOUNTING = self.root / "accounting.json"
+        gd._ACCOUNTING_MEM.clear()
+        gd._ACCOUNTING_COVERAGE_MEM.clear()
+        self.addCleanup(lambda: (setattr(gd, "ACCOUNTING", saved), gd._ACCOUNTING_MEM.clear(),
+                                  gd._ACCOUNTING_COVERAGE_MEM.clear()))
+
+        def account(now):
+            with mock.patch.object(gd, "fixed_measurement_roots", return_value=[]), \
+                    mock.patch.object(gd, "accounting_coverage", return_value=[]), \
+                    mock.patch.object(gd, "census_for", return_value=None), \
+                    mock.patch.object(gd, "root_census_for", return_value=None), \
+                    mock.patch.object(gd, "apfs_sibling_volumes", return_value=None), \
+                    mock.patch.object(gd, "sim_runtime_row", return_value=None), \
+                    mock.patch.object(gd, "apfs_container_capacity", return_value=None), \
+                    mock.patch.object(gd.time, "time", return_value=now):
+                gd._ACCOUNTING_MEM.clear()
+                gd._ACCOUNTING_COVERAGE_MEM.clear()
+                return gd.filesystem_accounting([fs], [])[0]
+        now = time.time()
+        before = account(now)
+        gd.save_runner_account_sizes([{"account": "cmux-pr-runner", "home": pool.pw_dir,
+                                       "home_bytes": 150 * gd.GIB}], now=now)
+        after = account(now)
+        self.assertEqual(after["measured"] - before["measured"], 150 * gd.GIB)
+        self.assertEqual(before["accounting_gap"] - after["accounting_gap"], 150 * gd.GIB)
+        scope = [row for row in after["coverage"] if row["scope"] == gd.RUNNER_ACCOUNT_SCOPE]
+        self.assertEqual(scope[0]["children"][0]["account"], "cmux-pr-runner")
+        stale = account(now + gd.RUNNER_ACCOUNT_SIZE_MAX_AGE_S + 1)
+        self.assertEqual(stale["measured"], before["measured"])
+
+
+
+class UndeclaredGrowthTest(unittest.TestCase):
+    """The checker (declared-disk-persistence design section 3): used - base - registered caches - job volumes."""
+
+    G = gd.GIB
+
+    def check(self, rows, *, used, volumes=None, gap=0, base=0, caches=(), sizes=None, alarm=5):
+        return gd.undeclared_growth(used * self.G, [(Path(p), n * self.G, "keep") for p, n in rows], volumes,
+                                    gap * self.G, "apfs invisible", base * self.G, [(c, Path(r)) for c, r in caches],
+                                    lambda root: None if sizes is None else sizes.get(str(root)), alarm * self.G)
+
+    def test_used_less_base_caches_and_job_volumes_is_undeclared(self):
+        got = self.check([("/Users/Shared/dd", 50), ("/opt/junk", 20), ("/private/var/folders", 7)], used=200,
+                         volumes=[{"name": "cmux-job-1", "bytes": 3 * self.G}, {"name": "Preboot", "bytes": self.G}],
+                         base=120, caches=[("derived-data", "/Users/Shared/dd")])
+        self.assertEqual(got["declared"], 50 * self.G)
+        self.assertEqual(got["job_volumes"], 3 * self.G)
+        self.assertEqual(got["job_volume_count"], 1)
+        self.assertEqual(got["undeclared"], 27 * self.G)
+        self.assertTrue(got["alarm"])
+        self.assertEqual([t["path"] for t in got["top"]], ["/opt/junk", "/private/var/folders"])
+
+    def test_never_below_zero_and_quiet_under_the_threshold(self):
+        got = self.check([("/opt/a", 1)], used=100, base=120)
+        self.assertEqual(got["undeclared"], 0)
+        self.assertFalse(got["alarm"])
+        self.assertFalse(self.check([], used=124, base=120)["alarm"])
+
+    def test_a_cache_inside_a_wider_row_is_sized_and_taken_out_of_that_row(self):
+        got = self.check([("/Users/Shared", 90)], used=90, caches=[("derived-data", "/Users/Shared/dd")],
+                         sizes={"/Users/Shared/dd": 60 * self.G})
+        self.assertEqual(got["caches"], {"derived-data": 60 * self.G})
+        self.assertEqual(got["top"], [{"path": "/Users/Shared", "bytes": 30 * self.G, "owner": gd.census_owner("/Users/Shared")}])
+
+    def test_an_unsizable_cache_is_named_not_silently_zero(self):
+        got = self.check([("/Users/Shared", 10)], used=10, caches=[("derived-data", "/Users/Shared/dd")])
+        self.assertEqual(got["unsized_caches"], ["derived-data"])
+
+    def test_unattributed_gap_is_a_top_row_and_other_homes_are_redacted(self):
+        got = self.check([("/Users/someone-else/big", 8)], used=20, gap=12)
+        self.assertEqual(got["top"][0]["path"], "(no directory: apfs invisible)")
+        self.assertEqual(got["top"][1]["path"], "private-user-data")
+
+    def test_findings_only_past_the_alarm_and_name_the_fix(self):
+        quiet = {"mount": "/", "undeclared": self.check([], used=1)}
+        loud = {"mount": "/", "undeclared": self.check([("/opt/junk", 20)], used=20)}
+        self.assertEqual(gd.undeclared_findings([quiet, {"mount": "/x", "undeclared": {"error": "nope"}}]), [])
+        [finding] = gd.undeclared_findings([quiet, loud])
+        self.assertEqual((finding["id"], finding["severity"], finding["path"]), ("undeclared_growth", "warn", "/opt/junk"))
+        self.assertIn("20.0 GiB undeclared growth on /", finding["evidence"])
+        self.assertIn("disk-registry.toml", finding["evidence"])
+
+    def test_reads_the_shipped_registry_beside_itself(self):
+        with mock.patch.dict(os.environ, {gd.CHECKER_ENV: "1", "GLAEDA_DISK_REGISTRY_FILE":
+                                          os.fspath(ROOT / "config" / "disk-registry.toml")}), \
+                mock.patch.dict(gd._DISK_REGISTRY_MEM, clear=True):
+            got = gd.undeclared_for_volume(300 * self.G, [(Path("/opt/junk"), 10 * self.G, "keep")], None, 0, "x")
+        self.assertEqual(got["base"], 120 * self.G)
+        self.assertEqual(got["alarm_bytes"], 5 * self.G)
+        self.assertEqual(got["undeclared"], 180 * self.G)
+        with mock.patch.dict(os.environ, {gd.CHECKER_ENV: "0"}):
+            self.assertIsNone(gd.undeclared_for_volume(1, [], None, 0, "x"))
+
+    def test_a_broken_registry_shows_as_an_error_not_zero_growth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "r.toml"
+            bad.write_text('schema = "glaeda-disk-registry/v1"\n[checker]\nnope = 1\n')
+            with mock.patch.dict(os.environ, {gd.CHECKER_ENV: "1", "GLAEDA_DISK_REGISTRY_FILE": os.fspath(bad)}), \
+                    mock.patch.dict(gd._DISK_REGISTRY_MEM, clear=True):
+                got = gd.undeclared_for_volume(1, [], None, 0, "x")
+        self.assertIn("registry not loaded", got["error"])
+
+
+class CmuxStandsDownTest(unittest.TestCase):
+    """cmuxterm-hq docs/design/glaeda-into-cmux.md move 2: `glaeda-disk --role devbox` skips the build caches cmux's
+    worktree care cleans (manaflow-ai/cmux#50468) when cmux's `worktrees.cleanBuildCaches` is on, and says so."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        for name, value in (("HOME", self.home), ("ROLE", "devbox"), ("process_evidence", lambda: ([], ""))):
+            patcher = mock.patch.object(gd, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        env = mock.patch.dict(os.environ, {"CMUX_NEXT_CONFIG_FILE": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        self.dd = self.home / "Library/Developer/Xcode/DerivedData"
+        make(self.dd / "proj-abc", mib=2)
+
+    def settings(self, text: str, name: str = "cmux-next.json") -> Path:
+        path = self.home / ".config/cmux" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def verdicts(self) -> dict[str, tuple[str, list[str]]]:
+        fams = [gd.Family("xcode-derived-data", self.dd, True, "rebuilds", build_output=True)]
+        return {Path(i.path).name: (i.verdict, i.reasons) for i in gd.survey(fams, 24, 1 << 20)}
+
+    def test_derived_data_stays_for_cmux_only_with_the_setting_on(self) -> None:
+        self.assertEqual(self.verdicts()["proj-abc"][0], "reclaimable")  # no settings file: glaeda acts
+        self.settings('{"worktrees": {"cleanBuildCaches": false}}')
+        self.assertEqual(self.verdicts()["proj-abc"][0], "reclaimable")
+        self.settings('{"worktrees": {"cleanBuildCaches": true}}')
+        verdict, reasons = self.verdicts()["proj-abc"]
+        self.assertEqual(verdict, "kept")
+        self.assertIn(gd.CMUX_OWNED_REASON, reasons)
+        with mock.patch.object(gd, "ROLE", "fleet-mini"):  # a fleet host is glaeda's whatever the setting
+            self.assertEqual(self.verdicts()["proj-abc"][0], "reclaimable")
+
+    def test_the_setting_reads_as_cmux_reads_it(self) -> None:
+        self.assertFalse(gd.cmux_build_caches_on())
+        self.settings('// c\n{"worktrees.cleanBuildCaches": true, /* flat key */ "x": "a//b,}",}', "cmux.json")
+        self.assertTrue(gd.cmux_build_caches_on())  # classic file before the app's first launch copies it
+        self.settings('﻿{"worktrees": {"cleanBuildCaches": false,},}')
+        self.assertFalse(gd.cmux_build_caches_on())  # cmux-next.json wins over classic
+        self.settings('{"worktrees": {"cleanBuildCaches": tru')
+        self.assertFalse(gd.cmux_build_caches_on())  # unreadable: off, as cmux keeps its caches then
+        self.settings('{"worktrees": {"cleanBuildCaches": "true"}}')
+        self.assertFalse(gd.cmux_build_caches_on())
+        other = self.home / "elsewhere.json"
+        other.write_text('{"worktrees": {"cleanBuildCaches": true}}')
+        with mock.patch.dict(os.environ, {"CMUX_NEXT_CONFIG_FILE": "~/elsewhere.json"}):
+            self.assertTrue(gd.cmux_build_caches_on())  # the override alone
+        with mock.patch.dict(os.environ, {"CMUX_NEXT_CONFIG_FILE": os.fspath(self.home / "none.json")}):
+            self.assertFalse(gd.cmux_build_caches_on())
+
+    def test_only_cmux_cache_roots_and_what_is_inside_them(self) -> None:
+        for rel in gd.CMUX_OWNED_CACHE_ROOTS:
+            self.assertTrue(gd.cmux_owned_cache(self.home / rel), rel)
+            self.assertTrue(gd.cmux_owned_cache(self.home / rel / "child"), rel)
+        for rel in (".npm", ".bun", "Library/Caches", "Library/Caches/org.swift.swiftpm-other", ".cache/go-build",
+                    "Library/Developer/Xcode"):
+            self.assertFalse(gd.cmux_owned_cache(self.home / rel), rel)
+
+    def test_the_report_says_cmux_acts(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gd.report([], [], 0, 24)
+        self.assertNotIn("cmux acts here", out.getvalue())
+        self.settings('{"worktrees": {"cleanBuildCaches": true}}')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gd.report([], [], 0, 24)
+        self.assertIn("cmux acts here (worktrees.cleanBuildCaches on)", out.getvalue())
+        self.assertIn("~/Library/Developer/Xcode/DerivedData", out.getvalue())
+
+
+class DeadMountTests(unittest.TestCase):
+    def test_wt_cargo_targets_skips_enotconn_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "r"
+            for name in ("dead", "ok"):
+                (root / "cmux" / name / ".git").mkdir(parents=True)
+            real = os.stat
+            dead = os.fspath(root / "cmux" / "dead")
+
+            def fake(path, *a, **k):
+                if os.fspath(path).startswith(dead):
+                    raise OSError(errno.ENOTCONN, "Transport endpoint is not connected", os.fspath(path))
+                return real(path, *a, **k)
+
+            with mock.patch("os.stat", fake):
+                self.assertEqual(gd.wt_cargo_targets(root), [])
+            self.assertTrue(any(p.endswith("dead") or "/dead/" in p for p in gd.DEAD_MOUNTS))
+
+    def test_an_eio_on_stat_is_skipped_and_counted_in_the_run_line(self):
+        """A failing drive (EIO from stat, cmux-lawrence's X10 Pro 2026-11-27) is skipped like a dead mount, and the
+        run line counts it, so a dying disk is a number a reader sees, not a crash or a line on stderr."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = os.fspath(Path(tmp) / "bad")
+            real = os.stat
+
+            def fake(path, *a, **k):
+                if os.fspath(path).startswith(bad):
+                    raise OSError(errno.EIO, "Input/output error", os.fspath(path))
+                return real(path, *a, **k)
+
+            self.addCleanup(gd.DEAD_MOUNTS.clear)
+            gd.DEAD_MOUNTS.clear()
+            with mock.patch("os.stat", fake):
+                self.assertFalse(Path(bad).is_dir())
+                self.assertFalse(Path(bad, "x").exists())
+            self.assertEqual(len(gd.DEAD_MOUNTS), 2)
+            log = Path(tmp) / "runs.jsonl"
+            with mock.patch.object(gd, "RUN_LOG", log), mock.patch.object(gd, "_home_free", return_value=None):
+                gd.write_run_line(time.time(), None)
+            row = json.loads(log.read_text().splitlines()[-1])
+            self.assertEqual(row["unreadable_entries"], 2)
+            self.assertIn(bad, row["unreadable_examples"])
+
+    def test_other_errors_still_raise(self):
+        with mock.patch("os.stat", side_effect=OSError(errno.EACCES, "denied")):
+            with self.assertRaises(OSError):
+                Path("/x").is_dir()
+
+
+class GhrunIdleRunnerTest(unittest.TestCase):
+    """Another account's runner directories (GHRUN_FAMILY): read and deleted with sudo -n, confined, never when live."""
+
+    ROOT = Path("/home/ghrun")
+
+    def setUp(self) -> None:
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.receipt = self.base / "receipt.jsonl"
+        self.calls: list[list[str]] = []
+        self.listing = ["/home/ghrun/r1/_work/cmux", "/home/ghrun/r1/_work/_tool", "/home/ghrun/r2/_work/cmux",
+                        "/home/ghrun/.cache/go-build"]
+        self.changed: set[str] = set()
+        self.realpaths: dict[str, str] = {}
+        self.sudo_ok = True
+        self.cmds = "/home/ghrun/r2/bin/Runner.Listener run --startuptype service\n"
+        # the root proof: what processes hold, each runner's .service and systemd's answer for it
+        self.holders = ["/", "/home/ghrun/r2/bin/Runner.Listener", "/home/ghrun/r2", "/dev/null"]
+        self.denied = 0
+        self.services = {"/home/ghrun/r1": "actions.runner.org.lane-r1.service",
+                         "/home/ghrun/r2": "actions.runner.org.lane-r2.service"}
+        self.states = {"actions.runner.org.lane-r1.service": "inactive",
+                       "actions.runner.org.lane-r2.service": "active"}
+
+    def fake_units(self, units: list[str]) -> dict[str, str]:
+        self.calls.append(["systemctl", "is-active", "--", *units])
+        return {u: self.states[u] for u in units if u in self.states}
+
+    def fake_sudo(self, args: list[str], timeout: float = 0) -> tuple[int, str]:
+        self.calls.append(list(args))
+        if not self.sudo_ok:
+            return -1, "sudo -n is not available here"
+        if args[:3] == ["python3", "-I", "-c"]:
+            self.assertEqual(args[3], gd.GHRUN_PROOF_SRC)
+            runners = json.loads(args[4])
+            return 0, json.dumps({"paths": self.holders, "denied": self.denied,
+                                  "units": {r: self.services.get(r, "") for r in runners}}) + "\n"
+        if args[0] == "find" and "-prune" in args:
+            return 0, "\n".join(self.listing + ["/home/ghrun/r1/_work/../../x", "/home/ghrun/r1/_diag/y"]) + "\n"
+        if args[0] == "find":
+            return 0, next((p + "/f\n" for p in self.changed if args[1] == p), "")
+        if args[0] == "du":
+            return 0, f"1048576\t{args[-1]}\n"
+        if args[0] == "realpath":
+            return 0, self.realpaths.get(args[-1], args[-1]) + "\n"
+        if args[0] == "rm":
+            return 0, ""
+        return 1, "unexpected"
+
+    def run_in(self, fn, *args, **kw):
+        with mock.patch.object(gd, "ghrun_sudo", self.fake_sudo), \
+                mock.patch.object(gd, "ghrun_unit_states", self.fake_units), \
+                mock.patch.object(gd, "process_evidence", lambda: ([], self.cmds)):
+            return fn(*args, **kw)
+
+    def items(self) -> dict[str, "gd.Item"]:
+        return {i.path: i for i in self.run_in(gd.ghrun_items, self.ROOT)}
+
+    def removed(self) -> list[str]:
+        return [c[-1] for c in self.calls if c[0] == "rm"]
+
+    def test_target_confinement(self) -> None:
+        ok = gd.ghrun_target_ok
+        for good in ("/home/ghrun/r1/_work/cmux", "/home/ghrun/o2/work/cmuxterm-hq", "/home/ghrun/r1/_work/_tool",
+                     "/home/ghrun/.cache/go-build"):
+            self.assertTrue(ok(good, self.ROOT), good)
+        for bad in ("/home/ghrun", "/home/ghrun/r1", "/home/ghrun/r1/_work", "/home/ghrun/r1/_diag/x",
+                    "/home/ghrun/r1/bin/x", "/home/ghrun/r1/.runner", "/home/ghrun/r1/_work/_actions",
+                    "/home/ghrun/r1/_work/_temp", "/home/ghrun/r1/work/_tool", "/home/ghrun/r1/_work/../bin",
+                    "/home/ghrun/r1/_work/cmux/../../bin", "/home/ghrun/../etc", "/home/ghrun/.cache/go-build/x",
+                    "/home/ghrun/.cache", "/home/ghrun/r1/_work/.git", "/home/ghrun/r1/_work/cmux/sub",
+                    "home/ghrun/r1/_work/cmux", "/home/other/r1/_work/cmux", "/home/ghrun//r1/_work/cmux", ""):
+            self.assertFalse(ok(bad, self.ROOT), bad)
+
+    def test_items_judge_each_runner_and_the_go_cache(self) -> None:
+        items = self.items()
+        self.assertEqual(set(items), set(self.listing))  # the `..` and _diag lines never become items
+        self.assertEqual(items["/home/ghrun/r1/_work/cmux"].verdict, "reclaimable")
+        self.assertEqual(items["/home/ghrun/r1/_work/_tool"].verdict, "reclaimable")
+        self.assertEqual(items["/home/ghrun/r2/_work/cmux"].verdict, "in-use")  # its Listener runs
+        self.assertEqual(items["/home/ghrun/.cache/go-build"].verdict, "reclaimable")  # no Worker anywhere
+
+    def test_a_live_worker_keeps_its_runner_and_the_go_cache(self) -> None:
+        self.cmds += "/home/ghrun/o3/bin/Runner.Worker spawnclient 1 2\n"
+        items = self.items()
+        self.assertEqual(items["/home/ghrun/.cache/go-build"].verdict, "in-use")
+        self.assertEqual(items["/home/ghrun/r1/_work/cmux"].verdict, "reclaimable")  # another runner's Worker only
+        self.cmds += "/home/ghrun/r1/bin/Runner.Worker spawnclient 1 2\n"
+        self.assertEqual(self.items()["/home/ghrun/r1/_work/cmux"].verdict, "in-use")
+
+    def test_recent_change_keeps_an_item(self) -> None:
+        self.changed.add("/home/ghrun/r1/_work/cmux")
+        self.assertEqual(self.items()["/home/ghrun/r1/_work/cmux"].verdict, "recent")
+
+    def test_no_sudo_reports_blocked_and_deletes_nothing(self) -> None:
+        self.sudo_ok = False
+        (item,) = self.run_in(gd.ghrun_items, self.ROOT)
+        self.assertEqual((item.verdict, item.path), ("unchecked", "/home/ghrun"))
+        self.assertIn("blocked", item.reasons[0])
+        self.assertEqual(self.run_in(gd.apply_ghrun, self.receipt, root=self.ROOT), 0)
+        self.assertEqual(self.removed(), [])
+
+    def test_apply_deletes_only_reclaimable_and_logs_each_path(self) -> None:
+        released = self.run_in(gd.apply_ghrun, self.receipt, root=self.ROOT)
+        self.assertEqual(sorted(self.removed()), sorted(["/home/ghrun/r1/_work/cmux", "/home/ghrun/r1/_work/_tool",
+                                                         "/home/ghrun/.cache/go-build"]))
+        self.assertTrue(all(c[:4] == ["rm", "-rf", "--one-file-system", "--"] for c in self.calls if c[0] == "rm"))
+        self.assertEqual(released, 3 * 1048576)
+        logged = [json.loads(line) for line in self.receipt.read_text().splitlines()]
+        self.assertEqual({r["path"] for r in logged}, set(self.removed()))
+        self.assertTrue(all(r["outcome"] == "reclaimed" and r["bytes"] == 1048576 for r in logged))
+
+    def test_a_symlink_escape_is_refused(self) -> None:
+        self.realpaths["/home/ghrun/r1/_work/cmux"] = "/home/ghrun/r1/bin"  # _work/cmux is a link to bin
+        why = self.run_in(gd.ghrun_remove, "/home/ghrun/r1/_work/cmux", self.ROOT)
+        self.assertIn("refusing", why)
+        self.assertEqual(self.removed(), [])
+        self.realpaths["/home/ghrun/r1/_work/_tool"] = "/etc"
+        self.assertIn("refusing", self.run_in(gd.ghrun_remove, "/home/ghrun/r1/_work/_tool", self.ROOT))
+        self.assertIn("refusing", self.run_in(gd.ghrun_remove, "/home/ghrun/r1/_work/../bin", self.ROOT))
+        self.assertEqual(self.removed(), [])
+
+    def test_liveness_is_rechecked_just_before_deleting(self) -> None:
+        self.run_in(gd.ghrun_items, self.ROOT)  # judged reclaimable ...
+        self.cmds += "/home/ghrun/r1/bin/Runner.Worker spawnclient 1 2\n"  # ... then a job starts
+        self.assertEqual(self.run_in(gd.ghrun_remove, "/home/ghrun/r1/_work/cmux", self.ROOT), "a runner is live now")
+        self.assertEqual(self.removed(), [])
+
+    def test_an_open_file_below_an_item_keeps_it(self) -> None:
+        # a process of the runner account with a file open in r1's checkout: no Runner.* command line names it
+        self.holders.append("/home/ghrun/r1/_work/cmux/target/debug/.cargo-lock")
+        items = self.items()
+        self.assertEqual(items["/home/ghrun/r1/_work/cmux"].verdict, "in-use")
+        self.assertIn("holds", items["/home/ghrun/r1/_work/cmux"].reasons[0])
+        self.assertEqual(items["/home/ghrun/r1/_work/_tool"].verdict, "reclaimable", "a sibling item is not held")
+        self.holders.append("/home/ghrun/.cache/go-build/ab/abcd-d (deleted)")
+        self.assertEqual(self.items()["/home/ghrun/.cache/go-build"].verdict, "in-use")
+        self.holders.append("/home/ghrun/r1/_work/cmuxterm-hq")  # a prefix of another name is not below it
+        self.assertEqual(self.items()["/home/ghrun/r1/_work/_tool"].verdict, "reclaimable")
+
+    def test_a_runner_whose_service_is_not_stopped_keeps_its_items(self) -> None:
+        for state in ("active", "activating", "reloading", "deactivating"):
+            self.states["actions.runner.org.lane-r1.service"] = state
+            item = self.items()["/home/ghrun/r1/_work/cmux"]
+            self.assertEqual(item.verdict, "in-use", state)
+            self.assertIn(f"is {state}", item.reasons[0])
+        self.states["actions.runner.org.lane-r1.service"] = "failed"
+        self.assertEqual(self.items()["/home/ghrun/r1/_work/cmux"].verdict, "reclaimable")
+        del self.states["actions.runner.org.lane-r1.service"]  # systemd did not answer for it
+        self.assertEqual(self.items()["/home/ghrun/r1/_work/cmux"].verdict, "in-use")
+        self.services["/home/ghrun/r1"] = "../../etc/passwd"  # not a unit name: never handed to systemctl
+        self.assertEqual(self.items()["/home/ghrun/r1/_work/cmux"].verdict, "in-use")
+        self.assertFalse(any("../../etc/passwd" in c for c in self.calls if c[0] == "systemctl"))
+        del self.services["/home/ghrun/r1"]  # no unit installed: the process check alone decides
+        self.assertEqual(self.items()["/home/ghrun/r1/_work/cmux"].verdict, "reclaimable")
+
+    def test_an_unreadable_proc_entry_keeps_everything(self) -> None:
+        self.denied = 1
+        self.assertTrue(all(i.verdict == "unchecked" for i in self.items().values()))
+        self.assertEqual(self.run_in(gd.apply_ghrun, self.receipt, root=self.ROOT), 0)
+        self.assertEqual(self.removed(), [])
+
+    def test_the_root_proof_is_taken_again_just_before_deleting(self) -> None:
+        self.run_in(gd.ghrun_items, self.ROOT)  # judged reclaimable ...
+        self.holders.append("/home/ghrun/r1/_work/cmux")  # ... then a job's shell cds into it
+        self.assertIn("holds", self.run_in(gd.ghrun_remove, "/home/ghrun/r1/_work/cmux", self.ROOT))
+        self.holders.pop()
+        self.states["actions.runner.org.lane-r1.service"] = "activating"  # ... or the gate starts r1
+        self.assertIn("activating", self.run_in(gd.ghrun_remove, "/home/ghrun/r1/_work/cmux", self.ROOT))
+        self.assertEqual(self.removed(), [])
+
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "the proof reads Linux /proc")
+    def test_the_proof_reads_proc_and_service_files(self) -> None:
+        base = self.base / "runner"
+        base.mkdir()
+        (base / ".service").write_text("x.service\n")
+        out = subprocess.run([sys.executable, "-I", "-c", gd.GHRUN_PROOF_SRC,
+                              json.dumps([os.fspath(base), os.fspath(self.base / "none")])],
+                             capture_output=True, text=True, timeout=60, cwd=base)
+        got = json.loads(out.stdout)
+        self.assertEqual(got["units"], {os.fspath(base): "x.service", os.fspath(self.base / "none"): ""})
+        self.assertIn(os.path.realpath(base), got["paths"], "its own cwd")
+
+    def test_no_process_evidence_keeps_everything(self) -> None:
+        def none() -> tuple[list[str], str]:
+            raise gd.NoEvidence("no /proc")
+        with mock.patch.object(gd, "ghrun_sudo", self.fake_sudo), mock.patch.object(gd, "process_evidence", none):
+            self.assertTrue(all(i.verdict == "unchecked" for i in gd.ghrun_items(self.ROOT)))
+            self.assertIn("no process evidence", gd.ghrun_remove("/home/ghrun/r1/_work/cmux", self.ROOT))
+        self.assertEqual(self.removed(), [])
+
+
+class DockerStoreTest(unittest.TestCase):
+    """The container image store (DOCKER_IMAGES): by image and tag, reclaimed only by docker's own commands."""
+
+    def setUp(self) -> None:
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.receipt = self.base / "receipt.jsonl"
+        self.calls: list[list[str]] = []
+        self.images = [
+            # a lane VM, 2026-11-26: the runner image 3.87GB by docker's count, an older untagged build beside it
+            {"Repository": "lane-host-runners", "Tag": "b2", "ID": "sha256:" + "a" * 64, "Containers": "3",
+             "Size": "3.87GB", "UniqueSize": "1.2GB", "CreatedSince": "2 hours ago"},
+            {"Repository": "lane-host-runners", "Tag": "b1", "ID": "sha256:" + "b" * 64, "Containers": "0",
+             "Size": "3.86GB", "UniqueSize": "600MB", "CreatedSince": "1 day ago"},
+            {"Repository": "<none>", "Tag": "<none>", "ID": "sha256:" + "c" * 64, "Containers": "0",
+             "Size": "3.8GB", "UniqueSize": "900MB", "CreatedSince": "2 days ago"},
+            {"Repository": "<none>", "Tag": "<none>", "ID": "sha256:" + "d" * 64, "Containers": "1",
+             "Size": "3.8GB", "UniqueSize": "700MB", "CreatedSince": "3 days ago"},
+        ]
+        self.cache = [{"ID": "x", "Size": "6GB", "InUse": False}, {"ID": "y", "Size": "1GB", "InUse": True}]
+
+    def fake_docker(self, args: list[str], timeout: float = 0) -> tuple[int, str]:
+        self.calls.append(list(args))
+        if args[:2] == ["system", "df"]:
+            return 0, json.dumps({"Images": self.images, "Containers": [], "Volumes": [],
+                                  "BuildCache": self.cache}) + "\n"
+        if args[:2] == ["image", "prune"]:
+            self.images = [i for i in self.images if not (i["Repository"] == "<none>" and i["Containers"] == "0")]
+            return 0, "Total reclaimed space: 900MB\n"
+        if args[:2] == ["builder", "prune"]:
+            self.cache = [{"ID": "x", "Size": "3GB", "InUse": False}, self.cache[-1]]
+            return 0, "Total: 3GB\n"
+        return 1, "unexpected"
+
+    def items(self, pressure: bool) -> dict[str, "gd.Item"]:
+        with mock.patch.object(gd, "docker_run", self.fake_docker):
+            return {i.path: i for i in gd.docker_store_items(pressure=pressure)}
+
+    def apply(self, cmds: str = "", halt=None, below=None) -> int:
+        with mock.patch.object(gd, "docker_run", self.fake_docker), \
+                mock.patch.object(gd, "process_evidence", lambda: ([], cmds)):
+            return gd.apply_docker_store(self.receipt, halt, below_target=below)
+
+    def receipts(self) -> list[dict]:
+        return [json.loads(line) for line in self.receipt.read_text().splitlines()] if self.receipt.exists() else []
+
+    def test_docker_sizes_read_in_docker_decimal_units(self) -> None:
+        self.assertEqual(gd.docker_bytes("3.87GB"), 3_870_000_000)
+        self.assertEqual(gd.docker_bytes("645.7MB"), 645_700_000)
+        self.assertEqual(gd.docker_bytes("12kB"), 12_000)
+        self.assertEqual(gd.docker_bytes("0B"), 0)
+        self.assertEqual(gd.docker_bytes("2GiB"), 2 * gd.GIB)
+        self.assertEqual(gd.docker_bytes("N/A"), 0)
+
+    def test_the_store_reports_each_image_and_tag_and_its_build_cache(self) -> None:
+        items = self.items(pressure=False)
+        used = items["docker-image:lane-host-runners:b2"]
+        self.assertEqual((used.family, used.verdict, used.bytes), (gd.DOCKER_IMAGES, "in-use", 1_200_000_000))
+        self.assertIn("3 containers use it", used.reasons[0])
+        self.assertEqual(items["docker-image:lane-host-runners:b1"].verdict, "kept", "a tag is its owner's to prune")
+        self.assertEqual(items["docker-image:<none>@cccccccccccc"].verdict, "kept", "untagged goes under pressure only")
+        self.assertEqual(items["docker-image:<none>@dddddddddddd"].verdict, "in-use")
+        cache = items["docker-build-cache"]
+        self.assertEqual((cache.family, cache.verdict, cache.bytes), (gd.DOCKER_BUILD_CACHE, "kept", 7_000_000_000))
+        self.assertEqual(self.calls, [["system", "df", "--verbose", "--format", "{{json .}}"]], "a report only reads")
+        pressured = self.items(pressure=True)
+        self.assertEqual(pressured["docker-image:<none>@cccccccccccc"].verdict, "reclaimable")
+        self.assertEqual(pressured["docker-image:<none>@dddddddddddd"].verdict, "in-use", "a container uses it")
+        self.assertEqual(pressured["docker-image:lane-host-runners:b1"].verdict, "kept", "pressure never takes a tag")
+        self.assertEqual(pressured["docker-build-cache"].verdict, "reclaimable")
+
+    def test_a_build_cache_within_its_keep_stays_under_pressure(self) -> None:
+        self.cache = [{"ID": "x", "Size": "1GB", "InUse": False}]
+        self.assertEqual(self.items(pressure=True)["docker-build-cache"].verdict, "kept")
+
+    def test_no_docker_answer_is_no_items(self) -> None:
+        with mock.patch.object(gd, "docker_run", lambda args, timeout=0: (-1, "no docker daemon")):
+            self.assertIsNone(gd.docker_store_items(pressure=True))
+            self.assertEqual(gd.apply_docker_store(self.receipt), 0)
+        self.assertFalse(self.receipt.exists())
+
+    def test_apply_prunes_by_docker_only_with_a_receipt_and_the_bytes_docker_gave_back(self) -> None:
+        freed = self.apply()
+        prunes = [c for c in self.calls if c[0] != "system"]
+        keep = f"--keep-storage={gd.DOCKER_BUILD_CACHE_KEEP_BYTES}"
+        self.assertEqual(prunes, [["image", "prune", "--force"], ["builder", "prune", "--force", keep]],
+                         "untagged images only (no --all) and the cache trimmed to its keep, nothing else")
+        self.assertEqual(freed, 900_000_000 + 3_000_000_000)
+        recs = self.receipts()
+        self.assertEqual([(r["family"], r["outcome"]) for r in recs],
+                         [(gd.DOCKER_IMAGES, "reclaimed"), (gd.DOCKER_BUILD_CACHE, "reclaimed")])
+        self.assertEqual(recs[0]["bytes_before"] - recs[0]["bytes_after"], 900_000_000)
+        self.assertEqual([i["path"] for i in recs[0]["items"]], ["docker-image:<none>@cccccccccccc"])
+        left = {i["Repository"] + ":" + i["Tag"] + i["ID"][-1] for i in self.images}
+        self.assertEqual(left, {"lane-host-runners:b2a", "lane-host-runners:b1b", "<none>:<none>d"},
+                         "the tags and the untagged image a container uses stay")
+
+    def test_apply_reads_again_and_skips_an_image_a_container_took_since(self) -> None:
+        self.images[2]["Containers"] = "1"
+        self.cache = [{"ID": "x", "Size": "1GB", "InUse": False}]
+        self.assertEqual(self.apply(), 0)
+        self.assertEqual([c for c in self.calls if c[0] != "system"], [])
+        self.assertEqual(self.receipts(), [])
+
+    def test_a_running_docker_build_stops_the_pass(self) -> None:
+        for cmd in ("/usr/bin/docker build -t lane-host-runners:b3 .", "docker buildx build --load .",
+                    "docker compose -f x.yml build", "docker-buildx bake"):
+            self.assertTrue(gd.DOCKER_BUILD_RUN.search(cmd), cmd)
+        for cmd in ("docker ps", "docker run --rm img build", "cargo build", "/usr/bin/dockerd --group docker"):
+            self.assertFalse(gd.DOCKER_BUILD_RUN.search(cmd), cmd)
+        self.assertEqual(self.apply(cmds="python3 tools/lane_host_runners.py\ndocker build -t r:b3 ."), 0)
+        self.assertEqual([c for c in self.calls if c[0] != "system"], [])
+        recs = self.receipts()
+        self.assertEqual(len(recs), 1)
+        self.assertTrue(recs[0]["outcome"].startswith("stopped:a docker build runs"), recs[0]["outcome"])
+
+    def test_the_halt_and_a_filesystem_at_its_target_stop_it(self) -> None:
+        self.assertEqual(self.apply(halt=lambda: "a job waits"), 0)
+        self.assertEqual(self.receipts()[0]["outcome"], "stopped:a job waits")
+        self.calls.clear()
+        self.assertEqual(self.apply(below=lambda: False), 0)
+        self.assertEqual(self.calls, [], "back at its target: docker is not even asked")
+
+    def test_the_census_names_the_store_its_own_not_unclassified(self) -> None:
+        # a lane VM, 2026-11-26: 18.5G of these two roots read "unclassified" in cmux-disk report
+        census = {"complete": True, "at": 1.0, "rows": {
+            "/var/lib/containerd": [6 * gd.GIB, "unclassified", True],
+            "/var/lib/docker": [2 * gd.GIB, "unclassified", True],
+            "/var/lib/dockerx": [gd.GIB, "unclassified", True]}}
+        children = {c["category"]: c for c in gd.census_coverage_row(census)["children"]}
+        for root in ("/var/lib/containerd", "/var/lib/docker"):
+            child = children[f"{gd.DOCKER_STORE_KIND}:{root}"]
+            self.assertEqual((child["classification"], child["owner"]), (gd.DOCKER_STORE_KIND, gd.DOCKER_STORE_OWNER))
+        self.assertIn("unclassified:/var/lib/dockerx", children)
+        self.assertEqual(gd.census_kind("/var/lib/docker/overlay2", "unreadable"), "unreadable")
 
 
 if __name__ == "__main__":

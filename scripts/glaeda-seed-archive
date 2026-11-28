@@ -2,16 +2,24 @@
 """glaeda-seed-archive: keep the fleet's seed archive (cmux-lawrence) filled from the trusted seeder.
 
     glaeda-seed-archive                    plan: the seeds the seeder keeps that the archive lacks
-    glaeda-seed-archive --apply            fetch them newest first, then prune (the LaunchAgent, every 15 s)
-    glaeda-seed-archive install [--apply]  write and load that LaunchAgent (run on the archive host)
+    glaeda-seed-archive --apply            fetch them newest first, then prune (the LaunchDaemon, every 15 s)
+    glaeda-seed-archive install [--apply]  write and load that LaunchDaemon (run on the archive host)
+    glaeda-seed-archive uninstall [--apply]  boot out and remove the daemon and any old LaunchAgent
 
 cmuxterm-hq#821. The owned minis' j14 DerivedData seeds are built by one trusted-only seeder (cmux15), which
 keeps only its recent ones on a 460 GB disk. The archive keeps them all, up to BUDGET, on cmux-lawrence's
-X10 Pro SSD, and the PR minis read seeds from it (glaeda-seed-lan install --seeder cmux-lawrence --role archive,
+T5 EVO SSD (the X10 Pro until 2026-11-27), and the PR minis read seeds from it (glaeda-seed-lan install --seeder cmux-lawrence --role archive,
 then glaeda-seed-serve --role archive answers glaeda-seed-prefetch). A seed lands here within about a minute of
 the seeder keeping it, over the LAN, instead of every mini downloading it from R2.
 
-The LaunchAgent asks every INTERVAL (15 s) seconds. It used to ask every 5 minutes, and a PR mini's prefetch
+The job is a system LaunchDaemon (/Library/LaunchDaemons, UserName this user, `launchctl bootstrap system`), not a
+LaunchAgent: the archive host serves the fleet headless, and an agent stops when its login session ends (cmux-lawrence
+rebooted 2026-11-20 ~09:00Z and every agent of its user stopped with the session). `install --apply` needs root for the plist and launchctl: `sudo -n` (SUDO_PREFIX, overridable by
+GLAEDA_SEED_ARCHIVE_SUDO; none as root); without passwordless sudo it prints the root commands (run them with
+`fleet-sudo HOST ...`) and exits 1, never falling back to an agent. It migrates: the old gui/UID agent is booted out
+and its plist removed first. A daemon already loaded from hand under the same label is adopted, not duplicated.
+
+The job asks every INTERVAL (15 s) seconds. It used to ask every 5 minutes, and a PR mini's prefetch
 (also every 5 minutes) that came between the seeder keeping a seed and the archive's next run missed here and
 fell back to R2 at about 3 MB/s beside a job (755 to 1163 s instead of 63 to 184 s over the LAN): 14 of the
 68 misses on 2026-09-28 05:22-12:20Z were that wait. Asking costs one `seed-list-v1` round trip (a directory
@@ -20,7 +28,7 @@ as it was: the archive asks the trusted seeder, which never connects to the arch
 
 Each seed is kept as ARCHIVE/<KEY>.tar.zst: exactly the zstd stream the seeder's glaeda-seed-serve sends (a
 tar of one top-level directory named KEY), so serving it is a plain read. ARCHIVE is inside IMAGE, an APFS
-sparse bundle on the (ExFAT) X10 Pro, mounted at MOUNT: macOS privacy (TCC) lets a launchd job running
+sparse bundle on the (ExFAT) T5 EVO, mounted at MOUNT: macOS privacy (TCC) lets a launchd job running
 /usr/bin/python3 write into an attached disk image but not onto the external volume itself (measured on
 cmux-lawrence 2026-09-28, "Operation not permitted"; Lawrence's siso cache uses a sparse bundle on T5 EVO the
 same way). Each run attaches the image if it is not mounted; `install --apply`, run over SSH, creates it. The
@@ -37,11 +45,26 @@ Prune: oldest mtime first (glaeda-seed-serve touches a seed it serves) while the
 BUDGET bytes or HOST_VOLUME has less than MIN_FREE free (the disk is Lawrence's). The newest KEEP_NEWEST and
 anything touched in the last GRACE seconds stay.
 
-Local Network Privacy: the LaunchAgent's program is /bin/sh (an Apple platform binary that stays the job's
+Local Network Privacy: the job's program is /bin/sh (an Apple platform binary that stays the job's
 process) running /usr/bin/python3, whose children are /usr/bin/ssh and Homebrew zstd (which only reads a
 pipe), so the LAN connection is allowed. On macOS 27 a /usr/bin/python3 program alone is refused: it runs
 Xcode's python3 (glaeda-mini-setup LAN_PARENT).
 Prints one JSON line, also appended to LOG.
+
+Disk errors: every run also writes DISK_ERRORS_NAME under STATE's parent (~/.local/state/glaeda/disk-errors/
+seed-archive.json, schema glaeda-disk-errors/v1): how many archive entries read an OSError this run (EIO from a failing
+drive under the image), how many sit quarantined as .corrupt-*, and a few examples. A dying drive then reads as a
+disk-error row where NOW reads this service's health (leo-workspace tools/now_host_services.py, the registry's
+`disk_errors`), not as a crash loop (cmux-lawrence 2026-11-27: 19 of 341 entries read EIO and a copy without the
+per-entry guard restarted every 15 s; cmuxterm-hq docs/handbook/one-read-takes-down-the-pass.md).
+
+Unmounted: a run whose MOUNT is not a mount point (the attach failed, or the image went away mid-run) stops with
+state "unmounted", naming MOUNT and hdiutil's exit code and stderr. It reads, writes, prunes and fetches nothing
+under the bare mountpoint (checked again before each of those steps), and the disk-errors file says
+state "unmounted" with null counts: unknown, not zero and not a count of the bare directory. The archive host
+2026-11-27: a run walked the bare /Volumes/glaeda-seed-archive (0 seeds, the boot disk's 206 MB free, "full"),
+the next logged only "hdiutil attach: " (empty stderr, no exit code), and NOW kept reading a stale 20-unreadable
+count as a failing drive.
 """
 
 from __future__ import annotations
@@ -53,6 +76,7 @@ import importlib.util
 import json
 import os
 import plistlib
+import pwd
 import shutil
 import subprocess
 import sys
@@ -61,15 +85,20 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 HOME = Path(os.path.expanduser("~"))
-HOST_VOLUME = Path("/Volumes/X10 Pro")
+# On the T5 EVO since 2026-11-27: the X10 Pro under the first image failed reads at more LBAs each hour.
+HOST_VOLUME = Path("/Volumes/T5 EVO")
 IMAGE = HOST_VOLUME / "glaeda-seed-archive.sparsebundle"
 IMAGE_SIZE = "1t"  # the most it can grow to; BUDGET keeps it below
 MOUNT = Path("/Volumes/glaeda-seed-archive")
 ARCHIVE = MOUNT / "seeds"  # glaeda-seed-serve ARCHIVE
 # The first version kept the files directly on the X10 Pro, where launchd jobs cannot write; install moves them.
-OLD_ARCHIVE = HOST_VOLUME / "glaeda-seed-archive"
+OLD_ARCHIVE = Path("/Volumes/X10 Pro/glaeda-seed-archive")
 HDIUTIL = "/usr/bin/hdiutil"
 SUFFIX = ".tar.zst"
+CORRUPT = ".corrupt-"  # quarantine()'s prefix for a seed whose entry read an OSError
+DISK_ERRORS_SCHEMA = "glaeda-disk-errors/v1"
+DISK_ERRORS_NAME = "seed-archive.json"  # in STATE.parent / "disk-errors"
+DISK_ERRORS_EXAMPLES = 5
 STATE = HOME / ".local/state/glaeda/seed-archive"
 LOG = HOME / "Library/Logs/glaeda-seed-archive.jsonl"
 LOG_BYTES = 4 << 20
@@ -82,6 +111,9 @@ LIST_TIMEOUT = 30
 FETCH_TIMEOUT = 420  # the seeder may wait 60 s for a slot, then streams within its 180 s limit
 STALE_INCOMING = 3600
 LABEL = "com.teamleaderleo.glaeda.seed-archive"
+DAEMON_DIR = Path(os.environ.get("GLAEDA_SEED_ARCHIVE_DAEMON_DIR", "/Library/LaunchDaemons"))
+SUDO_PREFIX = os.environ.get("GLAEDA_SEED_ARCHIVE_SUDO", "/usr/bin/sudo -n").split()
+LAUNCHCTL = "/bin/launchctl"
 INTERVAL = 15  # seconds between runs; launchd never starts one while the last still runs
 
 
@@ -99,18 +131,78 @@ def prefetch_module():
 pm = prefetch_module()
 
 
-def archived(archive: Path) -> dict[str, os.stat_result]:
-    """KEY -> stat of every archived seed (regular files named <KEY>.tar.zst)."""
+def known_unreadable() -> set[str]:
+    """The seeds whose entry read EIO and could not be moved aside: never read again (STATE/unreadable.json).
+
+    2026-11-27, cmux-lawrence: the X10 Pro under the archive image failed reads. Each 15 s run read every bad entry
+    three times, each read 20 kernel retries: about 5,000 kernel I/O error lines a minute on a failing disk.
+    """
+    try:
+        return set(json.loads((STATE / "unreadable.json").read_text()))
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def remember_unreadable(keys: set[str]) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    staged = STATE / f"unreadable.json.{os.getpid()}"
+    staged.write_text(json.dumps(sorted(keys)))
+    staged.replace(STATE / "unreadable.json")
+
+
+def archived(archive: Path, unreadable: dict[str, str] | None = None,
+             aside: list[str] | None = None, listed: set[str] | None = None) -> dict[str, os.stat_result]:
+    """KEY -> stat of every archived seed (regular files named <KEY>.tar.zst).
+
+    A seed whose entry cannot be read (EIO from a bad disk image or volume) is left out and, when UNREADABLE is
+    given, recorded there as KEY -> error: one bad seed must not crash the run (the daemon did, 2026-11-21).
+    ASIDE, when given, gets the name of every seed quarantine() moved aside (.corrupt-*), read from the same listing.
+    A seed in known_unreadable() is left out unread.
+    LISTED, when given, gets every seed KEY the listing named, read or not (names only: no entry is stat'ed for it).
+    """
     found = {}
+    skip = known_unreadable()
     try:
         entries = list(os.scandir(archive))
-    except OSError:
+    except OSError as error:
+        if unreadable is not None:
+            unreadable[""] = f"listing {archive}: {error}"
         return found
     for entry in entries:
         key = entry.name[:-len(SUFFIX)]
-        if entry.name.endswith(SUFFIX) and pm.KEY_RE.fullmatch(key) and entry.is_file(follow_symlinks=False):
-            found[key] = entry.stat(follow_symlinks=False)
+        if aside is not None and entry.name.startswith(CORRUPT):
+            aside.append(entry.name)
+        if listed is not None and entry.name.endswith(SUFFIX) and pm.KEY_RE.fullmatch(key):
+            listed.add(key)
+        if entry.name.endswith(SUFFIX) and pm.KEY_RE.fullmatch(key) and key not in skip:
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    found[key] = entry.stat(follow_symlinks=False)
+            except OSError as error:
+                if unreadable is not None:
+                    unreadable[key] = f"{type(error).__name__} errno {error.errno}: {error.strerror}"
     return found
+
+
+def quarantine(archive: Path, unreadable: dict[str, str], apply: bool) -> list[dict]:
+    """Move each unreadable seed aside to .corrupt-<name> (a dot-file the archive and the server never list), and
+    report it. A rename that fails too (the entry is as bad as its data) leaves it, reported, and the seed is not
+    fetched over it. Nothing else on the volume is written, and never a repair: a disk check is the host's job."""
+    report = []
+    for key, why in sorted(unreadable.items()):
+        if not key:
+            report.append({"error": why})
+            continue
+        name = key + SUFFIX
+        item = {"key": key, "error": why, "quarantined": False}
+        if apply:
+            try:
+                os.rename(archive / name, archive / f"{CORRUPT}{name}")
+                item["quarantined"] = True
+            except OSError as error:
+                item["quarantine_error"] = f"errno {error.errno}: {error.strerror}"
+        report.append(item)
+    return report
 
 
 def ask(config: dict, request: str) -> subprocess.Popen:
@@ -250,7 +342,7 @@ def prune(archive: Path, budget: int, min_free: int, apply: bool, spare: set[str
 
 
 def free_bytes(archive: Path) -> int:
-    """Free space for the archive: the image's own, and the X10 Pro's under it."""
+    """Free space for the archive: the image's own, and the T5 EVO's under it."""
     free = shutil.disk_usage(archive).free
     if archive.is_relative_to(MOUNT) and os.path.ismount(HOST_VOLUME):
         free = min(free, shutil.disk_usage(HOST_VOLUME).free)
@@ -268,7 +360,22 @@ def attach() -> str:
                                os.fspath(IMAGE)], capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
         return "hdiutil attach timed out"
-    return "" if os.path.ismount(MOUNT) else f"hdiutil attach: {proc.stderr.strip()[-160:]}"
+    except OSError as error:
+        return f"hdiutil attach could not run: {type(error).__name__} errno {error.errno}: {error.strerror}"
+    if os.path.ismount(MOUNT):
+        return ""
+    # -quiet often leaves stderr empty: the exit code is then the only reason there is (2026-11-27 "hdiutil attach: ")
+    detail = (proc.stderr.strip() or proc.stdout.strip() or "no output")[-160:]
+    return f"hdiutil attach exit {proc.returncode}, {MOUNT} still not a mount point: {detail}"
+
+
+def mount_lost() -> str:
+    """"" while MOUNT is a mount point, else why not: checked before each step that reads or writes under it."""
+    return "" if os.path.ismount(MOUNT) else f"{MOUNT} is not a mount point"
+
+
+class Unmounted(Exception):
+    """MOUNT stopped being a mount point before STEP: the run stops and touches nothing more under it."""
 
 
 def run(apply: bool, archive: Path = ARCHIVE, budget: int = BUDGET, min_free: int = MIN_FREE,
@@ -277,7 +384,23 @@ def run(apply: bool, archive: Path = ARCHIVE, budget: int = BUDGET, min_free: in
     record: dict = {"tool": "glaeda-seed-archive", "time": int(time.time()), "apply": apply,
                     "archive": os.fspath(archive)}
     if not mounted and (why := attach()):
-        return {**record, "state": "skipped", "reason": why}
+        return {**record, "state": "unmounted", "mount": os.fspath(MOUNT), "reason": why}
+    try:
+        return fill(record, apply, archive, budget, min_free, (lambda step: None) if mounted else need_mount)
+    except Unmounted as lost:
+        # Whatever this run read before the mount went is the bare directory's, not the archive's: none of it is kept.
+        return {k: v for k, v in record.items() if k in ("tool", "time", "apply", "archive")} | {
+            "state": "unmounted", "mount": os.fspath(MOUNT), "reason": f"{mount_lost()} before {lost}"}
+
+
+def need_mount(step: str) -> None:
+    if mount_lost():
+        raise Unmounted(step)
+
+
+def fill(record: dict, apply: bool, archive: Path, budget: int, min_free: int, need) -> dict:
+    """run() once MOUNT holds the image; NEED(step) raises Unmounted when it no longer does."""
+    need("creating the archive directory" if apply else "reading the archive directory")
     if apply:
         archive.mkdir(exist_ok=True)
     elif not archive.is_dir():
@@ -296,8 +419,40 @@ def run(apply: bool, archive: Path = ARCHIVE, budget: int = BUDGET, min_free: in
         kept, why = seeder_list(config)
         if why:
             return {**record, "state": "error", "reason": why}
-        have = archived(archive)
-        missing = list(dict.fromkeys(key for key, _ in kept if key not in have))
+        unreadable: dict[str, str] = {}
+        known = known_unreadable()
+        aside: list[str] = []
+        listed: set[str] = set()
+        need("listing the archive")
+        have = archived(archive, unreadable, aside, listed)
+        # A listing of the bare mountpoint (the image went during it) is empty: it must not drop known keys or count.
+        need("using the archive listing")
+        record["quarantined_aside"] = len(aside)
+        # A known-unreadable key the archive no longer lists is gone from this disk (the archive moved to another
+        # image, or someone removed the entry), so nothing is left to re-read: drop it, and the fill fetches it again.
+        # cmux-lawrence 2026-11-27: after the archive moved from the failing X10 Pro to a copy on the T5 EVO, 20 keys
+        # the X10 copy had read EIO stayed listed though none existed on the T5, so they were never fetched again.
+        # Only a listing that worked says what is gone: a failed one ("" in unreadable) drops nothing.
+        gone = known - listed if "" not in unreadable else set()
+        if gone:
+            record["unreadable_dropped"] = sorted(gone)
+            known -= gone
+            if apply:
+                remember_unreadable(known)
+        if unreadable:
+            record["unreadable"] = quarantine(archive, unreadable, apply)
+            for item in record["unreadable"]:
+                if item.get("quarantined"):
+                    unreadable.pop(item["key"])
+            if apply and set(unreadable) - known - {""}:
+                known |= set(unreadable) - {""}
+                remember_unreadable(known)
+        if known:
+            record["known_unreadable"] = sorted(known)
+        for key in known:
+            unreadable.setdefault(key, "known unreadable")
+        # A seed still sitting unreadable is not fetched over (the rename would hit the same bad entry).
+        missing = list(dict.fromkeys(key for key, _ in kept if key not in have and key not in unreadable))
         record["seeder_kept"] = len(kept)
         record["missing"] = len(missing)
         fetched = []
@@ -307,6 +462,7 @@ def run(apply: bool, archive: Path = ARCHIVE, budget: int = BUDGET, min_free: in
             missing = []
         if apply:
             for key in missing[:MAX_PER_RUN]:
+                need(f"fetching {key}")
                 result = fetch(config, key, archive)
                 fetched.append(result)
                 if result["outcome"] in ("busy", "unreachable", "refused"):
@@ -314,20 +470,70 @@ def run(apply: bool, archive: Path = ARCHIVE, budget: int = BUDGET, min_free: in
         else:
             record["would_fetch"] = missing[:MAX_PER_RUN]
         record["fetched"] = fetched
+        need("pruning")
         record["pruned"] = prune(archive, budget, min_free, apply, {key for key, _ in kept})
+        need("counting the archive")
         seeds = archived(archive)
         record["archive_seeds"] = len(seeds)
         record["archive_bytes"] = sum(st.st_size for st in seeds.values())
         record["disk_free_bytes"] = free_bytes(archive)
+        need("reporting")  # a count of the bare mountpoint's disk is not the archive's
         record["state"] = "applied" if apply else "planned"
         return record
     finally:
         os.close(lock)
 
 
+def disk_errors(record: dict) -> dict:
+    """The run's disk errors (glaeda-disk-errors/v1): entries that read an OSError this run, still unreadable or
+    quarantined by it, plus the seeds already sitting aside as .corrupt-* (quarantined_aside, counted from this run's
+    listing, so a seed moved aside earlier still says the drive failed). A run that failed whole on an OSError (main)
+    counts as one unreadable entry: its reason names the path. An unmounted run's counts are unknown (null), with
+    state "unmounted" and its reason: nothing under the bare mountpoint says anything about the drive."""
+    if record.get("state") == "unmounted":
+        return {"schema": DISK_ERRORS_SCHEMA, "service": "seed-archive", "at": int(record.get("time") or time.time()),
+                "root": record.get("archive") or os.fspath(ARCHIVE), "state": "unmounted",
+                "mount": record.get("mount") or os.fspath(MOUNT), "reason": str(record.get("reason") or "")[:300],
+                "unreadable": None, "still_unreadable": None, "quarantined": None, "examples": []}
+    unreadable = record.get("unreadable") or []
+    keys = {i["key"] for i in unreadable if i.get("key")} | set(record.get("known_unreadable") or [])
+    listing = [i["error"] for i in unreadable if not i.get("key") and i.get("error")]
+    failed = record.get("state") == "error" and "errno" in str(record.get("reason", ""))
+    examples = [f"{i['key']}{SUFFIX}: {i.get('error')}" for i in unreadable if i.get("key")]
+    examples += listing + ([record["reason"]] if failed else [])
+    return {"schema": DISK_ERRORS_SCHEMA, "service": "seed-archive", "at": int(record.get("time") or time.time()),
+            "root": record.get("archive") or os.fspath(ARCHIVE), "state": "counted",
+            "unreadable": len(keys) + len(listing) + int(failed),
+            "still_unreadable": len([i for i in unreadable if i.get("key") and not i.get("quarantined")]),
+            "quarantined": int(record.get("quarantined_aside") or 0)
+                           + len([i for i in unreadable if i.get("quarantined")]),
+            "examples": examples[:DISK_ERRORS_EXAMPLES]}
+
+
+def write_disk_errors(report: dict) -> None:
+    """Replace the disk-errors file with REPORT (atomic). Rewritten when its counts change or every 10 min, so a
+    reader can tell a live zero from a stopped job by `at`; a file that cannot be written never fails the run."""
+    path = STATE.parent / "disk-errors" / DISK_ERRORS_NAME
+    try:
+        old = json.loads(path.read_text())
+        same = {k: v for k, v in old.items() if k != "at"} == {k: v for k, v in report.items() if k != "at"}
+        if same and report["at"] - int(old.get("at") or 0) < 600:
+            return
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        staged = path.with_name(f".{path.name}.{os.getpid()}")
+        staged.write_text(json.dumps(report, sort_keys=True) + "\n")
+        staged.replace(path)
+    except OSError:
+        pass
+
+
 def quiet(record: dict) -> bool:
     """A run that fetched, pruned and reported nothing: not logged, or the log would be one line every 15 s."""
     return (record.get("state") == "applied" and not record.get("missing") and not record.get("fetched")
+            and not record.get("unreadable")
             and not record.get("pruned") and not record.get("full"))
 
 
@@ -351,11 +557,16 @@ LAN_PARENT = ["/bin/sh", "-c",
 def plist(program: Path) -> dict:
     return {
         "Label": LABEL,
+        # A system daemon runs as the user that owns the archive and its keys, with that user's HOME.
+        "UserName": pwd.getpwuid(os.getuid()).pw_name,
         # /bin/sh as the job's process, /usr/bin/python3 under it: Local Network Privacy then lets its
         # /usr/bin/ssh reach the LAN on macOS 27 too (glaeda-mini-setup LAN_PARENT, the same wrapper).
         "ProgramArguments": [*LAN_PARENT, "/usr/bin/python3", "-I", os.fspath(program), "--apply"],
         "StartInterval": INTERVAL,
         "RunAtLoad": True,
+        # hdiutil attach leaves diskimages-helper serving the mount. launchd ends what a finished job left in its
+        # process group unless told not to, which would pull the image from under the volume every 15 s run.
+        "AbandonProcessGroup": True,
         "EnvironmentVariables": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": os.fspath(HOME)},
         # Every run prints its record; LOG (bounded) keeps the ones that did something.
         "StandardOutPath": "/dev/null",
@@ -363,9 +574,72 @@ def plist(program: Path) -> dict:
     }
 
 
+def root(*argv: str) -> subprocess.CompletedProcess:
+    prefix = [] if os.geteuid() == 0 else SUDO_PREFIX
+    return subprocess.run([*prefix, *argv], capture_output=True, text=True)
+
+
+def have_root() -> bool:
+    return os.geteuid() == 0 or root("true").returncode == 0
+
+
+def retire_agent() -> bool:
+    """Boot out the old gui/UID LaunchAgent and remove its plist; True if there was one."""
+    old = HOME / "Library/LaunchAgents" / f"{LABEL}.plist"
+    loaded = subprocess.run([LAUNCHCTL, "print", f"gui/{os.getuid()}/{LABEL}"], capture_output=True).returncode == 0
+    subprocess.run([LAUNCHCTL, "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
+    existed = old.exists()
+    old.unlink(missing_ok=True)
+    return existed or loaded
+
+
+def daemon_loaded() -> bool:
+    return subprocess.run([LAUNCHCTL, "print", f"system/{LABEL}"], capture_output=True).returncode == 0
+
+
+def install_daemon(report: dict, want: bytes) -> None:
+    path = DAEMON_DIR / f"{LABEL}.plist"
+    current = path.read_bytes() if path.exists() else b""
+    if current == want and daemon_loaded():
+        report["retired_agent"] = retire_agent()
+        report["loaded"], report["daemon"] = True, "current"
+        return
+    if not have_root():
+        if daemon_loaded():
+            report["retired_agent"] = retire_agent()
+            report["loaded"], report["daemon"] = True, "adopted"
+            report["warning"] = "the loaded LaunchDaemon differs and there is no passwordless sudo to replace it"
+            return
+        staged = STATE.parent / f"{LABEL}.plist"
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(want)
+        report["loaded"] = False
+        report["error"] = (f"no passwordless sudo; as root: install -m 644 {staged} {path} && chown root:wheel {path} "
+                           f"&& launchctl bootstrap system {path} (from a controller: fleet-sudo HOST ...)")
+        return
+    report["retired_agent"] = retire_agent()
+    staged = STATE.parent / f"{LABEL}.plist.{os.getpid()}"
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    staged.write_bytes(want)
+    try:
+        root(LAUNCHCTL, "bootout", f"system/{LABEL}")
+        for step in (("install", "-m", "0644", os.fspath(staged), os.fspath(path)),
+                     ("chown", "root:wheel", os.fspath(path))):
+            done = root(*step)
+            if done.returncode:
+                report["loaded"], report["error"] = False, done.stderr.strip()[-200:]
+                return
+        boot = root(LAUNCHCTL, "bootstrap", "system", os.fspath(path))
+        report["loaded"], report["daemon"] = boot.returncode == 0, "installed"
+        if boot.returncode:
+            report["error"] = boot.stderr.strip()[-200:]
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def install(apply: bool) -> dict:
     program = SCRIPT_DIR / "glaeda-seed-archive"
-    path = HOME / "Library/LaunchAgents" / f"{LABEL}.plist"
+    path = DAEMON_DIR / f"{LABEL}.plist"
     want = plistlib.dumps(plist(program))
     current = path.read_bytes() if path.exists() else b""
     report = {"tool": "glaeda-seed-archive", "mode": "install", "apply": apply, "plist": os.fspath(path),
@@ -394,34 +668,58 @@ def install(apply: bool) -> dict:
             except OSError as error:
                 report["old_archive"] = f"left in place: {error}"
         report["moved"] = moved
-        if current != want:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(f".tmp-{os.getpid()}")
-            tmp.write_bytes(want)
-            os.replace(tmp, path)
-        domain = f"gui/{os.getuid()}"
-        subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
-        boot = subprocess.run(["/bin/launchctl", "bootstrap", domain, os.fspath(path)], capture_output=True, text=True)
-        report["loaded"] = boot.returncode == 0
-        if boot.returncode:
-            report["error"] = boot.stderr.strip()[-200:]
+        install_daemon(report, want)
+    return report
+
+
+def uninstall(apply: bool) -> dict:
+    """Remove both the daemon and any old agent; the archive and its image stay."""
+    path = DAEMON_DIR / f"{LABEL}.plist"
+    report = {"tool": "glaeda-seed-archive", "mode": "uninstall", "apply": apply, "plist": os.fspath(path),
+              "daemon": "present" if path.exists() else "absent",
+              "agent": "present" if (HOME / "Library/LaunchAgents" / f"{LABEL}.plist").exists() else "absent"}
+    if not apply:
+        return report
+    retire_agent()
+    report["agent"] = "removed"
+    if path.exists():
+        if not have_root():
+            report["error"] = f"ROOT STEP NEEDED: sudo launchctl bootout system/{LABEL}; sudo rm {path}"
+            return report
+        root(LAUNCHCTL, "bootout", f"system/{LABEL}")
+        root("rm", "-f", os.fspath(path))
+        report["daemon"] = "removed"
     return report
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", nargs="?", choices=("install",))
+    parser.add_argument("command", nargs="?", choices=("install", "uninstall"))
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "uninstall":
+        report = uninstall(args.apply)
+        print(json.dumps(report))
+        return 1 if report.get("error") else 0
     if args.command == "install":
         report = install(args.apply)
         print(json.dumps(report))
         return 1 if report.get("error") or (args.apply and not report.get("loaded")) else 0
-    record = run(args.apply)
+    try:
+        record = run(args.apply)
+    except OSError as error:  # EIO from the volume or image anywhere else in a run: reported, not a traceback
+        record = {"tool": "glaeda-seed-archive", "time": int(time.time()), "apply": args.apply, "state": "error",
+                  "reason": f"{type(error).__name__} errno {error.errno}: {error.strerror} ({error.filename})"}
     if args.apply and not quiet(record):
         append_log(record)
+    # Only a run that listed the archive (or failed on an OSError) says anything about the disk: a skipped run (the
+    # lock) or a seeder error before the listing must not clear a count with a zero. An unmounted run replaces it with
+    # unknown: the count was of an archive that is not there now.
+    if args.apply and (record["state"] == "unmounted" or "quarantined_aside" in record
+                       or "errno" in str(record.get("reason", ""))):
+        write_disk_errors(disk_errors(record))
     print(json.dumps(record))
-    return 1 if record["state"] == "error" else 0
+    return 1 if record["state"] in ("error", "unmounted") else 0
 
 
 if __name__ == "__main__":

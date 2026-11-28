@@ -164,6 +164,28 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(mf.Failure, "unknown roles"):
                 mf.load_manifest(path)
 
+    def test_alias_selects_its_host(self) -> None:
+        data = copy.deepcopy(self.manifest)
+        first = next(iter(data["hosts"]))
+        data["hosts"][first]["alias"] = "browser-a"
+        self.assertEqual(mf.select_hosts(data, ["browser-a"]), [first])
+        self.assertEqual(mf.select_hosts(data, [first]), [first])
+
+    def test_bad_or_duplicate_alias_is_refused(self) -> None:
+        names = list(self.manifest["hosts"])
+        cases = [({names[0]: "Browser A"}, "lowercase"),
+                 ({names[0]: "dup", names[1]: "dup"}, "names both"),
+                 ({names[0]: names[1]}, "names both")]
+        for aliases, message in cases:
+            data = copy.deepcopy(self.manifest)
+            for host, alias in aliases.items():
+                data["hosts"][host]["alias"] = alias
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "m.json"
+                path.write_text(json.dumps(data))
+                with self.assertRaisesRegex(mf.Failure, message):
+                    mf.load_manifest(path)
+
     def test_unknown_key_reference_is_refused(self) -> None:
         data = copy.deepcopy(self.manifest)
         data["defaults"]["authorized_keys"]["allow"].append("ghost")
@@ -194,6 +216,106 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(self.manifest["defaults"]["disk"]["min_free_gib"], 30)
 
 
+
+class AdmitTests(unittest.TestCase):
+    """admit: new hosts into the manifest from what the probe saw."""
+
+    M5 = ("model\tMac17,9", "chip\tApple M5 Pro", "cpus\t15", f"memory_bytes\t{64 * 2**30}")
+
+    def m5_probe(self, hostname: str, extra_xcode: bool = True, node_id: str | None = None) -> str:
+        text = probe_text(hostname=hostname, node_id=node_id, sudo="password")
+        text = (text.replace("model\tMac16,11", self.M5[0]).replace("chip\tApple M4 Pro", self.M5[1])
+                .replace("cpus\t14", self.M5[2]).replace(f"memory_bytes\t{48 * 2**30}", self.M5[3]))
+        if extra_xcode:
+            text += "xcode_app\t/Applications/Xcode_27.0.app|dir|27.0|18A100\n" \
+                    "xcode_app\t/Applications/Xcode-beta.app|symlink|27.1|18B5\n"
+        return text
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "m.json"
+        shutil.copy(EXAMPLE, self.path)
+        self.manifest = mf.load_manifest(self.path)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_new_class_hosts_node_ids_and_installed_xcode_labels(self) -> None:
+        obs = observed(**{"cmux25": self.m5_probe("cmux25"), "cmux26": self.m5_probe("cmux26", extra_xcode=False)})
+        plan, notes = mf.admit_plan(self.manifest, obs, ["cmux25", "cmux26"], "std")
+        self.assertEqual(plan["hardware"], {"m5pro-64": {"model": "Mac17,9", "chip": "Apple M5 Pro", "cpus": 15,
+                                                         "memory_gib": 64}})
+        a, b = plan["hosts"]["cmux25"], plan["hosts"]["cmux26"]
+        self.assertEqual((a["node_id"], b["node_id"]), ("cmux-mac-003", "cmux-mac-004"))
+        self.assertEqual((a["hardware"], a["class"], a["availability"], a["roles"], a["sudo"]),
+                         ("m5pro-64", "std", "dedicated", ["ci-runner"], "password"))
+        # The symlinked beta is not a complete app; the real 27.0 becomes a label source.
+        paths = [x["path"] for x in a["overrides"]["xcode"]["apps"]]
+        self.assertIn("/Applications/Xcode_27.0.app", paths)
+        self.assertNotIn("/Applications/Xcode-beta.app", paths)
+        self.assertNotIn("overrides", b)
+        self.assertTrue(any("onboard --acceptance node" in n for n in notes))
+        raw = json.loads(self.path.read_text())
+        raw["hardware"].update(plan["hardware"])
+        raw["hosts"].update(plan["hosts"])
+        merged = mf.load_manifest(self.path, json.dumps(raw))
+        summary, why = mf.labels.member_labels(merged, "cmux25", lambda app: True)
+        self.assertIsNone(why)
+        self.assertIn("xcode-27.0", summary["labels"])
+        self.assertIn("xcode-26.3", summary["labels"])
+
+    def test_matching_hardware_is_reused_and_members_left_alone(self) -> None:
+        obs = observed(**{"build-mini-9": probe_text(hostname="build-mini-9", node_id=None)})
+        plan, notes = mf.admit_plan(self.manifest, obs, ["build-mini-9", "build-mini-1"], "xl")
+        self.assertEqual(plan["hardware"], {})
+        self.assertEqual(plan["hosts"]["build-mini-9"]["hardware"], "m4pro-48")
+        self.assertIn("build-mini-1: already a member; left alone", notes)
+
+    def test_refuses_unreachable_never_touch_and_wrong_hardware(self) -> None:
+        with self.assertRaisesRegex(mf.Failure, "not reachable"):
+            mf.admit_plan(self.manifest, {"hosts": {"x": {"reachable": False, "error": "timeout"}}}, ["x"], "std")
+        with self.assertRaisesRegex(mf.Failure, "never_touch"):
+            mf.admit_plan(self.manifest, {"hosts": {}}, ["coordinator-mini"], "std")
+        obs = observed(cmux25=self.m5_probe("cmux25"))
+        with self.assertRaisesRegex(mf.Failure, "not hardware m4pro-48"):
+            mf.admit_plan(self.manifest, obs, ["cmux25"], "std", "m4pro-48")
+
+    def test_cli_dry_run_then_yes_writes_a_manifest_that_loads(self) -> None:
+        obs_path = Path(self.tmp.name) / "obs.json"
+        obs_path.write_text(json.dumps(observed(cmux25=self.m5_probe("cmux25"))))
+        before = self.path.read_text()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(mf.main(["admit", "cmux25", "--manifest", os.fspath(self.path),
+                                      "--observed", os.fspath(obs_path)]), 0)
+        self.assertIn('"m5pro-64"', out.getvalue())
+        self.assertIn("dry run", out.getvalue())
+        self.assertEqual(self.path.read_text(), before)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mf.main(["admit", "cmux25", "--manifest", os.fspath(self.path),
+                                      "--observed", os.fspath(obs_path), "--yes"]), 0)
+        self.assertEqual(mf.load_manifest(self.path)["hosts"]["cmux25"]["hardware"], "m5pro-64")
+
+
+    def test_bringup_dry_run_prints_the_seed_sequence_and_changes_nothing(self) -> None:
+        obs_path = Path(self.tmp.name) / "obs.json"
+        obs_path.write_text(json.dumps(observed(cmux25=self.m5_probe("cmux25"), cmux26=self.m5_probe("cmux26"))))
+        before = self.path.read_text()
+        proc = subprocess.run([sys.executable, os.fspath(ROOT / "scripts" / "glaeda-mini-bringup"), "cmux25", "cmux26",
+                               "--manifest", os.fspath(self.path), "--observed", os.fspath(obs_path),
+                               "--registry-out", self.tmp.name], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = proc.stdout
+        self.assertIn("onboard cmux25 --manifest", out)
+        self.assertIn("--acceptance node", out)
+        self.assertIn("upgrade cmux25", out)
+        self.assertIn("onboard cmux26 --manifest", out)
+        self.assertIn("--from cmux25", out)
+        self.assertIn("--hosts cmux25,cmux26", out)
+        self.assertEqual(self.path.read_text(), before)
+        entry = json.loads((Path(self.tmp.name) / "cmux25.json").read_text())
+        self.assertEqual((entry["runs"], entry["address"]["manaflow"]), (["ci-runner"], "cmux25.tail137216.ts.net"))
+
 class TransportTests(unittest.TestCase):
     def route_manifest(self) -> dict:
         return {"ssh_user": "cmux", "hosts": {"aws-m4pro-7": {
@@ -212,6 +334,45 @@ class TransportTests(unittest.TestCase):
         result = mf.ssh_result(manifest, "aws-m4pro-7", proc)
         self.assertEqual(result.returncode, 7)
         self.assertEqual(result.stdout, "ready\n")
+
+    def test_a_lost_marker_keeps_the_transports_reason_on_the_last_line(self) -> None:
+        # A transport that refuses the hop prints its reason and no marker; the reason must survive, since
+        # observe_host keeps only the last stderr line.
+        manifest = self.route_manifest()
+        refused = "aws-enroll: only aws-m4pro-2..9 are enrollable; refusing cmux-lawrence\n"
+        proc = mf.ssh_result(manifest, "aws-m4pro-7", subprocess.CompletedProcess([], 2, "", refused))
+        last = proc.stderr.strip().splitlines()[-1]
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn(mf.REMOTE_STATUS_LOST, last)
+        self.assertIn("ssh exit 2", last)
+        self.assertIn("refusing cmux-lawrence", last)
+        proc = mf.ssh_result(manifest, "aws-m4pro-7", subprocess.CompletedProcess([], 0, "partial\n", ""))
+        self.assertEqual(proc.returncode, 255)
+        self.assertIn("ssh exit 0)", proc.stderr)
+
+    def test_observe_host_says_timed_out_or_status_lost_never_just_unreachable(self) -> None:
+        manifest = self.route_manifest()
+        refused = subprocess.CompletedProcess([], 2, b"", b"aws-enroll: refusing cmux-lawrence\n")
+        with mock.patch.object(mf.subprocess, "run", return_value=refused):
+            obs = mf.observe_host(manifest, "aws-m4pro-7", b"true\n", 5)
+        self.assertFalse(obs["reachable"])
+        self.assertIn(mf.REMOTE_STATUS_LOST, obs["error"])
+        self.assertIn("refusing cmux-lawrence", obs["error"])
+        self.assertIn("refusing cmux-lawrence", obs["transport_stderr"])
+        self.assertTrue(mf.reach_failure(obs["error"]).startswith("status lost: "))
+        late = subprocess.TimeoutExpired([], 180, output=b"", stderr=b"still connecting\n")
+        with mock.patch.object(mf.subprocess, "run", side_effect=late):
+            obs = mf.observe_host(manifest, "aws-m4pro-7", b"true\n", 180)
+        self.assertEqual(obs["error"], "probe timed out after 180s")
+        self.assertEqual(obs["transport_stderr"], "still connecting\n")
+        self.assertEqual(mf.reach_failure(obs["error"]), "timed out: probe timed out after 180s")
+        self.assertEqual(mf.reach_failure("Connection refused"), "unreachable: Connection refused")
+        # An ordinary host whose receipt is lost reads the same way.
+        plain = {"ssh_user": "cmux", "hosts": {"build-mini-1": {}}}
+        with mock.patch.object(mf.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"user\tcmux\n", b"")):
+            obs = mf.observe_host(plain, "build-mini-1", b"true\n", 5)
+        self.assertFalse(obs["reachable"])
+        self.assertIn(f"{mf.REMOTE_STATUS_LOST} (no status line; ssh exit 0)", obs["error"])
 
     def test_incomplete_route_fails_closed(self) -> None:
         manifest = self.route_manifest()
@@ -1527,6 +1688,114 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(checks["secrets"], {"state": "ok", "detail": "none readable by builder", "fix": "", "group": ""})
         self.assertEqual(list(checks)[-1], "secrets")
 
+    # POOL_USER (cmuxterm-hq#18007): PR pool runners run as runner.poolUser, so its reads decide the verdict.
+    POOL = "cmux-pr-runner"
+
+    def pool_text(self, *entries: str, done: str | None = POOL, home: str = "/Users/cmux-pr-runner",
+                  **kwargs: object) -> str:
+        lines = [f"pf_pool_user\t{self.POOL}", f"pf_pool_home\t{home}"]
+        lines += [f"pf_pool_secret\t{e}" for e in entries]
+        if done:
+            lines.append(f"pf_pool_secret_done\t{done}")
+        return preflight_text(**kwargs) + "pf_home\t/Users/builder\n" + "\n".join(lines) + "\n"
+
+    def set_pool(self) -> None:
+        self.manifest["hosts"]["build-mini-1"].setdefault("overrides", {})["runner"] = {"poolUser": self.POOL}
+
+    def test_pool_probe_lines_parse(self) -> None:
+        text = self.pool_text("/Users/builder/.ssh/id_ed25519|eacces", "/Users/Shared/a|b.token|readable",
+                              "/Users/builder/.netrc|errno-ENOENT")
+        pf = mf.parse_probe(text)["preflight"]
+        self.assertEqual(pf["pool_user"], self.POOL)
+        self.assertEqual(pf["pool_home"], "/Users/cmux-pr-runner")
+        self.assertEqual(pf["pool_secrets"], [{"path": "/Users/builder/.ssh/id_ed25519", "state": "eacces"},
+                                              {"path": "/Users/Shared/a|b.token", "state": "readable"},
+                                              {"path": "/Users/builder/.netrc", "state": "errno-ENOENT"}])
+        self.assertEqual(pf["pool_secrets_done"], self.POOL)
+        plain = mf.parse_probe(preflight_text())["preflight"]
+        self.assertEqual((plain["pool_user"], plain["pool_secrets"], plain["pool_secrets_done"]), (None, [], None))
+
+    def test_preflight_script_passes_the_pool_user(self) -> None:
+        self.assertIn(b"POOL_USER=''\n", mf.preflight_script(self.manifest, "build-mini-1"))
+        self.set_pool()
+        self.assertIn(b"POOL_USER=cmux-pr-runner\n", mf.preflight_script(self.manifest, "build-mini-1"))
+        for bad in ("root", "Has Space", 3, "x;rm"):
+            self.manifest["hosts"]["build-mini-1"]["overrides"]["runner"]["poolUser"] = bad
+            self.assertIn(b"POOL_USER=''\n", mf.preflight_script(self.manifest, "build-mini-1"))
+
+    def test_pool_user_getting_eacces_everywhere_is_ok(self) -> None:
+        self.set_pool()
+        key = "/Users/builder/.ssh/id_ed25519"
+        # No login runners: the login user's own read is only shown.
+        result = self.result(self.pool_text(f"{key}|eacces", "/Users/Shared/cmux-build-fleet/secrets/r2.token|eacces",
+                                            secrets=(), runners=()))
+        self.assertEqual(result["checks"]["secrets"], {
+            "state": "ok", "detail": f"none readable by {self.POOL}, the user PR jobs run as (2 files give it EACCES)",
+            "fix": "", "group": ""})
+        self.assertTrue(result["ready"], result)
+
+    def test_a_file_the_pool_user_can_open_fails(self) -> None:
+        self.set_pool()
+        key, token = "/Users/builder/.ssh/id_ed25519", "/Users/cmux-pr-runner/.secrets/gh.token"
+        result = self.result(self.pool_text(f"{key}|eacces", f"{token}|readable", runners=()))
+        check = result["checks"]["secrets"]
+        self.assertEqual((check["state"], check["group"]), ("fail", "person"))
+        self.assertEqual(check["detail"], f"readable by {self.POOL}, the user PR jobs run as: {token}")
+        self.assertIn("cmuxterm-hq#18007", check["fix"])
+        self.assertIn("EACCES", check["fix"])
+        self.assertFalse(result["ready"])
+
+    def test_an_errno_other_than_eacces_fails(self) -> None:
+        self.set_pool()
+        key = "/Users/builder/.ssh/id_ed25519"
+        check = self.result(self.pool_text(f"{key}|errno-ENOENT", runners=()))["checks"]["secrets"]
+        self.assertEqual(check["state"], "fail")
+        self.assertEqual(check["detail"], f"readable by {self.POOL}, the user PR jobs run as: {key} (errno-ENOENT)")
+
+    def test_an_incomplete_pool_read_is_unknown_and_blocks(self) -> None:
+        self.set_pool()
+        for text in (self.pool_text("/Users/builder/.netrc|eacces", done=None, runners=()),
+                     self.pool_text(done="builder", runners=()), preflight_text(runners=())):
+            result = self.result(text)
+            check = result["checks"]["secrets"]
+            self.assertEqual((check["state"], check["group"]), ("unknown", "person"))
+            self.assertEqual(check["detail"],
+                             f"could not read the secret files as {self.POOL} (sudo -n -u {self.POOL} failed?)")
+            self.assertIn("cmuxterm-hq#18007", check["fix"])
+            self.assertFalse(result["ready"], result)
+        self.assertIn("secrets", mf.UNKNOWN_BLOCKS)
+
+    def test_accepted_secrets_cover_the_pool_users_home(self) -> None:
+        self.set_pool()
+        own, shared = "/Users/cmux-pr-runner/.config/gh/hosts.yml", "/Users/Shared/x.token"
+        self.manifest["hosts"]["build-mini-1"]["accepted_secrets"] = ["~/.config/gh/hosts.yml", shared]
+        result = self.result(self.pool_text(f"{own}|readable", f"{shared}|readable", runners=()))
+        check = result["checks"]["secrets"]
+        self.assertEqual(check["state"], "info")
+        self.assertEqual(check["detail"], f"none readable by {self.POOL}, the user PR jobs run as (0 files give it "
+                                          f"EACCES); accepted: {own}, {shared}")
+        self.assertTrue(result["ready"], result)
+
+    def test_login_user_secrets_with_a_pool_user(self) -> None:
+        self.set_pool()
+        key = "/Users/builder/.ssh/id_ed25519"
+        # The login user runs no runners: its own reads are information.
+        check = self.result(self.pool_text(f"{key}|eacces", secrets=(key,), runners=()))["checks"]["secrets"]
+        self.assertEqual(check["state"], "info")
+        self.assertEqual(check["detail"], f"none readable by {self.POOL}, the user PR jobs run as (1 files give it "
+                                          f"EACCES); readable by builder, which runs no PR runners (poolUser "
+                                          f"{self.POOL}): {key}")
+        # The login user still has a runner registered: as today, its reads fail.
+        check = self.result(self.pool_text(f"{key}|eacces", secrets=(key,)))["checks"]["secrets"]
+        self.assertEqual((check["state"], check["group"]), ("fail", "person"))
+        self.assertEqual(check["detail"], f"readable by builder, the user PR jobs run as: {key}")
+        self.assertIn("cmuxterm-hq#595", check["fix"])
+
+    def test_without_a_pool_user_the_pool_lines_change_nothing(self) -> None:
+        key = "/Users/builder/.ssh/id_ed25519"
+        check = self.result(self.pool_text(f"{key}|readable", secrets=(key,)))["checks"]["secrets"]
+        self.assertEqual(check["detail"], f"readable by builder, the user PR jobs run as: {key}")
+
     def test_node_id_is_required_before_enrollment(self) -> None:
         checks = self.result(preflight_text(enroll_state=None, acceptance=None, node_id=None), host="small-mini")["checks"]
         self.assertEqual(checks["node"]["state"], "fail")
@@ -1672,6 +1941,34 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(lines[-1], "brew_as pin zig python@3.13")
         self.assertIn("brew unpin $f to upgrade it", "\n".join(lines))
         subprocess.run(["bash", "-n"], input="\n".join(lines), text=True, check=True)
+
+    def test_zig_is_installed_at_ghosttys_series_not_the_newest(self) -> None:
+        # 2026-11-27: brew install zig took 0.17.1 on cmux25-33 and cmux setup.sh refused it (Ghostty needs 0.16.x),
+        # so "setup: builds GhosttyKit" failed on every new mini. fix installs zig@0.16 and links it as bin/zig.
+        self.assertEqual((mf.zig_series("0.16.0"), mf.zig_series("0.16.2-dev.1"), mf.zig_series(None)),
+                         ("0.16", "0.16", None))
+        for text in (preflight_text(zig="0.17.1"), preflight_text(zig="0.17.1", zig_path="")):
+            result = self.result(text, zig_fallback="0.16.0")
+            check = result["checks"]["zig"]
+            self.assertEqual((check["state"], check["action"].get("zig_series")), ("fail", "0.16"), check)
+            self.assertIn("brew install zig@0.16", check["fix"])
+            mine, _ = mf.planned_actions(result)
+            brew = next(a for a in mine if a["kind"] == "brew")
+            self.assertEqual((brew["formulas"], brew["zig_series"]), (["zig"], "0.16"))
+            self.assertIn("zig@0.16 (as zig)", mf.describe(brew))
+        lines = mf.brew_commands("builder", ["rustup", "zig"], False, zig="0.16")
+        script = "\n".join(lines)
+        self.assertIn("for f in rustup; do", script)  # never the newest zig through the shared loop
+        self.assertIn("brew_as install zig@0.16", script)
+        self.assertIn("brew_as link --overwrite --force zig@0.16", script)
+        self.assertIn("brew_as unlink zig;", script)
+        self.assertNotIn("brew_as unpin", script)  # the unversioned keg keeps its pin
+        self.assertEqual(lines[-1], "brew_as pin rustup zig@0.16")
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        # Unknown minimum: plain zig as before; a malformed series is refused.
+        self.assertIn("for f in zig; do", "\n".join(mf.brew_commands("builder", ["zig"], False)))
+        with self.assertRaises(mf.Failure):
+            mf.brew_commands("builder", ["zig"], False, zig="0.16; rm -rf /")
 
     def test_missing_gh_is_brew_installed_and_left_unpinned(self) -> None:
         # cmux CI jobs call gh with GH_TOKEN and failed with FileNotFoundError on minis without it.
@@ -2004,6 +2301,12 @@ class PreflightScriptTests(unittest.TestCase):
                 if line.strip() and not line.strip().startswith("#")]
         # The update check reports the softwareupdate command line, not the sudo wrapper around it.
         body = [line.replace("grep -v '^[0-9]* sudo '", "") for line in body if not line.startswith("applying='")]
+        # The poolUser read (cmuxterm-hq#18007) is the one escalation: sudo -n (never a prompt) down to a
+        # non-admin account, running a read-only Python that opens and closes files.
+        pool = [line for line in body if "sudo" in line]
+        self.assertEqual(pool, ["(cd / && printf '%s\\0' \"${login_secrets[@]}\" | sudo -n -u \"$POOL_USER\" -H "
+                                "/usr/bin/python3 -I -c '"])
+        body = [line for line in body if line not in pool]
         for word in ("sudo", "rm ", "mv ", "cp ", "brew ", "install", "downloadComponent", "curl", "> ", ">>"):
             self.assertFalse([line for line in body if word in line.replace("2>", "").replace(">/dev/null", "")],
                              word)
@@ -2115,6 +2418,47 @@ class PreflightSecretsScriptTests(unittest.TestCase):
         self.assertNotIn(f"{tmp}/.config/gh/hosts.yml", later)
         self.assertNotIn(f"{tmp}/.docker/config.json", later)
         self.assertNotIn("sekrit", out + again)
+
+    @unittest.skipIf(os.geteuid() == 0, "root opens a mode-0 file")
+    def test_reads_as_the_pool_user_through_sudo(self) -> None:
+        # cmuxterm-hq#18007. A fake sudo runs the read as this user, with the pool home as HOME (what -H gives).
+        with tempfile.TemporaryDirectory() as tmp:
+            login, pool, bin_dir = Path(tmp) / "login", Path(tmp) / "pool", Path(tmp) / "bin"
+            for rel, text in ((login / ".secrets/open.env", "sekrit-open\n"), (login / ".secrets/locked.env", "sekrit-locked\n"),
+                              (pool / ".secrets/own.token", "sekrit-own\n"), (pool / ".ssh/id_rsa.pub", "ssh-rsa AAAA\n"),
+                              (pool / ".config/glaeda/.hidden.key", "sekrit-key\n"), (pool / ".netrc", "")):
+                rel.parent.mkdir(parents=True, exist_ok=True)
+                rel.write_text(text)
+            bin_dir.mkdir()
+            calls = Path(tmp) / "calls"
+            (bin_dir / "fake-sudo").write_text(
+                f"#!/bin/bash\necho \"$*\" >> {calls}\n[ \"$1 $2 $3 $4\" = '-n -u cmux-pr-runner -H' ] || exit 1\n"
+                f"shift 4\nexec env HOME={pool} \"$@\"\n")
+            (bin_dir / "fake-sudo").chmod(0o755)
+            header = ("CMUX_ROOT='~/cmux'\nXCODE_PIN=''\nWORKLOAD_PATH=/usr/bin\nWORKLOAD_TOOLS=''\nPYTHONS=''\n"
+                      "CANDIDATE_PIN=''\nENROLL_FLAGS=''\nPIN_FORMULAS=''\nPOOL_USER=cmux-pr-runner\n")
+            body = mf.PREFLIGHT_PROBE.read_text()
+            self.assertEqual(body.count("| sudo -n -u"), 1)
+            body = body.replace("| sudo -n -u", f"| {bin_dir}/fake-sudo -n -u")
+            # The login user reads locked.env during its walk; the pool user does not, by the time it looks.
+            body = body.replace('  login_secrets+=("$f")\n',
+                                f'  login_secrets+=("$f")\n  case "$f" in */locked.env) chmod 000 "$f" ;; esac\n')
+            script = mf.PROBE.read_text() + "\n" + header + body
+            run = subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True,
+                                 env={"HOME": os.fspath(login), "PATH": "/usr/bin:/bin"}, timeout=60)
+            (login / ".secrets/locked.env").chmod(0o600)
+            pf = mf.parse_probe(run.stdout)["preflight"]
+            ran = calls.read_text() if calls.exists() else ""
+        if not ran:
+            self.skipTest("no developer directory: the probe skips /usr/bin/python3")
+        self.assertEqual(pf["pool_user"], "cmux-pr-runner")
+        self.assertEqual(pf["pool_home"], os.fspath(pool))
+        import pwd
+        self.assertEqual(pf["pool_secrets_done"], pwd.getpwuid(os.geteuid()).pw_name)
+        self.assertEqual(sorted((e["path"], e["state"]) for e in pf["pool_secrets"] if e["path"].startswith(tmp)), sorted([
+            (f"{login}/.secrets/open.env", "readable"), (f"{login}/.secrets/locked.env", "eacces"),
+            (f"{pool}/.secrets/own.token", "readable"), (f"{pool}/.config/glaeda/.hidden.key", "readable")]))
+        self.assertNotIn("sekrit", run.stdout)
 
 
 def morning_text() -> str:
@@ -2355,7 +2699,8 @@ class SudoPlanTests(unittest.TestCase):
         order = [script.index(s) for s in ("sudo -v", "sudo xcode-select -s /Applications/Xcode.app",
                                            "xcodebuild -license accept", "xcodebuild -runFirstLaunch",
                                            "sudo pmset -c sleep 0", "sudo pmset -a autorestart 1",
-                                           "sudo -H -u admin /usr/bin/perl -e \"$brew_bound\" 1800 env HOMEBREW_NO_ASK=1 /opt/homebrew/bin/brew", "for f in rustup zig",
+                                           "sudo -H -u admin /usr/bin/perl -e \"$brew_bound\" 1800 env HOMEBREW_NO_ASK=1 /opt/homebrew/bin/brew", "for f in rustup;",
+                                           "brew_as link --overwrite --force zig@0.16",
                                            "for t in cargo rustc rustdoc rustup",
                                            'sudo -H -u admin ln -s "/opt/homebrew/opt/rustup/bin/$t"')]
         self.assertEqual(order, sorted(order))
@@ -2563,8 +2908,10 @@ class FixLibraryTests(unittest.TestCase):
                          ["""trap 'rm -f "$HOME/.local/state/glaeda/mini-fleet/step.lock/pid"; rmdir "$HOME/.local/state/glaeda/mini-fleet/step.lock" 2>/dev/null || true' EXIT""",
                           'rm -f "$(held_dir)/$(basename "$dir")"',
                           'rm -f "$(held_dir)/$(basename "$dir")"'])
-        # ...and perl's unlink of the drain waiter entry ios_runtime itself published.
-        self.assertEqual([line.strip() for line in body if "unlink" in line], ['sub leave { unlink $waiter if $waiter ne ""; print STDERR "glaeda-mini-fleet: $_[1]\\n" if $_[1]; exit $_[0] }'])
+        # ...and perl's unlink of the drain waiter entry ios_runtime itself published, and host_drain's own entry.
+        self.assertEqual([line.strip() for line in body if "unlink" in line],
+                         ['$SIG{$_} = sub { unlink $waiter; exit 0 } for qw(TERM INT HUP);', 'unlink $waiter;',
+                          'sub leave { unlink $waiter if $waiter ne ""; print STDERR "glaeda-mini-fleet: $_[1]\\n" if $_[1]; exit $_[0] }'])
         self.assertFalse([line for line in body if "simctl runtime delete" in line or "simctl delete" in line])
 
     def test_glaeda_setup_preserves_headless_mode(self) -> None:
@@ -3230,6 +3577,16 @@ class ShareTests(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertEqual(placed.read_bytes(), b"something else")
 
+    def test_a_copy_below_the_minimum_rate_fails_fast_not_after_the_timeout(self) -> None:
+        """share_recv exits 75 when the copy gains too little; share_one says so instead of "rerun to resume"."""
+        self.manifest["hosts"]["build-mini-2"]["lan_ip"] = "10.0.8.7"
+        codes = iter([1, mf.SHARE_TOO_SLOW])  # share_have: absent; the copy pipeline: too slow
+        with mock.patch.object(mf, "routed_ssh_stream", side_effect=lambda *a, **k: next(codes)):
+            ok, detail = mf.share_one(self.manifest, "xcode", "build-mini-1", "build-mini-2",
+                                      ["/Applications/Xcode.app", "1", "1"], None, True)
+        self.assertFalse(ok)
+        self.assertTrue(detail.startswith("too slow:"), detail)
+
     def test_share_command_needs_a_source_and_refuses_never_touch(self) -> None:
         for argv, error in ((["share", "xcode", "build-mini-2"], "--from HOST"),
                             (["share", "xcode", "build-mini-2", "--from", "coordinator-mini"], "never_touch"),
@@ -3272,7 +3629,8 @@ class ShareTests(unittest.TestCase):
             self.assertEqual((ok, detail), (True, "Homebrew in /opt/homebrew (from build-mini-2)"))
             mf.fetch_homebrew(self.manifest, "build-mini-1", None, None)
         (host, command, options), (_, plain, plain_options) = calls
-        self.assertEqual((host, options, plain_options), ("build-mini-1", ("-A",), ()))
+        # ControlPath=none: a multiplexed master opened without -A forwards no agent.
+        self.assertEqual((host, options, plain_options), ("build-mini-1", ("-A", "-o", "ControlPath=none"), ()))
         self.assertTrue(remote_call(command).endswith(
             f"homebrew_fetch {mf.HOMEBREW_REPO} ssh://builder@10.0.8.5/opt/homebrew"), remote_call(command))
         self.assertTrue(remote_call(plain).endswith(f"homebrew_fetch {mf.HOMEBREW_REPO}"))
@@ -3287,6 +3645,76 @@ class ShareTests(unittest.TestCase):
         self.assertIn("waits for --from HOST, a host that has it", waiting[0])
         planned = mf.fix_host(self.manifest, "build-mini-1", result, False, None, seed="build-mini-2")["planned"]
         self.assertTrue(planned[0].startswith("xcode: copy /Applications/Xcode_26.6.app"))
+
+    def test_every_declared_xcode_is_provisioned_beside_the_pin(self) -> None:
+        # Leo, 2026-11-26: "and also just have more xcode versions installed". A workflow asking for xcode-27.0
+        # waited with no carrier (cmux run 45717448413): an Xcode declared beside the pin is copied like the pin.
+        extra = {"path": "/Applications/Xcode_27.0.app", "version": "27.0", "build": "27A266a"}
+        self.manifest["defaults"]["xcode"]["apps"].append(dict(extra))
+        obs = observed(**{"build-mini-1": preflight_text()})["hosts"]["build-mini-1"]
+        result = mf.preflight_host(self.manifest, "build-mini-1", obs)
+        check = result["checks"]["xcode 27.0"]
+        self.assertEqual((check["state"], check["group"]), ("todo", "self"))
+        self.assertEqual(check["action"], {"kind": "xcode_share", **extra})
+        self.assertEqual(result["checks"]["xcode"]["state"], "ok")  # the pin is unchanged
+        self.assertTrue(result["ready"])  # a missing extra Xcode never blocks the host's pin work
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(mf, "prepare_seed", side_effect=lambda m, src, thing, log, yes=True, args=None:
+                                  (calls.append(("seed", thing, args)), None)[1]), \
+                mock.patch.object(mf, "share_one", side_effect=lambda m, thing, src, dst, a, log, yes:
+                                  (calls.append(("share", thing, a)), (True, ""))[1]), \
+                mock.patch.object(mf, "fix_call", return_value=0), \
+                mock.patch.object(mf, "operator_candidate", return_value=self.candidate):
+            mf.fix_host(self.manifest, "build-mini-1", result, True, Path(tmp), seed="build-mini-2")
+        args = ["/Applications/Xcode_27.0.app", "27.0", "27A266a"]
+        self.assertIn(("seed", "xcode", args), calls)
+        self.assertIn(("share", "xcode", args), calls)
+        # Short of disk: a person frees it first, and fix copies nothing.
+        low = preflight_text().replace("disk\t/System/Volumes/Data|460|220", "disk\t/System/Volumes/Data|460|35")
+        tight = mf.preflight_host(self.manifest, "build-mini-1",
+                                  observed(**{"build-mini-1": low})["hosts"]["build-mini-1"])["checks"]["xcode 27.0"]
+        self.assertEqual((tight["state"], tight["group"]), ("todo", "person"))
+        self.assertNotIn("action", tight)
+        self.assertIn(f"needs {mf.XCODE_COPY_GIB + 30}", tight["detail"])
+        # Installed but unlicensed: sudo-plan accepts its licence with its own developer directory.
+        have = preflight_text() + "xcode_app\t/Applications/Xcode_27.0.app|dir|27.0|27A266a\n" \
+            "xcode_ready\t/Applications/Xcode_27.0.app|needed|done\n"
+        checks = mf.preflight_host(self.manifest, "build-mini-1",
+                                   observed(**{"build-mini-1": have})["hosts"]["build-mini-1"])["checks"]
+        self.assertEqual(checks["xcode 27.0"]["action"],
+                         {"kind": "licence", "developer": "/Applications/Xcode_27.0.app/Contents/Developer"})
+
+    def test_an_xcode_copy_runs_beside_a_build_and_a_busy_seed_still_seeds(self) -> None:
+        # 2026-11-26: fix --wait for Xcode 27.0 on four busy fleet minis copied nothing for an hour: the targets'
+        # build workers free the host lock only between jobs, and every seed that had 27.0 was busy too
+        # (share_prepare exit 20). An Xcode lands on its own path, staged and moved in whole, which no job reads.
+        self.assertIn("xcode_share", mf.BUSY_HOST_REPAIRS)
+        self.assertNotIn("metal", mf.BUSY_HOST_REPAIRS)
+        args = ["/Applications/Xcode_27.0.app", "27.0", "27A266a"]
+        for thing, gate in (("xcode", "lock reservation; "), ("candidate", "lock; ")):
+            commands, options_seen = [], []
+            with mock.patch.object(mf, "lan_address", return_value=("10.0.8.7", "10.0.8.7")), \
+                    mock.patch.object(mf, "ssh_stream", side_effect=lambda n, u, c, log, stdin=b"", timeout=None, options=():
+                                      (commands.append(c), options_seen.extend(options),
+                                       1 if remote_call(c).startswith("share_have ") else 0)[2]):
+                ok, _ = mf.share_one(self.manifest, thing, "build-mini-1", "build-mini-2", args, None, True)
+            self.assertTrue(ok, thing)
+            # Every command carries the whole library; the call line is what names the step and its gate.
+            have, pipeline, finish = commands
+            self.assertTrue(remote_call(have).startswith("share_have " + thing), remote_call(have))
+            self.assertIn(gate + "share_recv " + thing, pipeline, thing)
+            self.assertTrue(remote_call(finish).startswith(gate + "share_finish " + thing), (thing, remote_call(finish)))
+            self.assertIn("ControlPath=none", " ".join(map(str, options_seen)), thing)
+        # The seed's check is read-only for an Xcode (no step lock, no host gate); a Metal export keeps both.
+        for thing, func in (("xcode", "share_source"), ("metal", "share_prepare")):
+            seen = []
+            mf.SEEDS_READY.clear()
+            with mock.patch.object(mf, "ssh_stream", side_effect=lambda n, u, c, log, stdin=b"", timeout=None, options=():
+                                   (seen.append(remote_call(c)), 0)[1]):
+                self.assertIsNone(mf.prepare_seed(self.manifest, "build-mini-1", thing, None, True, args=args))
+            self.assertTrue(seen[0].startswith(func if thing == "xcode" else "lock; " + func), seen)
+        mf.SEEDS_READY.clear()
 
 
 def run_command(texts: dict[str, str], *extra: str, tokens: list[str] | None = None,
@@ -3376,6 +3804,37 @@ class OnboardTests(unittest.TestCase):
 
     def run_onboard(self, texts: dict[str, str], *extra: str, **kwargs: object) -> tuple[int, str, list]:
         return run_command(texts, *extra, **kwargs)
+
+    def test_a_preflight_failure_leaves_the_log_the_table_names(self) -> None:
+        lost = {"host": "build-mini-1", "reachable": False,
+                "error": "glaeda-mini-fleet: remote status lost (no status line; ssh exit 2; it said: refused)",
+                "transport_stderr": "aws-enroll: refusing the jump\n"}
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(mf, "observe", return_value={"hosts": {"build-mini-1": lost}}), \
+                mock.patch.object(mf, "host_check", return_value=None), \
+                mock.patch.object(mf, "ssh_stream", side_effect=AssertionError("nothing runs past preflight")):
+            code = mf.main(["onboard", "build-mini-1", "--manifest", os.fspath(EXAMPLE), "--log-dir", tmp, "--yes"])
+            log = Path(tmp) / "build-mini-1.log"
+            self.assertTrue(log.exists(), out.getvalue())
+            text = log.read_text()
+        self.assertEqual(code, 1)
+        row = [line for line in out.getvalue().splitlines() if line.startswith("build-mini-1")][-1]
+        self.assertIn("status lost: glaeda-mini-fleet: remote status lost", row)
+        self.assertTrue(row.endswith(os.fspath(log)), row)
+        self.assertIn("gate: free; preflight", text)
+        self.assertIn("probe: glaeda-mini-fleet: remote status lost", text)
+        self.assertIn("aws-enroll: refusing the jump", text)  # the transport's own words, not just the summary
+        self.assertIn("preflight: status lost:", text)
+        self.assertIn("done: preflight: status lost:", text)
+
+    def test_a_held_host_has_a_log_too(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(mf, "observe", side_effect=AssertionError("a held host is not probed")), \
+                mock.patch.object(mf, "host_check", return_value="reserved by someone"):
+            code = mf.main(["onboard", "build-mini-1", "--manifest", os.fspath(EXAMPLE), "--log-dir", tmp, "--yes"])
+            text = (Path(tmp) / "build-mini-1.log").read_text()
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("gate: held: reserved by someone, skipped", text)
 
     def test_dry_run_prints_the_plan_and_touches_nothing(self) -> None:
         code, out, calls = self.run_onboard({"build-mini-1": self.fresh(), "build-mini-2": morning_text()})
@@ -3738,7 +4197,7 @@ class RepairTests(unittest.TestCase):
         code, out, calls = run_command({"build-mini-1": on_candidate()}, "--yes", command="repair",
                                        manifest=self.manifest, after=after)
         self.assertEqual(code, 0, out)
-        order = ("lock; glaeda_sync " + "d" * 40, "candidate_check", "lock reservation; runner_hold 2400", "host_check",
+        order = ("lock reservation; glaeda_sync " + "d" * 40, "candidate_check", "lock reservation; runner_hold 2400", "host_check",
                  ENROLL, "lock none; runner_release")
         self.assertEqual([next(k for k in order if k in remote_call(c[1])) for c in calls], list(order))
         enroll = calls_to(calls, ENROLL)[0]
@@ -3897,7 +4356,7 @@ class UpgradeTests(unittest.TestCase):
         code, out, calls, _ = self.upgrade(fleet, "--yes", "--glaeda-ref", "e" * 40, after=after)
         self.assertEqual(code, 0, out)
         syncs = [remote_call(c[1]) for c in calls_to(calls, "glaeda_sync")]
-        self.assertEqual(syncs, ["lock; glaeda_sync " + " ".join(["e" * 40, *mf.ENROLL_FLAGS])] * 2)
+        self.assertEqual(syncs, ["lock reservation; glaeda_sync " + " ".join(["e" * 40, *mf.ENROLL_FLAGS])] * 2)
         # A blocking unknown still blocks when the old checkout is the only failure.
         unknown = {h: re.sub(r"pf_pmset\t.*\n", "", text) for h, text in fleet.items()}
         code, out, calls, _ = self.upgrade(unknown)
@@ -4736,8 +5195,13 @@ class ReservationScriptShapeTests(unittest.TestCase):
             subprocess.run(["bash", "-n"], input=script, text=True, check=True)
 
     def test_ssh_command_is_batch_mode_and_quoted(self) -> None:
-        with mock.patch.object(mf.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"absent\n", b"")) as run:
+        done = subprocess.CompletedProcess([], 0, b"absent\n\n__GLAEDA_REMOTE_STATUS__:0\n", b"")
+        with mock.patch.object(mf.subprocess, "run", return_value=done) as run:
             self.assertEqual(mf.read_reservation("build-mini-1", "cmux")["state"], "absent")
+        # Tailscale SSH exits 0 whatever ran: an answer without its receipt is never read as one.
+        lost = subprocess.CompletedProcess([], 0, b"absent\n", b"")
+        with mock.patch.object(mf.subprocess, "run", return_value=lost):
+            self.assertEqual(mf.read_reservation("build-mini-1", "cmux")["state"], "error")
         argv = run.call_args.args[0]
         self.assertEqual(argv[:8], [mf.SSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-l", "cmux", "build-mini-1"])
         self.assertTrue(argv[8].startswith("( /bin/bash -c "))
@@ -4750,6 +5214,26 @@ class RemoteStatusTests(unittest.TestCase):
         output = b"remote output\n__GLAEDA_REMOTE_STATUS__:7\n"
         self.assertEqual(mf.remote_result(output, 0), (7, b"remote output"))
 
+    def test_a_missing_receipt_is_never_a_success(self) -> None:
+        self.assertEqual(mf.remote_result(b"half an answer\n", 0), (255, b"half an answer\n"))
+        self.assertEqual(mf.remote_result(b"", 3), (3, b""))
+        with tempfile.TemporaryDirectory() as tmp, open(Path(tmp) / "h.log", "w+b") as log:
+            code = mf.run_remote_logged(["/bin/sh", "-c", "echo partial"], log)
+            log.seek(0)
+            text = log.read().decode()
+        self.assertEqual(code, 255)
+        self.assertIn("partial", text)
+        self.assertIn(f"{mf.REMOTE_STATUS_LOST} (no status line; ssh exit 0)", text)
+
+    def test_a_late_receipt_is_a_timeout_in_the_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, open(Path(tmp) / "h.log", "w+b") as log:
+            code = mf.run_remote_logged(["/bin/sh", "-c", "echo started; sleep 30"], log, timeout=0.5)
+            log.seek(0)
+            text = log.read().decode()
+        self.assertEqual(code, 124)
+        self.assertIn("started", text)  # written as it came, before the bound ended the step
+        self.assertIn("timed out after 0.5s", text)
+
     def test_ssh_stream_adds_a_remote_status_receipt(self) -> None:
         with mock.patch.object(mf, "run_remote_logged", return_value=0) as run:
             self.assertEqual(mf.ssh_stream("host", "user", "false", None), 0)
@@ -4757,6 +5241,51 @@ class RemoteStatusTests(unittest.TestCase):
         self.assertIn("( false", command)
         self.assertIn("_glaeda_remote_status=$?", command)
         self.assertTrue(command.endswith("; exit 0"))
+
+
+class StartDrainTest(unittest.TestCase):
+    def test_the_drain_keeps_its_stdin_so_the_waiter_lives_until_closed(self) -> None:
+        # The library's `exec </dev/null` (no KEEP_STDIN) ended host_drain's perl at once: the waiter entry vanished
+        # and an AWS onboard --wait sat at a host lock that never freed (aws-m4pro-2 and -7, 2026-11-22).
+        with mock.patch.object(mf.subprocess, "Popen") as popen:
+            mf.start_drain({"hosts": {"aws-m4pro-2": {"ssh_user": "ec2-user"}}}, "aws-m4pro-2")
+        command = popen.call_args.args[0][-1]
+        self.assertIn("KEEP_STDIN=1", command)
+        self.assertIn("host_drain", command)
+
+
+class LanFallbackTests(unittest.TestCase):
+    """An untagged tailnet node drops port 22; its manifest lan_ip is the way in (cmux25-34, 2026-11-27)."""
+    MANIFEST = {"hosts": {"new": {"lan_ip": "172.20.22.58"}, "up": {"lan_ip": "172.20.22.9"},
+                          "aws": {"lan_ip": "172.20.22.7", "ssh_jump_host": "cmux-lawrence"}, "bare": {}}}
+
+    def probe(self, address, timeout):
+        if address[0] == "new":
+            raise OSError("timed out")
+        return mock.Mock()
+
+    def test_only_a_silent_name_goes_to_its_lan_address(self):
+        with mock.patch.object(mf.socket, "create_connection", side_effect=self.probe), \
+                mock.patch.dict(os.environ, {"GLAEDA_MINI_FLEET_LAN": "1"}):
+            path, names = mf.lan_fallback(self.MANIFEST, ["new", "up", "aws", "bare"])
+        self.assertEqual(names, ["new"])
+        text = Path(path).read_text()
+        self.assertIn("Host new\n  HostName 172.20.22.58\n  HostKeyAlias new\n", text)
+        self.assertNotIn("Host up", text)
+        self.assertTrue(text.rstrip().endswith("Include /etc/ssh/ssh_config"))
+
+    def test_nothing_when_every_name_answers_or_it_is_off(self):
+        with mock.patch.object(mf.socket, "create_connection", return_value=mock.Mock()):
+            self.assertEqual(mf.lan_fallback(self.MANIFEST, ["up"]), (None, []))
+        with mock.patch.dict(os.environ, {"GLAEDA_MINI_FLEET_LAN": "0"}):
+            self.assertEqual(mf.lan_fallback(self.MANIFEST, ["new"]), (None, []))
+
+    def test_every_local_ssh_starts_with_the_shared_argv(self):
+        source = (ROOT / "scripts" / "glaeda-mini-fleet").read_text()
+        local = [l for l in source.splitlines() if "[SSH," in l]
+        self.assertEqual(len(local), 2, local)
+        self.assertIn("return [SSH, *SSH_LAN]", local[0])
+        self.assertIn("inner = [SSH,", local[1], "only the hop a fleet host runs uses plain SSH")
 
 
 if __name__ == "__main__":

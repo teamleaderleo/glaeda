@@ -20,6 +20,13 @@ but still installs through `glaeda-mini-fleet upgrade` (below).
    "latest". `release.json` also carries a hash-attested policy derived from the exact first-parent
    diff: docs/tests are low risk, ordinary runtime changes are normal risk, and updater, installer,
    runner, release, security, persistence, rollback, or ambiguous changes are high risk.
+
+   The Rust binaries (glaeda, glaeda-worktree-reclaim, fleet-cas) are built once per Rust inputs, not once
+   per push: an actions/cache entry keyed on each set's tracked input blobs, the target and `rustc -Vv`
+   (`scripts/release_build_cache.py`) holds them, so a push that changes only scripts or docs, most of them,
+   reuses the bytes an earlier release built and skips cargo. A hit is used only when the binaries' cargo
+   dep-info names no checkout file the key missed; a changed set builds, with its dependencies restored from
+   a cache keyed on the lock files. Only `main` writes these entries.
 2. **Canary.** The same workflow points `canary.json` at the new release, but only if the new
    commit descends from the current canary, so a slow build never moves canary backwards.
    The `ota-channels` release holds the only mutable files, each with one writer:
@@ -76,6 +83,11 @@ but still installs through `glaeda-mini-fleet upgrade` (below).
    refreshed, a newer one kept) and `hook-history.json` (the SHA-256 of every version of those two
    files, so a newer hook is never downgraded). The canary hosts run no runners, so a hook change is
    gated by CI, the signed policy soak and these checks, not by a canary status.
+   Runners in another account get the same refresh (glaeda-update step 7b): each `runner.poolUser` (an AWS Mac's
+   PR runners, in `cmux-pr-runner`) and `runner.dedicated` user the staged `~/glaeda-runner/mini-fleet.json`
+   names is refreshed through `sudo -n -u ACCOUNT` from a copy of the release's runner files under /tmp. Before
+   it, those hooks only changed on a fleet `--apply`, and converge.json never listed them; a refusal is now a
+   blocked runner `~ACCOUNT` in converge.json.
    The same run brings `~/.local/bin/glaeda-promotion-admit` (HQ's nightly promotion lease runs it
    over ssh; `glaeda-cmux-runner-fleet --apply` installs it on every member it stages) to the
    release's bytes on those runner minis: installed when missing, replaced when `hook-history.json`
@@ -99,6 +111,25 @@ but still installs through `glaeda-mini-fleet upgrade` (below).
    backed-off hours), as an error when the reason is one retrying cannot clear (a quarantined or
    refused release, a hook `--refresh-hooks` keeps), and `ota_stale` when no run has finished for
    three hours. ci-dash shows both in Health, from the report the probe forwards.
+   A new release restarts the host's `since`, but each stale runner row in `running.hooks` keeps its
+   own `staleSince` while its hook bytes stay the same, and `alertAfter` counts from the oldest of
+   them: a runner left on one hook through several releases pages two hours after it fell behind,
+   not two hours after the latest release (before, a ring that released every half hour never let
+   a stuck runner reach `alertAfter`).
+
+   **Unit deploy ownership.** Every host unit has one deploy path; the path that installs the unit
+   also owns refreshing its executable and arguments:
+
+   | Unit family | Unit installer / deploy path |
+   | --- | --- |
+   | `glaeda-update` LaunchAgent or `glaeda-update.timer`/`.service` | `glaeda-update` (the host's OTA timer and service) |
+   | Seed archive LaunchDaemon and seed scripts | `glaeda-seed-archive install --apply`; later bytes for already-installed seed scripts are refreshed by `glaeda-update` |
+   | Fleet-CAS store and store-GC LaunchDaemons | The registry's `glaeda-fleet-cas-rollout ... --apply`, which stages the installer and runs `glaeda-fleet-cas` on the store host |
+
+   `glaeda-update` never creates a missing seed role, fleet-CAS bundle, or fleet-CAS unit. A host
+   that runs one of those units must therefore have its registry installer row (or the seed
+   installer) as the deploy source. This keeps a unit's installed bytes, arguments, and service
+   manager state on the same path that can make them current.
 4. **Canary health.** A canary host with an authenticated `gh` posts the commit status
    `glaeda-ota/<host>` (success or failure) on the release commit. Its gh calls ride out a spent
    REST quota: a reset within five minutes is waited for, rate limits and transient errors are
@@ -146,19 +177,40 @@ End to end, by design: the release is published about 5 minutes after the merge 
 hosts see it within a minute and report after their install and health check, the second canary's
 success starts a promote run that moves stable (about a minute for the run), and every host (an idle
 runner's hook too) installs it within another minute plus its install: about 10 minutes from merge to
-a runner's hook. A busy runner takes the hook at its next gap between jobs. With one canary awake,
-stable waits out the 15-minute soak and that canary's next full run (up to 10 minutes) dispatches the
-promote run.
+a runner's hook. A busy runner takes the hook at its next gap between jobs. With one canary awake (or
+the second late or pending), stable waits out the 15-minute soak, and that canary's minute probe starts a
+full run as the soak ends, which dispatches the promote run: about 16 minutes from publication. Until
+2026-11-24 that dispatch waited for the canary's next scheduled full run, up to 10 minutes later.
 Before 2026-11-17 the same path took 23 to 50 minutes (a 15-minute soak, then a 10-13 minute poll and
 up to 15 more for the mirror).
+
+## Fast path for glaeda-gh
+
+The rings above stay the reconciler. Before they run, a merge to `main` also reaches each host's glaeda-gh
+on a faster path:
+
+- **Trigger.** The daemon's main watch (`MainWatch` in `scripts/glaeda-gh`) reads `main` with `git ls-remote`
+  every few seconds. When `main` moves, it starts the operator's `fast-patch glaeda COMMIT` with
+  `FAST_PATCH_TRIGGER=main-watch`.
+- **Swap.** fast-patch fetches the commit, swaps the installed script, and waits for the daemon to report it.
+  The daemon reports it through daemon.json's `scriptSha256`.
+- **Wake.** `ScriptWake` stats the script every 0.5 s. On new content it ends the running tick at its next
+  request boundary and wakes serve's sleep.
+- **Re-exec.** serve then decides with `reexec_due`:
+  - Land judgments in flight are handed to the next daemon.
+  - Only a claimed land step holds or drains the re-exec (`land_busy`). A read is judged again after the
+    restart.
+- **Rollback.** fast-patch rolls back when the daemon is not on the new bytes within its bound.
+- **Record.** Every run appends a line to `~/.local/state/fast-patch/runs.jsonl`. The line carries
+  `seconds`, `fetchedS` and `swapS`, plus `deferred` when land work held the hand-over.
 
 ## Rings
 
 | Host | Ring | Why |
 | --- | --- | --- |
-| Air Blue | canary | Leo's Mac; `gh` is authenticated, so it reports health |
-| Big Red | canary | always on; reports health when the Mac is asleep |
-| Cosmic Gray | canary | a second Mac; one more chance that some canary reports |
+| Air Blue | canary | Leo's Mac; `gh` is authenticated, so it reports health, usually 3-4 minutes after publication |
+| Cosmic Gray | canary | a second Mac, the quorum's second host; busy, so it often reports after the soak or posts `pending` (a health check or `gh auth token` timing out) |
+| Big Red | stable | not a canary since 2026-10-31 (leo-workspace `machines/host-baseline.json` `glaeda_ota`); it posts no status |
 | manaflow minis | stable | build hosts: take only what a canary has run healthy for 15 minutes and none failed; download from the fleet mirror |
 
 Set a host's ring once with `glaeda-mini-setup --apply --ota-ring canary` (or `stable`). The
@@ -180,6 +232,8 @@ repository.
 **The fork's `main` takes no merges.** Its ruleset 26619652 ("main: deploy keys only") blocks
 every update to `main` except a push made with a deploy key. A pull request opened in the fork
 still runs Verify but cannot merge ("Cannot update this protected ref."): merge it here instead.
+`glaeda-gh land manaflow-ai/glaeda#N` does that: it carries the head to `carry/manaflow-ai-glaeda-N` here, opens one
+PR naming the original and lands it pinned (CONTRIBUTING.md, "How to land a glaeda PR").
 On 11-04 two pull requests merged straight into the fork's `main` and stalled the sync for about
 20 hours on a conflict. A ruleset cannot name one deploy key, so the bypass covers both of the
 fork's write keys: the sync's (`SYNC_MIRROR_DEPLOY_KEY`, kept here) and `mirror.yml`'s tag key
@@ -265,6 +319,7 @@ gh workflow run mirror.yml --repo manaflow-ai/glaeda                      # copy
 gh workflow run sync-main.yml --repo teamleaderleo/glaeda                 # sync main both ways now
 gh release download ota-channels --repo teamleaderleo/glaeda -p '*.json' -D /tmp/ota   # what each ring runs
 glaeda-update --status                     # on a host: ring, current, previous, quarantined
+glaeda-update --apply --now                # on one host: the full update now, without waiting for the probe
 tail ~/Library/Logs/glaeda-update.jsonl    # macOS; ~/.local/state/glaeda-update.jsonl on Linux
 ```
 
@@ -294,3 +349,37 @@ The fleet runtime on the minis (`glaeda` binary, enrollment, class acceptance) s
 cmux build on a seed per hardware class) before other hosts can adopt it. Automating that means a
 canary mini that runs `accept-local` on each stable candidate and publishes the class receipt as
 a release asset for the others to adopt. That work is tracked in #149.
+
+### Enrollment for hosts discovered through service units
+
+The deploy reconciler must include every host with an installed glaeda launchd or
+systemd unit, including units installed by hand, rather than only declared runner
+roles. For an un-enrolled host use `glaeda-mini-setup --update-only --apply` from
+the released tree. This installs only `glaeda-update` and its recurring launchd
+agent or systemd user timer. Use `--headless` for the existing supported system
+LaunchDaemon domain. Plan without `--apply` first. A host with no glaeda units is
+not a candidate; the caller owns this inventory decision.
+
+`--update-only` preserves service roles and installs no hygiene, runner or GitHub
+watcher services. It refuses an existing different updater or setup receipt profile:
+continue that host's recorded `setupArgs` instead, restoring a missing config first.
+Setup writes the profile before starting the recurring updater. The profile persists across releases and
+checks only the updater's health and bytes. Older releases that lack the flag
+are refused before setup, as with other unsupported persisted flags.
+
+Each successful recurring update also refreshes the already-installed direct
+script `~/.cache/glaeda-fleet-cas/launch/glaeda-fleet-cas-prune`, using the same
+atomic replacement and newer-operator-copy protection as the seed scripts.
+It creates no CAS role, storage, binary, wrapper or unit and restarts no CAS
+service. The installer remains responsible for those surfaces through its
+registry deploy runner. Operator symlinks at the script, install directory, or
+source stamp are preserved; linked scripts remain unknown in convergence.
+A linked script is skipped individually so regular sibling scripts still update.
+`converge.json` exposes `running.casScripts` and
+`running.libexecScripts` with installed/release SHA-256 identities; a differing
+service script makes convergence false, including a protected operator copy.
+The launch directory's `.glaeda-source.json` records the source release identity.
+
+Enrollment availability is not a deployment receipt. A restricted host remains
+read-only until its authorized owner applies enrollment; an unknown wrapper or
+unreadable unit remains unknown in the fleet detector, never current.

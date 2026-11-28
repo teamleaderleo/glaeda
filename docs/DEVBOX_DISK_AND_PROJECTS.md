@@ -3,7 +3,7 @@
 Glaeda uses one policy surface for fleet minis and developer machines. The role is explicit:
 
 ```text
-glaeda-disk report --role devbox
+cmux-disk report --role devbox
 glaeda-disk keepup --role devbox --apply
 glaeda-projects tidy       # dry run
 glaeda-projects tidy --apply
@@ -24,6 +24,14 @@ this policy does not remove user source or Git state. Package caches are pressur
 archives remain report-only so Codex task history is preserved. Every candidate is rechecked for open files, a live cwd, command-line use,
 socket markers, recent activity, Git state, and submodule state immediately before mutation.
 
+Where cmux acts, `devbox` stands down. When the cmux setting `worktrees.cleanBuildCaches` is on, cmux's
+worktree care removes the machine's idle build caches itself, so glaeda-disk keeps every item at or inside
+`~/Library/Developer/Xcode/DerivedData`, `~/Library/Caches/org.swift.swiftpm`, `~/.npm/_cacache` and
+`~/.bun/install/cache`. Each such item is `kept` with the reason "cmux cleans it", the report's first lines say
+`cmux acts here`, and `--json` carries `"cmux_acts": true`. glaeda-disk reads the setting from the same file
+cmux reads: `CMUX_NEXT_CONFIG_FILE`, else `~/.config/cmux/cmux-next.json`, then `~/.config/cmux/cmux.json`. A
+missing or unreadable file reads as off, and glaeda-disk then acts. A `fleet-mini` host never stands down.
+
 New checkouts go through `~/.local/bin/glaeda-worktree add`. `--no-build` creates the source
 worktree without initializing submodules. `--build` initializes Ghostty with `--reference` to
 the canonical checkout's module objects. Worktrees live under `~/Projects/worktrees/<repo>/<name>`.
@@ -39,6 +47,17 @@ has moved successfully.
 macOS installs a pressure/idle LaunchAgent and a daily devbox Projects tidy agent. Linux installs
 the equivalent user systemd units. Reports and apply receipts remain under the owning user's
 Glaeda state directories.
+
+## Undeclared growth (the checker)
+
+On a fleet mini, `glaeda-disk report` reads `config/disk-registry.toml` (through `scripts/glaeda-disk-registry`,
+the copy beside it or in the installed release) and prints, per volume, `used - [base] - registered caches - live
+cmux-job-* volumes` as undeclared growth with its top paths, taken from rows the accounting already measured. Past
+the registry's `[checker] undeclared_alarm_gib` (5 GiB; a `[hosts.<name>.checker]` table overrides it) it is the
+`undeclared_growth` finding in `summary.json`, which `glaeda-mini-health` raises. It deletes nothing: the fix is a
+registry entry or a scratch redirect, never a new deletion rule. `GLAEDA_DISK_CHECKER=0` turns it off, `=1` runs it
+off a mini. The family rules stay as the fallback until undeclared growth stays near zero on every host for a week,
+then they are deleted (cmuxterm-hq `docs/design/declared-disk-persistence.md`, section 3).
 
 ## Read-only checkout evidence
 
@@ -80,3 +99,28 @@ existing home-scratch policy, with no name-based deletion exception. No top-leve
 work: nested repositories must be readable and archived before the idle tree can go. Unreadable refs keep the
 tree and the receipt now names the nested git directory for owner recovery. Configuration references, live
 processes, sockets, mounts and the post-archive rechecks still veto deletion.
+
+## Tip-loop work on CI Macs
+
+The `hq-tip-loop-work` family owns only `~/Library/Application Support/hq-tip-loop/state/work/*`
+on `fleet-mini` Macs. Work idle for the existing one-hour fleet window may be reclaimed; deep writes refresh its age, live
+processes/open files keep it, and unavailable evidence preserves it. Existing mirror archival protects
+unpushed Git work. Sibling candidates, receipts and delivery outbox are outside the cleanup root.
+
+Ultra2 held 316 GB in 1009 work directories on 2026-11-20. Its installed
+`com.teamleaderleo.glaeda.disk-pressure` LaunchAgent invokes `disk-pressure.sh --once` every 900
+seconds, which calls this script with pressure/idle cleanup. HQ's separate disk-pressure owner table
+is not installed on that host. `glaeda-mini-setup` installs this source as `~/.local/bin/glaeda-disk`;
+confirm its hash and a scheduled receipt before claiming rollout. The 24-host inventory found this
+loop only on Ultra2. Incident and host receipts: manaflow-ai/cmuxterm-hq#15138.
+
+Detector: `TipLoopWorkTest` in `scripts/test-glaeda-disk.py` exercises survey/apply, deep activity,
+post-survey liveness, unavailable evidence, symlinked roots/ancestors and a post-survey redirect into outbox; mini-setup's existing byte-copy check covers installation.
+
+Bound cleanup pins the parent directory with no-symlink `openat` traversal and deletes
+relative to its descriptor, including interrupted deletion trees. A pathname redirected
+after the scan cannot redirect deletion into delivery state. Inaccessible roots are skipped.
+This family requires Python 3.11+ and fd-safe `shutil.rmtree`; older runtimes preserve the
+work and report an incomplete cleanup. Read-only trees remain incomplete rather than
+using a pathname-based chmod retry. The regression tests redirect the root immediately
+before the recursive unlink for both normal and interrupted deletion.

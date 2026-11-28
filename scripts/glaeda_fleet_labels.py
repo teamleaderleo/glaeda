@@ -64,9 +64,10 @@ CLASS_CAPACITY = {"xl": (8, 22), "std": (4, 14), "light": (2, 10)}
 # holds for memory pressure, the disk floor and the fleet's host claim; its job takes one of the GATEWAY_TOKENS and no
 # shared unit (the hook's gateway class). On 2026-10-30 at 12:43Z every std mini sat at 76 to 100% CPU and the side
 # label cmux used for these clients had 1 idle of 51 listeners, so no client could start and the build-fleet compiles
-# they submit did not run. At most MAX_GATEWAY_RUNNERS per mini (the hook's two tokens); never on a trusted member,
+# they submit did not run. At most MAX_GATEWAY_RUNNERS per mini (the hook's GATEWAY_TOKENS; 6 since hq#17742: a
+# fast tier cmux routes to the fleet needs an idle gateway runner, and two per mini left it none); never on a trusted member,
 # which takes no pull request job, and only on a dedicated one (an opportunistic member carries no pool label).
-MAX_GATEWAY_RUNNERS = 2
+MAX_GATEWAY_RUNNERS = 6
 GATEWAY_PREFIX = "gateway"
 # simRunners (0 or 1, default 0) adds a sim-first runner after the gateway runners (instance runners + gatewayRunners;
 # never counted in runners, so no role moves). It carries only the sim label (sim_label: glaeda-sim-xcode-<version>,
@@ -163,17 +164,28 @@ def side_label(pool: str) -> str:
 
 
 def side_classes(klass: str) -> tuple[str, ...]:
-    """The classes whose side label a `klass` runner carries: its own, then every narrower class.
+    """The classes whose side label a `klass` runner carries: its own first, then every other class.
 
-    RUNNER_CLASSES is widest first, and a wider mini runs whatever a narrower one runs (a std M4 Pro, 48 GB, runs a
-    light M4's side-lane job; never the reverse). So a std side runner also carries glaeda-side-light-xcode-<v>, and
-    GitHub's own queue hands a job asking for the light side label to whichever of those runners is idle: a starved
-    light pool spills onto idle std side runners for every workflow, picker or not. On 2026-10-20 at 22:22Z the light
-    side label had 133 jobs queued on 3 online runners while 51 std side runners sat idle. Only side labels widen:
-    root, gui, session and fast labels keep their own class (canonical roots, the gui token and the fast tokens are
-    per class), and the pool namespace and trust stay the member's own (pool_label's arguments), except the one root
-    spill root_classes() names.
+    A side runner takes every class's side lane (Leo, 2026-11-21, ask-4c7dba8681: "the light mac minis dont seem
+    to be doing much of anything and we're underutilizing the ultras", after "accept all labels"). Until then side
+    labels widened only downward (a std side runner carried glaeda-side-light-xcode-<v>, a light one never
+    glaeda-side-std-xcode-<v>): at 2026-11-21 01:09Z glaeda-side-std-xcode-26.6 had 151 jobs queued, the oldest
+    2h59m, while two light minis sat at 7% and 1% CPU (the build controller's headroom reading).
+    The hook still admits each job by its own measured need (HEAD_FIT, the capacity ledger and the listener gate),
+    so a 16 GB mini whose runner carries the std side label listens for a std side job only with room for it.
+    Earlier: on 2026-10-20 at 22:22Z the light side label had 133 jobs queued on 3 online runners while 51 std side
+    runners sat idle, which the downward spill fixed. Only side labels widen: root, gui, session and fast labels
+    keep their own class (canonical roots, the gui token and the fast tokens are per class), DEV slots keep
+    dev_classes(), and the pool namespace and trust stay the member's own (pool_label's arguments), except the one
+    root spill root_classes() names.
     """
+    if klass not in RUNNER_CLASSES:
+        return ()
+    return (klass, *(k for k in RUNNER_CLASSES if k != klass))
+
+
+def narrower_classes(klass: str) -> tuple[str, ...]:
+    """`klass` and every narrower class, widest first (RUNNER_CLASSES' order): what a `klass` mini can build."""
     return RUNNER_CLASSES[RUNNER_CLASSES.index(klass):] if klass in RUNNER_CLASSES else ()
 
 
@@ -181,8 +193,9 @@ def dev_classes(klass: str) -> tuple[str, ...]:
     """The classes whose DEV freshness label a `klass` DEV slot carries: its own, then each narrower class down to std.
     As with side_classes(), a wider mini runs a narrower one's DEV compile (an M5 Ultra, 96 GB, builds what an M4 Pro
     builds), but never down to light: a 16 GB M4 cannot build the Release app, so no wider slot answers a light DEV
-    label, and a std slot's labels stay exactly what they were."""
-    return tuple(k for k in side_classes(klass) if k == klass or k != "light")
+    label, and a std slot's labels stay exactly what they were. It reads narrower_classes(), not side_classes(),
+    which since ask-4c7dba8681 spans every class."""
+    return tuple(k for k in narrower_classes(klass) if k == klass or k != "light")
 
 
 def nightly_classes(klass: str) -> tuple[str, ...]:
@@ -230,7 +243,7 @@ def widened_labels(labels: list[str]) -> list[str]:
     xl slot registered between #1819 and nightly_classes()'s narrowing carries glaeda-nightly-std-xcode-<v> too, the
     label cmux's signing jobs queue on, and the reconcile takes it off instead of keeping it until a reinstall.
 
-    The registered labels of a runner installed before side_classes() lack the narrower classes' side labels (one
+    The registered labels of a runner installed before side_classes() lack the other classes' side labels (one
     installed before root_classes() its root spill).
     A reconciler with the organization's runner-label permission (GitHub fixes labels at registration, and a
     mini holds no admin token) sets a runner's custom labels to this, so a manifest change reaches every
@@ -256,6 +269,61 @@ def widened_labels(labels: list[str]) -> list[str]:
                 if wanted not in out:
                     out.append(wanted)
     return [label for label in out if not _stale_nightly_spill(label, out)]
+
+
+# RFD 0185 (cmuxterm-hq docs/rfd/0185-one-fleet-standard.md), Leo 2026-11-27: "unify labels to simplify things". No Xcode
+# version and no glaeda- prefix in a routing label: mac-std, mac-light, mac-gui, plus the version-free labels that carry
+# safety or queue isolation (nightly, trusted, sim, gateway, fast, dev). Phase 1 issues them BESIDE the old labels
+# (with_unified); a workflow moves to them in phase 2; the old ones drop in phase 3 once no queued job names one.
+UNIFIED_STATIC = {
+    IOS_SIM_LABEL: "mac-ios-sim",
+    "glaeda-trusted": "mac-trusted",
+    "glaeda-trusted-next-nightly": "mac-trusted-nightly",
+    TRUSTED_NEXT_SIGNING_LABEL: "mac-trusted-signing",
+}
+UNIFIED_FIXED = {"gateway": "mac-gateway", "sim": "mac-sim", "small": "mac-light"}
+UNIFIED_ROLES = {"root", "side", "gui", "session", "fast", "trusted", "nightly", "dev"}
+
+
+def unified_label(label: str) -> str | None:
+    """The version-free label a legacy pool label also answers to, or None (no counterpart: the bare xcode-<v>, the
+    capability labels, a namespaced pool such as glaeda-aws-side-std-xcode-<v>, and anything that is not a pool label).
+    Folds: root and side -> mac-std (std, xl) or mac-light; session -> mac-gui; small and the shared side -> mac-light.
+    Kept apart, because they carry safety or isolate a queue: nightly, trusted, dev, fast, sim, gateway."""
+    if label in UNIFIED_STATIC:
+        return UNIFIED_STATIC[label]
+    parts = label.split("-")
+    if len(parts) < 4 or parts[0] != "glaeda" or parts[-2] != "xcode" or not re.fullmatch(VERSION_RE, parts[-1]):
+        return None
+    middle = parts[1:-2]
+    if len(middle) == 1 and middle[0] in UNIFIED_FIXED:
+        return UNIFIED_FIXED[middle[0]]
+    if middle == ["side"]:  # the shared side label, no class
+        return "mac-light"
+    klass = next((p for p in middle if p in RUNNER_CLASSES), None)
+    if klass is None or middle[-1] != klass:
+        return None
+    roles = middle[:-1]
+    if not set(roles) <= UNIFIED_ROLES or len(set(roles)) != len(roles):
+        return None
+    if "trusted" in roles:
+        return f"mac-trusted-{'gui' if {'gui', 'session'} & set(roles) else klass}"
+    for role in ("nightly", "dev", "fast"):
+        if role in roles:
+            return f"mac-{role}" + ("" if klass == "std" else f"-{klass}")
+    if {"gui", "session"} & set(roles):
+        return "mac-gui"
+    return "mac-std" if klass in ("xl", "std") else "mac-light"
+
+
+def with_unified(labels: list[str]) -> list[str]:
+    """`labels` plus the unified_label() of each, in order, each once. Pure and idempotent."""
+    out = list(dict.fromkeys(labels))
+    for label in list(out):
+        extra = unified_label(label)
+        if extra is not None and extra not in out:
+            out.append(extra)
+    return out
 
 
 def _stale_nightly_spill(label: str, labels: list[str]) -> bool:
@@ -433,12 +501,37 @@ def xcode_apps(manifest: dict[str, Any], member: str) -> list[dict[str, Any]] | 
     return [a for a in apps if isinstance(a, dict)] if isinstance(apps, list) else []
 
 
+# POOL_XCODE: xcodeApps[0] is the pool Xcode, what a gated runner's job-started hook names as --toolchain-xcode and
+# its listener's DEVELOPER_DIR. The gate refuses every job while that Xcode differs from the class receipt, so the
+# pool Xcode is the ready app on the build the class was accepted on, not the manifest's newest. 2026-11-27: the
+# manifest put Xcode_27.2 first while every class receipt was on 26.6 (17F113); a signing mini's gated runners
+# re-installed onto 27.2 and were held off ("toolchain drifted from the m4pro-48 class receipt") for 9 h. With no
+# accepted build known, manifest order stands.
+def accepted_xcode_build(manifest: Any, hardware: Any) -> str | None:
+    """The manifest's hardware.<hardware>.acceptance.xcode_build, or None."""
+    table = manifest.get("hardware") if isinstance(manifest, dict) else None
+    entry = table.get(hardware) if isinstance(table, dict) and isinstance(hardware, str) else None
+    acceptance = entry.get("acceptance") if isinstance(entry, dict) else None
+    build = acceptance.get("xcode_build") if isinstance(acceptance, dict) else None
+    return build if isinstance(build, str) and build.strip() else None
+
+
+def pool_xcode_first(ready: list[dict[str, Any]], accepted_build: str | None) -> list[str]:
+    """The ready apps' paths, the first one on accepted_build moved to the front (POOL_XCODE)."""
+    paths = [str(a.get("path")) for a in ready]
+    hit = next((i for i, a in enumerate(ready) if accepted_build and str(a.get("build") or "") == accepted_build), None)
+    return paths if hit is None else [paths[hit], *paths[:hit], *paths[hit + 1:]]
+
+
 def member_labels(manifest: Any, member: str, xcode_ok: Callable[[dict[str, Any]], bool],
                   ios_sim_ok: Callable[[list[dict[str, Any]], list[str]], bool] | None = None,
-                  macos_major: str | None = None) -> tuple[dict[str, Any] | None, str | None]:
+                  macos_major: str | None = None, accepted_build: str | None = None
+                  ) -> tuple[dict[str, Any] | None, str | None]:
     """(member summary with labels, None) or (None, why this member cannot be a runner).
     macos_major: the observed macOS major version of the host ("27"); it adds glaeda-macos-<major>. None (the
-    declared view, or a host that could not tell) adds no OS label."""
+    declared view, or a host that could not tell) adds no OS label.
+    accepted_build: the Xcode build the member's class receipt was accepted on, as the host reads it; None reads the
+    manifest's hardware.<class>.acceptance.xcode_build (POOL_XCODE)."""
     if not isinstance(manifest, dict) or not isinstance(manifest.get("hosts"), dict):
         return None, "manifest has no hosts table"
     host = manifest["hosts"].get(member)
@@ -530,6 +623,11 @@ def member_labels(manifest: Any, member: str, xcode_ok: Callable[[dict[str, Any]
     if nightly_slot and pool_prefix not in ("", DEV_COMPILE_POOL_PREFIX):
         return None, f"{member} runner.nightlySlot needs the default pool namespace (no poolPrefix)"
     normal_pool_prefix = "" if dev_compile and pool_prefix == DEV_COMPILE_POOL_PREFIX else pool_prefix
+    pool_user, why = member_pool_user(manifest, member)
+    if why:
+        return None, why
+    if pool_user is not None and dedicated_only:
+        return None, f"{member} runner.poolUser has no pool runner to run: runner.dedicatedOnly installs none"
     ready = [a for a in apps if re.fullmatch(VERSION_RE, str(a.get("version") or "")) and xcode_ok(a)]
     versions = [str(a["version"]) for a in ready]
     # Opportunistic members never carry a pool label, so they never receive a required job.
@@ -611,10 +709,12 @@ def member_labels(manifest: Any, member: str, xcode_ok: Callable[[dict[str, Any]
     # placement check: simRunners is a class default, so every member of the class reads it, and a member with no
     # simulator (a trustedRef nightly host) is not misconfigured by it. On 2026-11-14 the check ran first and held
     # cmux15, the nightly host, out of every runner-heal pass ("simRunners needs a dedicated runner").
+    # A sim-first runner takes pull request jobs, so a trustedRef, non-dedicated or poolPrefix member gets none
+    # rather than a refusal, as smallRunners below. 2026-11-28: the refusal held cmux22 (a trusted-only promote
+    # host whose class default carries simRunners) out of every relabel, and its 19 runners stayed offline.
     sim = sim if ios_sim else 0
-    if sim and (trusted_ref is not None or availability != "dedicated" or normal_pool_prefix):
-        return None, (f"{member} runner.classes.{klass}.simRunners needs a dedicated runner without trustedRef "
-                      "(a sim-first runner takes pull request jobs) in the default pool namespace (no poolPrefix)")
+    if trusted_ref is not None or availability != "dedicated" or normal_pool_prefix:
+        sim = 0
     if not (isinstance(small, int) and not isinstance(small, bool) and 0 <= small <= MAX_SMALL_RUNNERS):
         return None, f"runner.classes.{klass}.smallRunners must be 0 to {MAX_SMALL_RUNNERS}"
     # A small runner takes pull request jobs, so only a dedicated member without trustedRef, in the default pool
@@ -637,10 +737,11 @@ def member_labels(manifest: Any, member: str, xcode_ok: Callable[[dict[str, Any]
     return {"member": member, "class": klass, "availability": availability, "roles": roles,
             "labels": list(dict.fromkeys(labels)), "pools": list(dict.fromkeys(pools)),
             "devPools": list(dict.fromkeys(dev_pools)), "nightlyPools": list(dict.fromkeys(nightly_pools)),
-            "dedicatedOnly": dedicated_only,
+            "dedicatedOnly": dedicated_only, "poolUser": pool_user,
             "nightlySlot": nightly_slot, "nightlyInstance": roots + int(dev_compile) if nightly_slot else None,
             "minFreeGib": floor if isinstance(floor, (int, float)) and floor > 0 else None,
-            "hardware": hardware, "xcodeApps": [str(a.get("path")) for a in ready], "iosSim": ios_sim,
+            "hardware": hardware, "xcodeApps": pool_xcode_first(ready, accepted_build or accepted_xcode_build(
+                manifest, hardware)), "iosSim": ios_sim,
             "runners": runners, "capacityUnits": units, "reserveCores": reserve, "compileSlots": compile_slots,
             "listeners": member_listeners(manifest, hardware, units, reserve),
             "trustedRef": trusted_ref, "trustedRepo": trusted_repo, "trustedNextNightly": next_nightly,
@@ -696,6 +797,42 @@ DEFAULT_LABELS = ("self-hosted", "macos", "arm64", MINI_LABEL)
 # A dedicated command's first word may be this: the runner's own hook interpreter (glaeda-cmux-runner hook_python), so
 # a command that loads the hook runs on the Python the hook runs on, never a pinned path.
 PYTHON_WORD = "{python}"
+# POOL_USER (cmuxterm-hq#18007): a member's runner.poolUser is the macOS account its pool runners (the PR runners)
+# install, register and run as, instead of its ssh_user. On an EC2 Mac the ssh_user (ec2-user) is an admin with
+# passwordless sudo and runs the controller worker, whose secrets a PR job must not read; a PR job in its own non-admin
+# account cannot. Member-level only (hosts.<member>.overrides.runner, never defaults.runner: one account name is one
+# host's provisioning), a lowercase short name, never root, never the member's ssh_user and never a runner.dedicated
+# entry's user (that account runs trusted code only). glaeda-cmux-runner refuses to install it as anyone else or as an
+# admin; glaeda-cmux-runner-fleet applies it over ssh as that account.
+def member_pool_user(manifest: Any, member: str) -> tuple[str | None, str | None]:
+    """(the member's runner.poolUser or None, why it is unusable or None)."""
+    hosts = manifest.get("hosts") if isinstance(manifest, dict) else None
+    host = hosts.get(member) if isinstance(hosts, dict) else None
+    if not isinstance(host, dict):
+        return None, None
+    defaults = manifest.get("defaults") if isinstance(manifest.get("defaults"), dict) else {}
+    if isinstance(defaults.get("runner"), dict) and "poolUser" in defaults["runner"]:
+        return None, "runner.poolUser is member-level: set it in hosts.<member>.overrides.runner, not defaults.runner"
+    overrides = host.get("overrides") if isinstance(host.get("overrides"), dict) else {}
+    runner = overrides.get("runner") if isinstance(overrides.get("runner"), dict) else {}
+    if "poolUser" not in runner:
+        return None, None
+    user = runner["poolUser"]
+    if not (isinstance(user, str) and re.fullmatch(DEDICATED_USER_RE, user)) or user == "root":
+        return None, f"{member} runner.poolUser must be a macOS short name ({DEDICATED_USER_RE}), never root"
+    owner = host.get("ssh_user") or manifest.get("ssh_user")
+    if user == owner:
+        return None, (f"{member} runner.poolUser {user} is the member's own ssh_user: leave poolUser out for pool "
+                      "runners of that user")
+    merged = merge(defaults, overrides).get("runner")
+    entries = merged.get("dedicated") if isinstance(merged, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict) and entry.get("user") == user:
+            return None, (f"{member} runner.poolUser {user} is runner.dedicated {entry.get('name')}'s user: that "
+                          "account runs trusted code only, never a PR job")
+    return user, None
+
+
 # DEDICATED_USER: a trusted runner.dedicated entry's "user" is the macOS account its runner runs as, instead of the
 # member's one user (its ssh_user, which every pool and PR runner runs as). glaeda-cmux-runner-fleet applies it over
 # ssh as that user, so the runner, its _work and its LaunchAgent live in that account's home and its own gui/<uid>
@@ -744,11 +881,13 @@ def pool_scope(manifest: Any, member: str) -> tuple[dict[str, str | None] | None
 
 
 def dedicated_runners(manifest: Any, member: str) -> tuple[list[dict[str, Any]], str | None]:
-    """([{name, repo, org, group, labels, admit, watch, env, keep, minFreeGib, lanRelay, user}], None), or ([], why
+    """([{name, repo, org, group, labels, admit, watch, env, keep, minFreeGib, trustedRef, trustedRepo,
+    yieldToExclusive, yieldToWaiters, lanRelay, lanRelayFollow, user}], None), or ([], why
     the member's list is unusable). Pure. A member with no runner.dedicated has none. minFreeGib is the entry's own disk
     floor, or None for the member's disk.min_free_gib. lanRelay is the private LAN "IPv4:port" the entry's relay
     agent forwards to (LAN_RELAY), the list of one host's adapter addresses on one port it tries in order
-    (LAN_RELAY_ADAPTERS), or None. user is the macOS account the runner runs as (DEDICATED_USER), or None for the
+    (LAN_RELAY_ADAPTERS), or None. lanRelayFollow is the host's tailnet node whose own advertised LAN endpoints the
+    relay tries first (LAN_RELAY_FOLLOW), or None. user is the macOS account the runner runs as (DEDICATED_USER), or None for the
     member's own user."""
     hosts = manifest.get("hosts") if isinstance(manifest, dict) else None
     host = hosts.get(member) if isinstance(hosts, dict) else None
@@ -772,7 +911,8 @@ def dedicated_runners(manifest: Any, member: str) -> tuple[list[dict[str, Any]],
             return [], f"{where} is not an object"
         unknown = sorted(set(entry) - {"name", "repo", "org", "group", "labels", "admit", "watch", "env", "keep",
                                        "minFreeGib", "note", "trustedRef", "trustedRepo", "yieldToExclusive",
-                                       "lanRelay", "user"})
+                                       "yieldToFleetBuild", "yieldToWaiters", "lanRelay", "lanRelayFollow",
+                                       "user"})
         if unknown:
             return [], f"{where} has unknown keys: {', '.join(unknown)}"
         name, repo, org, group = entry.get("name"), entry.get("repo"), entry.get("org"), entry.get("group")
@@ -848,8 +988,20 @@ def dedicated_runners(manifest: Any, member: str) -> tuple[list[dict[str, Any]],
         yields = entry.get("yieldToExclusive", False)
         if not isinstance(yields, bool):
             return [], f"{where}.yieldToExclusive must be boolean"
+        # YIELD_TO_FLEET_BUILD: the runner's jobs wait while the mini's fleet build (the CAS writer's fill) holds it
+        fleet_yields = entry.get("yieldToFleetBuild", False)
+        if not isinstance(fleet_yields, bool):
+            return [], f"{where}.yieldToFleetBuild must be boolean"
+
+        # YIELD_TO_WAITERS: the runner's listener holds off while a build waits for the host lock, as a pool gate does
+        waits = entry.get("yieldToWaiters", False)
+        if not isinstance(waits, bool):
+            return [], f"{where}.yieldToWaiters must be boolean"
         relay, why = lan_relay(entry.get("lanRelay"), where, trusted_ref is not None,
                                runner.get("dedicatedOnly") is True)
+        if why:
+            return [], why
+        follow, why = lan_relay_follow(entry.get("lanRelayFollow"), where, relay)
         if why:
             return [], why
         user = entry.get("user")
@@ -862,14 +1014,15 @@ def dedicated_runners(manifest: Any, member: str) -> tuple[list[dict[str, Any]],
             if trusted_ref is None:
                 return [], (f"{where}.user needs trustedRef and trustedRepo: a runner in its own macOS account takes "
                             "only merged code of its repository, never PR code")
-            if relay is not None or yields:
-                return [], (f"{where}.user goes without lanRelay and yieldToExclusive: both are the member user's "
-                            "(its relay socket, its capacity ledger)")
+            if relay is not None or yields or waits:
+                return [], (f"{where}.user goes without lanRelay, yieldToExclusive and yieldToWaiters: each is the "
+                            "member user's (its relay socket, its capacity ledger, its host lock's waiter spans)")
         out.append({"name": name, "repo": repo, "org": org, "group": group, "labels": list(labels),
                     "admit": commands["admit"], "watch": commands.get("watch"), "env": dict(env),
                     "keep": list(keep), "minFreeGib": None if floor is None else float(floor),
                     "trustedRef": trusted_ref, "trustedRepo": trusted_repo, "yieldToExclusive": yields,
-                    "lanRelay": relay, "user": user})
+                    "yieldToFleetBuild": fleet_yields, "yieldToWaiters": waits,
+                    "lanRelay": relay, "lanRelayFollow": follow, "user": user})
     # LAN_RELAY: every runner of a member runs as the one macOS user, so any of them could open a relay's socket. A
     # relay is allowed only when every dedicated entry beside it is trusted too (dedicatedOnly leaves no pool instance).
     relays, untrusted = [d["name"] for d in out if d["lanRelay"]], [d["name"] for d in out if d["trustedRef"] is None]
@@ -892,6 +1045,51 @@ def dedicated_runners(manifest: Any, member: str) -> tuple[list[dict[str, Any]],
 # one port", and no name is ever resolved.
 LAN_RELAY_RE = r"((?:[0-9]{1,3}\.){3}[0-9]{1,3}):([0-9]{1,5})"
 LAN_RELAY_MAX = 4
+# LAN_RELAY_FOLLOW: a host's LAN address is a DHCP lease, so a declared list breaks each time the lease moves (or a
+# third adapter appears), and the next device to take an old lease answers there instead. "lanRelayFollow":
+# {"tailnetIp": "100.x.y.z", "node": "<stable node ID>", "within": "A.B.C.0/24"} makes the relay ask the mini's own
+# tailscaled, per connection, for that tailnet node (LocalAPI whois over its Unix socket), check the answer is the
+# declared stable node ID, and try first every IPv4 endpoint the node itself advertises inside the declared private
+# prefix (/8, /16 or /24), on lanRelay's one port; then lanRelay's declared addresses, in order, as before. The
+# destinations stay that one host's own addresses on one port inside one private prefix, and ssh still checks the
+# host key it pins, so a wrong device on an old lease is refused, never trusted. It needs lanRelay (its port and its
+# fallback when tailscaled cannot answer).
+LAN_RELAY_FOLLOW_PREFIXES = (8, 16, 24)
+STABLE_NODE_ID_RE = r"[A-Za-z0-9]{6,64}"
+
+
+def lan_relay_follow(value: Any, where: str, relay: Any) -> tuple[dict[str, str] | None, str | None]:
+    """({"tailnetIp", "node", "within"}, None) for a valid lanRelayFollow, (None, None) when absent, or (None, why)."""
+    if value is None:
+        return None, None
+    if not isinstance(value, dict) or set(value) != {"tailnetIp", "node", "within"}:
+        return None, f"{where}.lanRelayFollow must be {{tailnetIp, node, within}}"
+    if relay is None:
+        return None, f"{where}.lanRelayFollow needs lanRelay (its port, and the addresses it falls back to)"
+    ip = value["tailnetIp"]
+    octets = [int(x) for x in ip.split(".")] if isinstance(ip, str) and re.fullmatch(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}", ip) else []
+    if not octets or any(x > 255 for x in octets) or not (octets[0] == 100 and 64 <= octets[1] <= 127):
+        return None, f"{where}.lanRelayFollow.tailnetIp must be a tailnet (100.64.0.0/10) IPv4 address"
+    if not isinstance(value["node"], str) or not re.fullmatch(STABLE_NODE_ID_RE, value["node"]):
+        return None, f"{where}.lanRelayFollow.node must be the tailnet node's stable ID ({STABLE_NODE_ID_RE})"
+    within = value["within"]
+    match = re.fullmatch(r"((?:[0-9]{1,3}\.){3}[0-9]{1,3})/([0-9]{1,2})", within) if isinstance(within, str) else None
+    net = [int(x) for x in match.group(1).split(".")] if match else []
+    bits = int(match.group(2)) if match else -1
+    if (not match or any(x > 255 for x in net) or bits not in LAN_RELAY_FOLLOW_PREFIXES
+            or any(net[bits // 8:])):
+        return None, f"{where}.lanRelayFollow.within must be a network A.B.C.D/N with N one of 8, 16, 24"
+    if not (net[0] == 10 or (net[0] == 172 and 16 <= net[1] <= 31 and bits >= 16) or (net[0] == 192 and net[1] == 168
+                                                                                     and bits >= 16)):
+        return None, f"{where}.lanRelayFollow.within must lie inside RFC 1918"
+    return {"tailnetIp": ".".join(map(str, octets)), "node": value["node"],
+            "within": ".".join(map(str, net)) + f"/{bits}"}, None
+
+
+def follow_prefix(within: str) -> str:
+    """The dotted string prefix every address inside `within` starts with: "10.1.2.0/24" -> "10.1.2."."""
+    net, bits = within.split("/")
+    return ".".join(net.split(".")[: int(bits) // 8]) + "."
 
 
 def lan_relay_address(value: Any, where: str) -> tuple[str | None, str | None]:
@@ -940,10 +1138,19 @@ def lan_relay(value: Any, where: str, trusted: bool,
     return relay, None
 
 
+# A trusted pool label as pool_label() makes it, in the default namespace or a member's runner.poolPrefix one:
+# glaeda-trusted-std-xcode-26.6, glaeda-promote-trusted-light-xcode-26.6 (cmux's vars.CI_FFI_RELEASE_POOL), and
+# glaeda-signing-trusted-std-xcode-26.6.
+TRUSTED_POOL_LABEL_RE = (rf"glaeda-(?:{POOL_PREFIX_RE})?trusted-(?:{'|'.join(RUNNER_CLASSES)})-xcode-{VERSION_RE}")
+
+
 def trusted_pool_matches(manifest: Any, label: str, trusted_ref: str, trusted_repo: str) -> bool:
-    """Whether `label` is a trusted pool label (glaeda-trusted-...) and every member that declares it is trusted-only
-    on exactly trusted_ref of trusted_repo: only then may a trusted runner.dedicated entry carry it."""
-    if not label.lower().startswith("glaeda-trusted-"):
+    """Whether `label` is a trusted pool label (TRUSTED_POOL_LABEL_RE: glaeda-trusted-... or a namespaced
+    glaeda-<prefix>trusted-...) and every member that declares it is trusted-only on exactly trusted_ref of
+    trusted_repo: only then may a trusted runner.dedicated entry carry it. A namespaced one counts too: on 2026-11-18
+    cmux19 alone served glaeda-promote-trusted-light-xcode-26.6 (cmux's FFI release build) and went offline, and no
+    second host could carry the label without converting its whole PR pool into a promote pool."""
+    if not re.fullmatch(TRUSTED_POOL_LABEL_RE, label.lower()):
         return False
     members = declared_pools(manifest).get(label) or declared_pools(manifest).get(label.lower()) or []
     if not members:

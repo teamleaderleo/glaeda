@@ -2,6 +2,12 @@ name: Verify
 
 on:
   pull_request:
+    # A base edit is the change that most obviously demands a re-verify, and it is none of the default
+    # opened/synchronize/reopened: retargeting a pull request scheduled nothing here, so lanes pushed an empty
+    # commit to start CI. `edited` also fires for a title or body edit, which no job below reads: the
+    # github.event.changes.base gate on `changes` and `ci-status` skips every job for those, and the
+    # concurrency rule keeps such a run from cancelling a real one.
+    types: [opened, synchronize, reopened, edited, labeled]
   push:
     branches: [main]
     paths-ignore:
@@ -28,8 +34,11 @@ permissions:
 
 concurrency:
   # A hand-run Verify never cancels the push Verify of the same ref, nor the other way round.
-  group: verify-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'dispatch-' || '' }}${{ github.ref }}
-  cancel-in-progress: true
+  # A label other than ready-to-land/full-ci starts a run that does nothing; its own group keeps it from cancelling
+  # the full tier running on the same ref.
+  group: verify-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'dispatch-' || '' }}${{ github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'ready-to-land' && github.event.label.name != 'full-ci') && format('-label-{0}', github.run_id) || '' }}
+  # A title or body edit (every job skipped) never cancels the real Verify of the same ref.
+  cancel-in-progress: ${{ github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref.from != '' }}
 
 jobs:
   # Most pull requests change only Python and shell under scripts/, which the Rust and Go jobs cannot judge: of 60
@@ -39,7 +48,9 @@ jobs:
   # scripts and runner-tests run for any pull request that changes more than Markdown no script names, since several
   # script tests drive cargo and some read docs (docs/CMUX_MINI_RUNNER.md, for one).
   changes:
-    if: ${{ github.event_name == 'pull_request' || github.repository == 'manaflow-ai/glaeda' }}
+    if: ${{ (github.event_name == 'pull_request' || github.repository == 'manaflow-ai/glaeda')
+            && (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
+            && !(github.event.action == 'labeled' && github.event.label.name != 'ready-to-land' && github.event.label.name != 'full-ci') }}
     runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     outputs:
@@ -47,6 +58,9 @@ jobs:
       go: ${{ steps.scope.outputs.go }}
       fleet_cas: ${{ steps.scope.outputs.fleet_cas }}
       code: ${{ steps.scope.outputs.code }}
+      runner: ${{ steps.scope.outputs.runner }}
+      gh: ${{ steps.scope.outputs.gh }}
+      full: ${{ steps.scope.outputs.full }}
 
     steps:
       - name: Check out repository
@@ -61,9 +75,16 @@ jobs:
         id: scope
         env:
           EVENT: ${{ github.event_name }}
+          FULL: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || ((contains(github.event.pull_request.labels.*.name, 'ready-to-land') || contains(github.event.pull_request.labels.*.name, 'full-ci')) && ((github.event.action == 'labeled' && (github.event.label.name == 'ready-to-land' || github.event.label.name == 'full-ci')) || (github.event.action != 'labeled' && format('{0}', vars.CI_LAND_TIER_AT_ASK) == '0')))) }}
         run: |
           if test "$EVENT" != pull_request; then
-            printf 'rust=true\ngo=true\nfleet_cas=false\ncode=true\n' >> "$GITHUB_OUTPUT"
+            printf 'rust=true\ngo=true\nfleet_cas=false\ncode=true\nrunner=true\ngh=true\nfull=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Cheap tier (see the land-tier job): a pull request head the full tier does not run on needs no suite.
+          if test "$FULL" != true; then
+            echo "Cheap tier: the full tier runs when ready-to-land is added"
+            printf 'rust=false\ngo=false\nfleet_cas=false\ncode=false\nrunner=false\ngh=false\nfull=false\n' | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
           rust=false
@@ -109,7 +130,75 @@ jobs:
             esac
           done < "$RUNNER_TEMP/changed"
           if test "$rust" = true; then code=true; fi
-          printf 'rust=%s\ngo=%s\nfleet_cas=%s\ncode=%s\n' "$rust" "$go" "$fleet_cas" "$code" | tee -a "$GITHUB_OUTPUT"
+          # runner-tests and glaeda-gh-tests (about 7.2k of glaeda's 11.3k runner-minutes a day) read a few files
+          # each, listed in scripts/ci-job-inputs.json: of 241 commits to main over two days, 65 changed one that
+          # runner-tests reads and 161 one that glaeda-gh-tests reads. A suite runs when the change touches one of its
+          # files, or anything outside scripts/ and config/ but Markdown no script names and the other workflows.
+          runner=false
+          gh=false
+          if test "$code" = true; then
+            jq -r '."runner-tests".inputs[]' scripts/ci-job-inputs.json > "$RUNNER_TEMP/runner-inputs"
+            jq -r '."glaeda-gh-tests".inputs[]' scripts/ci-job-inputs.json > "$RUNNER_TEMP/gh-inputs"
+            while IFS= read -r path; do
+              case "$path" in
+                .github/workflows/ci.yml|scripts/ci-job-inputs.json) runner=true; gh=true ;;
+                scripts/*|config/*)
+                  if grep -qxF -- "$path" "$RUNNER_TEMP/runner-inputs"; then echo "runner-tests reads $path"; runner=true; fi
+                  if grep -qxF -- "$path" "$RUNNER_TEMP/gh-inputs"; then echo "glaeda-gh-tests reads $path"; gh=true; fi
+                  ;;
+                *.md) if grep -rqF -- "$path" scripts; then runner=true; gh=true; fi ;;
+                .github/*|.claude/*|skills/*) ;;
+                *) echo "$path is outside scripts/ and config/"; runner=true; gh=true ;;
+              esac
+            done < "$RUNNER_TEMP/changed"
+          fi
+          printf 'rust=%s\ngo=%s\nfleet_cas=%s\ncode=%s\nrunner=%s\ngh=%s\nfull=true\n' \
+            "$rust" "$go" "$fleet_cas" "$code" "$runner" "$gh" | tee -a "$GITHUB_OUTPUT"
+
+  # Land-ask rule, the pattern of manaflow-ai/cmuxterm-hq's hq-land-tier.yml (on unless the repository variable
+  # CI_LAND_TIER_AT_ASK is 0; Leo, 2026-11-28: "de facto, im asking for 99% fewer minutes of ci time, period."): the
+  # full tier runs only on the `labeled` event that adds `ready-to-land` or `full-ci`, at that head. Every other pull
+  # request head gets the cheap tier (changes, polling-guard, ci-status) and glaeda/land-tier pending; land-judge pulses
+  # `ready-to-land` at the head it lands (leo-workspace tools/land_judge/rules/land_tier.py), so the full tier runs once,
+  # on the head that merges. On 11-28 00Z..05Z Verify spent about 8.4k runner-min/day on pull request heads.
+  # A fork head gets no status (no write token) and so always runs the full tier.
+  land-tier:
+    name: land-tier
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+            && (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
+            && !(github.event.action == 'labeled' && github.event.label.name != 'ready-to-land' && github.event.label.name != 'full-ci') }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
+    timeout-minutes: 14
+    permissions:
+      statuses: write
+    steps:
+      - name: Post glaeda/land-tier
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          FULL: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || ((contains(github.event.pull_request.labels.*.name, 'ready-to-land') || contains(github.event.pull_request.labels.*.name, 'full-ci')) && ((github.event.action == 'labeled' && (github.event.label.name == 'ready-to-land' || github.event.label.name == 'full-ci')) || (github.event.action != 'labeled' && format('{0}', vars.CI_LAND_TIER_AT_ASK) == '0')))) }}
+        run: |
+          set -euo pipefail
+          if [ "$FULL" = "true" ]; then
+            state=success; desc="The full tier runs on this head"
+          else
+            state=pending; desc="Cheap tier: the full tier runs when ready-to-land is added"
+          fi
+          # A rate limit (403 "rate limit", 429) waits once for the reset GET /rate_limit reports (that read spends no
+          # quota), up to 12 min, then posts again; anything else fails (land-judge fails closed when this job ran and
+          # posted nothing, so a lost post holds the land, never passes it).
+          post() { gh api "repos/$REPO/statuses/$SHA" -f state="$state" -f context=glaeda/land-tier -f description="$desc" 2>&1; }
+          if out=$(post); then exit 0; fi
+          echo "$out"
+          case "$out" in *"rate limit"*|*"HTTP 429"*) ;; *) exit 1 ;; esac
+          now=$(date +%s)
+          reset=$(gh api rate_limit --jq '.resources.core.reset' 2>/dev/null || echo 0)
+          wait=$(( reset > now ? reset - now + 3 : 15 ))
+          if [ "$wait" -gt 720 ]; then echo "glaeda/land-tier: rate limited past the 12 min bound (reset $reset)"; exit 1; fi
+          echo "glaeda/land-tier: rate limited, reset at $reset, posting again in ${wait}s"
+          sleep "$wait"
+          post
 
   go:
     needs: changes
@@ -141,7 +230,8 @@ jobs:
           go build -trimpath -o /tmp/glaeda-scaleset-bridge .
 
 
-  # Script syntax and every script test file but the runner's, which runner-tests shards.
+  # Script syntax and every script test file but the runner's and glaeda-gh's, which runner-tests and
+  # glaeda-gh-tests shard.
   scripts:
     needs: changes
     if: ${{ needs.changes.outputs.code == 'true' }}
@@ -172,7 +262,10 @@ jobs:
         run: python3 scripts/glaeda-cmux-tour-floor-check
 
       - name: Validate and test scripts
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
+          python3 scripts/gh_auth_token_lint.py
           python3 - <<'PY'
           from pathlib import Path
 
@@ -266,12 +359,20 @@ jobs:
               Path("scripts/test-benchmark-linker-throughput.py"),
               Path("scripts/test-hot-observe.py"),
               Path("scripts/glaeda-disk"),
+              Path("scripts/test-scripts-no-shadow.py"),
               Path("scripts/test-glaeda-disk.py"),
+              Path("scripts/glaeda-disk-registry"),
+              Path("scripts/test-glaeda-disk-registry.py"),
               Path("scripts/glaeda-runner-hygiene"),
               Path("scripts/test-glaeda-runner-hygiene.py"),
               Path("scripts/glaeda-procs"),
               Path("scripts/test-glaeda-procs.py"),
+              Path("scripts/cmux-disk"),
+              Path("scripts/cmux-procs"),
+              Path("scripts/cmux-disk-registry"),
+              Path("scripts/test-cmux-names.py"),
               Path("scripts/glaeda-local-guard"),
+              Path("scripts/cmux-local-guard"),
               Path("scripts/test-glaeda-local-guard.py"),
               Path("scripts/glaeda-update"),
               Path("scripts/glaeda_release.py"),
@@ -279,8 +380,11 @@ jobs:
               Path("scripts/glaeda-fleet-cas-prune"),
               Path("scripts/test-glaeda-fleet-cas-prune.py"),
               Path("scripts/test-glaeda-fleet-cas.py"),
+              Path("scripts/test-glaeda-headless-services.py"),
               Path("scripts/fleet_cas_bundle.py"),
               Path("scripts/test-fleet-cas-bundle.py"),
+              Path("scripts/release_build_cache.py"),
+              Path("scripts/test-release-build-cache.py"),
               Path("scripts/glaeda-seed-prefetch"),
               Path("scripts/test-glaeda-seed-prefetch.py"),
               Path("scripts/glaeda-git-mirror"),
@@ -301,7 +405,9 @@ jobs:
               Path("scripts/glaeda-gh"),
               Path("scripts/test-glaeda-gh.py"),
               Path("scripts/test-glaeda-gh-edge.py"),
+              Path("scripts/test-cmux-gh-alias.py"),
               Path("scripts/benchmark-land-forward.py"),
+              Path("scripts/measure-land-head-moved-after-own-update.py"),
               Path("scripts/glaeda-wallpaper-rotate"),
               Path("scripts/glaeda-sync-main"),
               Path("scripts/glaeda-nightly-only-admit"),
@@ -328,6 +434,7 @@ jobs:
           PY
           test -x ./smolrunner
           sh -n scripts/hot-run
+          sh -n scripts/cmux-gh
           bash -n scripts/benchmark-developer-loop
           bash -n scripts/test-bootstrap.sh
           bash -n scripts/cmux-fleet
@@ -340,6 +447,7 @@ jobs:
           bash -n tools/fleet-cas-prototype/scripts/fleet-cas-mount
           bash -n scripts/test-glaeda-fleet-cas.sh
           bash -n scripts/test-glaeda-fleet-cas-mount.sh
+          bash -n scripts/test-fleet-cas-writer-build.sh
           bash -n scripts/cmux_mini_probe.sh
           bash -n scripts/cmux_mini_preflight.sh
           bash -n scripts/cmux_mini_fix.sh
@@ -347,11 +455,66 @@ jobs:
           # tests never ran while test-glaeda-disk was red). Each failure is an annotation and a summary row.
           # Add a new test suite as `suite python3 scripts/test-x.py`: a bare line stops the step at its failure.
           failed=()
+          timings=()
+          # A suite with no bound spends the job's whole remaining ceiling, and the suites behind it never run.
+          # In run 45089631085 scripts/test-glaeda-gh.py went quiet after 275 s and hung until the 15 min job
+          # ceiling killed the job 729 s later: no verdict about the code, and 48 of the 97 suites never ran,
+          # while every `glaeda-gh wait` watching it read "pending" for the whole 15 minutes. Each suite is now
+          # bounded and timed: a hang is killed, named as a timeout, and the suites behind it still run, so the
+          # step ends red with a verdict. The bound is about 3x the slowest healthy suite
+          # (test-glaeda-promotion-admit, 98 s of the step's 499 s).
+          suite_seconds=${GLAEDA_SUITE_TIMEOUT_SECONDS:-300}
+          # The slowest suites (about 420 s of the step's 490 s) read a few files each, listed in
+          # scripts/ci-suite-inputs.json. A pull request that changes none of a listed suite's files, and nothing a
+          # suite could read without listing it (src/, tools/, ci.yml, the list), skips that suite and says so.
+          # Unlisted suites and pushes to main run everything.
+          scope_skip=""
+          if [ "$EVENT" = pull_request ]; then
+            git diff --no-renames --name-only HEAD^1 HEAD > "$RUNNER_TEMP/suite-scope-changed"
+            scope_skip=$(python3 scripts/ci_suite_scope.py "$RUNNER_TEMP/suite-scope-changed")
+          fi
+          skipped=()
+          # A python unittest suite is green only when its output ends with its own verdict: the last `Ran N tests`
+          # line (N > 0) followed by OK. Since glaeda#2376 a real os.execve in scripts/test-glaeda-gh.py replaced the
+          # test process with a stand-in that exits 0 at about test 298 of 2261: no verdict, and the step read green.
           suite() {
+            if [ -n "$scope_skip" ] && grep -qxF -- "${*: -1}" <<<"$scope_skip"; then
+              echo "suite skipped: this change touches none of its files in scripts/ci-suite-inputs.json: $*"
+              skipped+=("$*")
+              return 0
+            fi
             echo "::group::$*"
-            if "$@"; then echo "::endgroup::"; else
-              rc=$?
-              echo "::endgroup::"
+            local start=$SECONDS rc=0 out rcf
+            out=$(mktemp) rcf=$(mktemp)
+            { timeout --kill-after=10s "$suite_seconds" "$@" 2>&1 || echo "$?" > "$rcf"; } | tee "$out"
+            rc=$(cat "$rcf"); rc=${rc:-0}
+            local took=$((SECONDS - start))
+            echo "suite took ${took}s of its ${suite_seconds}s bound: $*"
+            echo "::endgroup::"
+            timings+=("$took $*")
+            local verdict="" i=1 j
+            if [ "${1:-}" = env ]; then  # (`suite env NAME=VALUE python3 X`)
+              i=2
+              while [[ "${!i:-}" == *=* ]]; do i=$((i + 1)); done
+            fi
+            j=$((i + 1))
+            if [ "$rc" -eq 0 ] && [ "${!i:-}" = python3 ] && [ -f "${!j:-}" ] \
+                && grep -qE '^[[:space:]]*(import .*\<unittest\>|from unittest[ .])' "${!j}"; then
+              verdict=$(awk '/^Ran [0-9]+ tests? in / { n = $2; seen = 1; ok = ""; next }
+                             seen && ok == "" && NF { ok = $1 }
+                             END { print (seen && n > 0 && ok == "OK") ? "ok" : "none" }' "$out")
+            fi
+            rm -f "$out" "$rcf"
+            if [ "$verdict" = none ]; then
+              echo "::error title=Suite ended without its unittest verdict::$* -- exit 0, but no final \`Ran N tests\` and OK"
+              failed+=("$* (exit 0 without a final \`Ran N tests\` and OK)")
+              return 0
+            fi
+            if [ "$rc" -eq 0 ]; then return 0; fi
+            if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+              echo "::error title=Suite hit its ${suite_seconds}s bound::$* -- killed after ${took}s so the step still reports"
+              failed+=("$* (hit its ${suite_seconds}s bound)")
+            else
               echo "::error title=Suite failed (exit $rc)::$*"
               failed+=("$*")
             fi
@@ -363,6 +526,10 @@ jobs:
           suite python3 scripts/test-benchmark-linker-throughput.py
           suite python3 scripts/test-hot-observe.py
           suite python3 scripts/test-glaeda-disk.py
+          suite python3 scripts/test-scripts-no-shadow.py
+          suite python3 scripts/test-ci-job-inputs.py
+          suite python3 scripts/test-intent-glaeda.py
+          suite python3 scripts/test-glaeda-disk-registry.py
           suite python3 scripts/test-glaeda-hook-pin.py
           suite python3 scripts/test-glaeda-cmux-tour-floor-check.py
           suite python3 scripts/test-glaeda-devbox.py
@@ -371,13 +538,17 @@ jobs:
           suite python3 scripts/test-glaeda-worktree-reclaim-all.py
           suite python3 scripts/test-glaeda-runner-hygiene.py
           suite python3 scripts/test-glaeda-procs.py
+          suite python3 scripts/test-cmux-names.py
           suite python3 scripts/test-glaeda-local-guard.py
           suite python3 scripts/test-glaeda-update.py
           suite python3 scripts/test-glaeda-fleet-cas-prune.py
           suite python3 scripts/test-glaeda-fleet-cas.py
           suite python3 scripts/test-fleet-cas-bundle.py
+          suite python3 scripts/test-release-build-cache.py
           suite bash scripts/test-glaeda-fleet-cas.sh
+          suite python3 scripts/test-glaeda-headless-services.py
           suite bash scripts/test-glaeda-fleet-cas-mount.sh
+          suite bash scripts/test-fleet-cas-writer-build.sh
           suite python3 scripts/test-glaeda-seed-prefetch.py
           suite python3 scripts/test-glaeda-git-mirror.py
           suite python3 scripts/test-glaeda-idle-warm.py
@@ -386,12 +557,14 @@ jobs:
           suite python3 scripts/test-glaeda-daemon-heal.py
           suite python3 scripts/test-glaeda-seed-lan.py
           suite python3 scripts/test-glaeda-lan-fetch.py
-          suite python3 scripts/test-glaeda-gh.py
           suite python3 scripts/test-glaeda-gh-edge.py
+          suite python3 scripts/test-cmux-gh-alias.py
           suite python3 scripts/test-glaeda-wallpaper-rotate.py
           suite python3 scripts/test-glaeda-sync-main.py
           suite python3 scripts/test-delivery-concurrency.py
           suite python3 scripts/test-workflow-job-bounds.py
+          suite python3 scripts/test-ci-suite-bound.py
+          suite python3 scripts/test-ci-suite-inputs.py
           suite python3 scripts/test-hot-pressure-shadow.py
           suite python3 scripts/test-hot-run.py
           suite python3 scripts/test-verify-focused.py
@@ -439,6 +612,14 @@ jobs:
           {
             echo "### Script suites: ${#failed[@]} failed"
             for f in "${failed[@]}"; do echo "- \`$f\`"; done
+            # Which suites own the step's wall clock, so the next read of a slow step needs no log archaeology.
+            if [ "${#skipped[@]}" -gt 0 ]; then
+              echo "### ${#skipped[@]} suites skipped: the change touches none of their inputs"
+              for s in "${skipped[@]}"; do echo "- \`$s\`"; done
+            fi
+            echo "### Slowest suites of ${#timings[@]}, each bounded at ${suite_seconds}s"
+            printf '%s\n' "${timings[@]}" | sort -rn | head -10 |
+              while read -r took name; do echo "- ${took}s \`$name\`"; done
           } >> "$GITHUB_STEP_SUMMARY"
           [ "${#failed[@]}" -eq 0 ]
 
@@ -480,6 +661,21 @@ jobs:
       - name: Validate repository verification wrappers
         run: bash -n examples/renderprove/run-renderprove-review.sh
 
+  # Python 3.9 compatibility is independent of the native script suite. In run 44640775409
+  # that suite passed, but left only 17 seconds for the updater before the shared timeout.
+  mini-python-tests:
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+          show-progress: false
+
       # The PR minis run the LAN fetch broker under macOS's /usr/bin/python3, which is 3.9.
       - name: Set up the minis' Python
         id: mini-python
@@ -504,7 +700,7 @@ jobs:
   # scripts/test-glaeda-cmux-runner.py took about 300 s of the old single job; its shards run side by side.
   runner-tests:
     needs: changes
-    if: ${{ needs.changes.outputs.code == 'true' }}
+    if: ${{ needs.changes.outputs.runner == 'true' }}
     runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     strategy:
@@ -528,6 +724,43 @@ jobs:
       - name: Run runner and hook tests (shard ${{ matrix.shard }} of 4)
         run: |
           python3 scripts/unittest-shard scripts/test-glaeda-cmux-runner.py ${{ matrix.shard }} 4
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+
+  # scripts/test-glaeda-gh.py runs whole again since glaeda#2691 (2263 tests, not the ~298 it stopped at): run whole,
+  # it hit the scripts job's 300 s suite bound while still passing (run 45410861432). Its shards run side by side.
+  # A shard must end with its own `Ran N tests` and OK, as `suite` asks in the scripts job: an exec that replaces
+  # the process exits 0 with no verdict.
+  glaeda-gh-tests:
+    needs: changes
+    if: ${{ needs.changes.outputs.gh == 'true' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          show-progress: false
+
+      - name: Run glaeda-gh tests (shard ${{ matrix.shard }} of 4)
+        run: |
+          out="$RUNNER_TEMP/glaeda-gh-shard.out"
+          set +e
+          timeout --kill-after=10s 600 python3 scripts/unittest-shard scripts/test-glaeda-gh.py ${{ matrix.shard }} 4 2>&1 | tee "$out"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then echo "::error title=glaeda-gh shard failed (exit $rc)::shard ${{ matrix.shard }}"; exit "$rc"; fi
+          verdict=$(awk '/^Ran [0-9]+ tests? in / { n = $2; seen = 1; ok = ""; next }
+                         seen && ok == "" && NF { ok = $1 }
+                         END { print (seen && n > 0 && ok == "OK") ? "ok" : "none" }' "$out")
+          if [ "$verdict" != ok ]; then
+            echo "::error title=Shard ended without its unittest verdict::exit 0, but no final \`Ran N tests\` and OK"
+            exit 1
+          fi
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
 
   # rust was one serial job of about 4.4 min (cache restore 69 s, check and two clippy runs 70 s, tests 100 s);
@@ -878,8 +1111,11 @@ jobs:
   # require the aggregate without enumerating every conditional job above.
   ci-status:
     name: ci-status
-    if: ${{ always() && (github.event_name == 'pull_request' || github.repository == 'manaflow-ai/glaeda') }}
-    needs: [changes, go, scripts, runner-tests, lint, lint-macos, test, cli, fleet-cas-build, polling-guard]
+    # Skipped for a title or body edit with every other job: a run that verified nothing claims no green.
+    if: ${{ always() && (github.event_name == 'pull_request' || github.repository == 'manaflow-ai/glaeda')
+            && (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
+            && !(github.event.action == 'labeled' && github.event.label.name != 'ready-to-land' && github.event.label.name != 'full-ci') }}
+    needs: [changes, go, scripts, mini-python-tests, runner-tests, glaeda-gh-tests, lint, lint-macos, test, cli, fleet-cas-build, polling-guard]
     runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:

@@ -42,6 +42,7 @@ pub mod fleet {
 mod gc;
 mod sign;
 mod warm;
+mod window;
 
 #[derive(Default)]
 struct Stats {
@@ -65,6 +66,8 @@ struct Stats {
     /// `--read-only-kv`. These are expected for reader nodes and remain part
     /// of `write_failed` for the strict writer marker gate.
     write_expected_refused: AtomicU64,
+    /// Lookups answered with an error (a local read failed).
+    read_errors: AtomicU64,
     /// Identifies this process, so a reader of stats.json can tell that the
     /// counters restarted from 0.
     instance: AtomicU64,
@@ -90,6 +93,9 @@ struct Stats {
     up_errors: AtomicU64,
     /// Fleet-store calls skipped during the backoff after a failure.
     up_skipped: AtomicU64,
+    /// Forwarded writes retried after a transient failure (each retry that
+    /// then succeeded is a write the marker check no longer loses).
+    up_write_retries: AtomicU64,
     /// Fetched objects whose recomputed ID did not match (answered as misses).
     up_cas_verify_fail: AtomicU64,
     /// Closure prefetches: calls, objects kept, bytes kept.
@@ -208,6 +214,7 @@ impl Stats {
             ("write_refused", &self.write_refused),
             ("write_failed", &self.write_failed),
             ("write_expected_refused", &self.write_expected_refused),
+            ("read_errors", &self.read_errors),
             ("instance", &self.instance),
             ("bytes_in", &self.bytes_in),
             ("bytes_out", &self.bytes_out),
@@ -222,6 +229,7 @@ impl Stats {
             ("up_micros", &self.up_micros),
             ("up_errors", &self.up_errors),
             ("up_skipped", &self.up_skipped),
+            ("up_write_retries", &self.up_write_retries),
             ("up_cas_verify_fail", &self.up_cas_verify_fail),
             ("up_prefetch_calls", &self.up_prefetch_calls),
             ("up_prefetched", &self.up_prefetched),
@@ -241,6 +249,24 @@ impl Stats {
             .join(",");
         body.push(format!("\"upstream_operations\":{{{operations}}}"));
         format!("{{{}}}", body.join(","))
+    }
+
+    /// The counters `window::History` keeps over time, in `window::KEYS`
+    /// order. Errors are failed writes, failed lookups and failed calls to
+    /// the fleet store (a node's; a store makes none).
+    fn window_counts(&self) -> window::Counts {
+        let v = |c: &AtomicU64| c.load(Relaxed);
+        [
+            v(&self.kv_get_hit),
+            v(&self.kv_get_miss),
+            v(&self.cas_get_hit),
+            v(&self.cas_get_miss),
+            v(&self.cas_put) + v(&self.kv_put),
+            v(&self.write_failed) + v(&self.read_errors) + v(&self.up_errors),
+            v(&self.write_refused),
+            v(&self.bytes_in),
+            v(&self.bytes_out),
+        ]
     }
 
     /// Time one call to the fleet store.
@@ -370,9 +396,16 @@ struct Store {
     /// Answer Xcode (a unix-socket node): drop the signature entry, which is
     /// not part of Xcode's record. A fleet store keeps it for its readers.
     strip_signatures: bool,
-    /// Unix millis until which fleet-store calls are skipped after a failure.
+    /// Unix millis until which fleet-store calls are skipped after the store
+    /// could not be reached (refused, reset, no connection).
     upstream_down_until: AtomicU64,
+    /// Unix millis until which fleet-store lookups (not writes) are skipped
+    /// after a call timed out: a busy store answers lookups as local misses
+    /// for a while, but the writes a marker needs still go through.
+    reads_down_until: AtomicU64,
     stats: Stats,
+    /// The lookups, puts and errors of each TCP peer, for `/stats`.
+    clients: window::Clients,
     /// The writer's node only: every index key its builds look up or write,
     /// one hex key per line. `fleet-cas-writer-build.sh` turns the lines a
     /// fill added into the marker's manifest, which `fleet-cas warm` reads.
@@ -393,6 +426,41 @@ fn open_key_log(root: &Path) -> std::io::Result<std::fs::File> {
 }
 
 const UPSTREAM_BACKOFF_MS: u64 = 30_000;
+
+/// Tries per forwarded write. A writer build gets its marker only if no
+/// write failed, and one failed write opens the backoff, which then skips
+/// every later write of that build: so a busy store's occasional timeout or
+/// dropped connection (a late keepalive ack) is retried before it counts.
+const WRITE_ATTEMPTS: u32 = 3;
+
+/// A failure worth retrying: the call may simply not have arrived in time.
+fn retryable_write(e: &Status) -> bool {
+    matches!(
+        classify_failure(e),
+        UpstreamFailureCode::Timeout | UpstreamFailureCode::Unavailable
+    )
+}
+
+/// Writes forwarded to the fleet store at once, and how long a write waits
+/// for a turn. All of a node's calls share one HTTP/2 connection, and the
+/// channel's 30 s deadline starts when a call is handed to it: an Xcode build
+/// that put thousands of objects at once had them queue on that connection
+/// until some ran out their deadline while the store answered each in
+/// milliseconds (cmux15 catch-up fills, 2026-11-27: 12 "Timeout expired"
+/// writes in one fill, store errors 0). A write now waits here, where waiting
+/// costs no deadline, and its 30 s starts when it is sent.
+const UPSTREAM_WRITES: usize = 32;
+const UPSTREAM_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+static UPSTREAM_WRITE_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(UPSTREAM_WRITES));
+
+/// A lookup, which degrades to a local miss; a write fails the marker.
+const fn is_read(operation: UpstreamOperation) -> bool {
+    matches!(
+        operation,
+        UpstreamOperation::CasGet | UpstreamOperation::KvGet | UpstreamOperation::ClosureGet
+    )
+}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -493,6 +561,11 @@ fn upstream_err(e: Status) -> Status {
 }
 
 fn classify_failure(error: &Status) -> UpstreamFailureCode {
+    // tonic reports the channel's own per-call timeout as Cancelled with
+    // "Timeout expired": that is a timeout, not an unreachable store.
+    if error.message().contains("Timeout expired") {
+        return UpstreamFailureCode::Timeout;
+    }
     match error.code() {
         tonic::Code::DeadlineExceeded => UpstreamFailureCode::Timeout,
         tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => {
@@ -503,7 +576,6 @@ fn classify_failure(error: &Status) -> UpstreamFailureCode {
         | tonic::Code::FailedPrecondition
         | tonic::Code::DataLoss
         | tonic::Code::Internal => UpstreamFailureCode::Protocol,
-        _ if error.message().contains("Timeout expired") => UpstreamFailureCode::Timeout,
         _ => UpstreamFailureCode::Other,
     }
 }
@@ -563,6 +635,30 @@ impl Store {
         }
     }
 
+    /// Count for one client (`peer_of`) in `/stats`.
+    fn count(&self, peer: Option<std::net::IpAddr>, adds: &[(usize, u64)]) {
+        self.clients.add(peer, adds, now_ms());
+    }
+
+    /// Count an object lookup's answer for its client.
+    fn count_cas_get(
+        &self,
+        peer: Option<std::net::IpAddr>,
+        r: &Result<Option<cas::CasObject>, Status>,
+    ) {
+        match r {
+            Ok(Some(obj)) => self.count(
+                peer,
+                &[
+                    (window::CAS_HITS, 1),
+                    (window::BYTES_OUT, blob_data(obj).len() as u64),
+                ],
+            ),
+            Ok(None) => self.count(peer, &[(window::CAS_MISSES, 1)]),
+            Err(_) => self.count(peer, &[(window::ERRORS, 1)]),
+        }
+    }
+
     /// Refuse a write from a TCP peer that is not an allowed writer.
     fn check_writer<T>(&self, r: &Request<T>) -> Result<(), Status> {
         let Some(allowed) = &self.writers else {
@@ -572,6 +668,7 @@ impl Store {
             Some(peer) if allowed.contains(&peer.ip()) => Ok(()),
             _ => {
                 self.stats.write_refused.fetch_add(1, Relaxed);
+                self.count(peer_of(r), &[(window::WRITE_REFUSED, 1)]);
                 Err(Status::permission_denied("not a fleet-cas writer"))
             }
         }
@@ -675,8 +772,18 @@ impl Store {
 }
 
 impl Store {
+    /// Count a lookup that failed (not a miss: the answer is an error).
+    fn counted_read<T>(&self, r: Result<T, Status>) -> Result<T, Status> {
+        if r.is_err() {
+            self.stats.read_errors.fetch_add(1, Relaxed);
+        }
+        r
+    }
+
     fn upstream_backing_off(&self, operation: UpstreamOperation) -> bool {
-        let skip = now_ms() < self.upstream_down_until.load(Relaxed);
+        let now = now_ms();
+        let skip = now < self.upstream_down_until.load(Relaxed)
+            || (is_read(operation) && now < self.reads_down_until.load(Relaxed));
         if skip {
             self.stats.up_skipped.fetch_add(1, Relaxed);
             self.stats.record_skip(operation);
@@ -692,15 +799,60 @@ impl Store {
     }
 
     /// A fleet-store call failed: count it, log it (the first few, then every
-    /// hundredth, so an outage cannot flood the log), and back off.
+    /// hundredth, so an outage cannot flood the log), and back off. A store
+    /// that cannot be reached skips every call for a while. A timeout skips
+    /// only lookups: one slow write used to skip every write for 30 s, and
+    /// any skipped write voids the fill's marker (cmux15, 2026-11-27: 12
+    /// timeouts, 1310 writes skipped, no marker in 10 fills).
     fn upstream_failed(&self, operation: UpstreamOperation, code: UpstreamFailureCode, what: &str) {
         let n = self.stats.up_errors.fetch_add(1, Relaxed);
         self.stats.record_failure(operation, code);
         if n < 5 || n % 100 == 0 {
             eprintln!("fleet store call failed ({} so far): {what}", n + 1);
         }
-        self.upstream_down_until
-            .store(now_ms() + UPSTREAM_BACKOFF_MS, Relaxed);
+        let until = now_ms() + UPSTREAM_BACKOFF_MS;
+        match code {
+            UpstreamFailureCode::Timeout => self.reads_down_until.store(until, Relaxed),
+            _ => self.upstream_down_until.store(until, Relaxed),
+        }
+    }
+
+    /// Forward one write: wait for a write slot (no deadline runs while it
+    /// waits), send it, and retry a transient failure (a timeout or an
+    /// unavailable store) up to WRITE_ATTEMPTS tries in all, so one slow or
+    /// dropped answer does not void the marker. The slot is taken per try and
+    /// released before the pause, so a backing-off write holds no slot.
+    async fn forward_write<T, Fut>(
+        &self,
+        operation: UpstreamOperation,
+        mut call: impl FnMut() -> Fut,
+    ) -> Result<T, Status>
+    where
+        Fut: std::future::Future<Output = Result<T, Status>>,
+    {
+        let mut attempt = 1;
+        loop {
+            let wait = tokio::time::timeout(UPSTREAM_WRITE_WAIT, UPSTREAM_WRITE_SLOTS.acquire());
+            let slot = match wait.await {
+                Ok(Ok(slot)) => slot,
+                Ok(Err(_)) => return Err(Status::unavailable("write slots closed")),
+                Err(_) => {
+                    return Err(Status::deadline_exceeded(
+                        "Timeout expired waiting for a write slot",
+                    ));
+                }
+            };
+            let result = self.stats.upstream(operation, call()).await;
+            drop(slot);
+            match result {
+                Err(e) if attempt < WRITE_ATTEMPTS && retryable_write(&e) => {
+                    self.stats.up_write_retries.fetch_add(1, Relaxed);
+                    tokio::time::sleep(std::time::Duration::from_millis(250 << attempt)).await;
+                    attempt += 1;
+                }
+                r => return r,
+            }
+        }
     }
 
     /// A forwarded write failed or was skipped: the build gets an error (and
@@ -798,8 +950,10 @@ impl Store {
             }
             let req = cas::CasPutRequest { data: Some(obj) };
             let resp = self
-                .stats
-                .upstream(UpstreamOperation::CasPut, up.cas.clone().put(req))
+                .forward_write(UpstreamOperation::CasPut, || {
+                    let (mut client, req) = (up.cas.clone(), req.clone());
+                    async move { client.put(req).await }
+                })
                 .await
                 .map_err(|e| self.write_unavailable(UpstreamOperation::CasPut, Some(e)))?
                 .into_inner();
@@ -984,6 +1138,12 @@ impl Store {
 struct CasSvc(Arc<Store>);
 struct KvSvc(Arc<Store>);
 
+/// The client a request is counted under in `/stats`: its TCP peer's
+/// address, `None` over a unix socket.
+fn peer_of<T>(r: &Request<T>) -> Option<std::net::IpAddr> {
+    r.remote_addr().map(|a| a.ip())
+}
+
 #[tonic::async_trait]
 impl cas::casdb_service_server::CasdbService for CasSvc {
     async fn put(
@@ -991,10 +1151,13 @@ impl cas::casdb_service_server::CasdbService for CasSvc {
         r: Request<cas::CasPutRequest>,
     ) -> Result<Response<cas::CasPutResponse>, Status> {
         let s = &self.0;
+        let peer = peer_of(&r);
+        let mut bytes_in = 0;
         let resp = async {
             self.0.check_writer(&r)?;
             let obj = r.into_inner().data.unwrap_or_default();
             let data = self.0.bytes_of(obj.blob)?;
+            bytes_in = data.len() as u64;
             let id = self.0.put_through(obj.references, data).await?;
             Ok(Response::new(cas::CasPutResponse {
                 contents: Some(cas::cas_put_response::Contents::CasId(cas::CasDataId {
@@ -1005,6 +1168,9 @@ impl cas::casdb_service_server::CasdbService for CasSvc {
         .await;
         if resp.is_err() {
             s.stats.write_failed.fetch_add(1, Relaxed);
+            s.count(peer, &[(window::ERRORS, 1)]);
+        } else {
+            s.count(peer, &[(window::PUTS, 1), (window::BYTES_IN, bytes_in)]);
         }
         resp
     }
@@ -1013,8 +1179,11 @@ impl cas::casdb_service_server::CasdbService for CasSvc {
         &self,
         r: Request<cas::CasGetRequest>,
     ) -> Result<Response<cas::CasGetResponse>, Status> {
+        let peer = peer_of(&r);
         let id = r.into_inner().cas_id.unwrap_or_default().id;
-        Ok(Response::new(match self.0.get_or_fetch(&id).await? {
+        let found = self.0.counted_read(self.0.get_or_fetch(&id).await);
+        self.0.count_cas_get(peer, &found);
+        Ok(Response::new(match found? {
             Some(obj) => cas::CasGetResponse {
                 outcome: cas::cas_get_response::Outcome::Success as i32,
                 contents: Some(cas::cas_get_response::Contents::Data(obj)),
@@ -1031,10 +1200,13 @@ impl cas::casdb_service_server::CasdbService for CasSvc {
         r: Request<cas::CasSaveRequest>,
     ) -> Result<Response<cas::CasSaveResponse>, Status> {
         let s = &self.0;
+        let peer = peer_of(&r);
+        let mut bytes_in = 0;
         let resp = async {
             self.0.check_writer(&r)?;
             let blob = r.into_inner().data.unwrap_or_default();
             let data = self.0.bytes_of(blob.blob)?;
+            bytes_in = data.len() as u64;
             let id = self.0.put_through(Vec::new(), data).await?;
             Ok(Response::new(cas::CasSaveResponse {
                 contents: Some(cas::cas_save_response::Contents::CasId(cas::CasDataId {
@@ -1045,6 +1217,9 @@ impl cas::casdb_service_server::CasdbService for CasSvc {
         .await;
         if resp.is_err() {
             s.stats.write_failed.fetch_add(1, Relaxed);
+            s.count(peer, &[(window::ERRORS, 1)]);
+        } else {
+            s.count(peer, &[(window::PUTS, 1), (window::BYTES_IN, bytes_in)]);
         }
         resp
     }
@@ -1053,8 +1228,11 @@ impl cas::casdb_service_server::CasdbService for CasSvc {
         &self,
         r: Request<cas::CasLoadRequest>,
     ) -> Result<Response<cas::CasLoadResponse>, Status> {
+        let peer = peer_of(&r);
         let id = r.into_inner().cas_id.unwrap_or_default().id;
-        Ok(Response::new(match self.0.get_or_fetch(&id).await? {
+        let found = self.0.counted_read(self.0.get_or_fetch(&id).await);
+        self.0.count_cas_get(peer, &found);
+        Ok(Response::new(match found? {
             Some(obj) => cas::CasLoadResponse {
                 outcome: cas::cas_load_response::Outcome::Success as i32,
                 contents: Some(cas::cas_load_response::Contents::Data(cas::CasBlob {
@@ -1088,8 +1266,37 @@ impl kv::key_value_db_server::KeyValueDb for KvSvc {
         &self,
         r: Request<kv::GetValueRequest>,
     ) -> Result<Response<kv::GetValueResponse>, Status> {
-        let key = r.into_inner().key;
-        let s = &self.0;
+        let peer = peer_of(&r);
+        let resp = self.0.kv_get(r.into_inner().key).await;
+        let counter = match &resp {
+            Ok(v) if v.get_ref().contents.is_some() => window::KV_HITS,
+            Ok(_) => window::KV_MISSES,
+            Err(_) => window::ERRORS,
+        };
+        self.0.count(peer, &[(counter, 1)]);
+        resp
+    }
+
+    async fn put_value(
+        &self,
+        r: Request<kv::PutValueRequest>,
+    ) -> Result<Response<kv::PutValueResponse>, Status> {
+        let peer = peer_of(&r);
+        let resp = self.0.kv_put(r).await;
+        if !matches!(&resp, Ok(r) if r.get_ref().error.is_none()) {
+            self.0.stats.write_failed.fetch_add(1, Relaxed);
+            self.0.count(peer, &[(window::ERRORS, 1)]);
+        } else {
+            self.0.count(peer, &[(window::PUTS, 1)]);
+        }
+        resp
+    }
+}
+
+impl Store {
+    /// An index lookup: the local entry, else the fleet store's (a node).
+    async fn kv_get(&self, key: Vec<u8>) -> Result<Response<kv::GetValueResponse>, Status> {
+        let s = self;
         let answer = |v: kv::Value| {
             kv_response(Some(if s.strip_signatures { sign::strip(v) } else { v }))
         };
@@ -1116,7 +1323,7 @@ impl kv::key_value_db_server::KeyValueDb for KvSvc {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Status::internal(e.to_string())),
+            Err(e) => return s.counted_read(Err(Status::internal(e.to_string()))),
         }
         s.stats.kv_get_miss.fetch_add(1, Relaxed);
         let Some(up) = s.readable_upstream(UpstreamOperation::KvGet) else {
@@ -1159,17 +1366,6 @@ impl kv::key_value_db_server::KeyValueDb for KvSvc {
             }
         });
         Ok(answer(value))
-    }
-
-    async fn put_value(
-        &self,
-        r: Request<kv::PutValueRequest>,
-    ) -> Result<Response<kv::PutValueResponse>, Status> {
-        let resp = self.0.kv_put(r).await;
-        if !matches!(&resp, Ok(r) if r.get_ref().error.is_none()) {
-            self.0.stats.write_failed.fetch_add(1, Relaxed);
-        }
-        resp
     }
 }
 
@@ -1215,8 +1411,10 @@ impl Store {
                 value: Some(value.clone()),
             };
             let resp = s
-                .stats
-                .upstream(UpstreamOperation::KvPut, up.kv.clone().put_value(fwd))
+                .forward_write(UpstreamOperation::KvPut, || {
+                    let (mut client, fwd) = (up.kv.clone(), fwd.clone());
+                    async move { client.put_value(fwd).await }
+                })
                 .await
                 .map_err(|e| s.write_unavailable(UpstreamOperation::KvPut, Some(e)))?
                 .into_inner();
@@ -1278,6 +1476,7 @@ impl fleet::fleet_cas_server::FleetCas for FleetSvc {
         &self,
         r: Request<fleet::ClosureRequest>,
     ) -> Result<Response<Self::GetClosureStream>, Status> {
+        let peer = peer_of(&r);
         let mut queue = r.into_inner().roots;
         queue.sort();
         queue.dedup();
@@ -1298,6 +1497,13 @@ impl fleet::fleet_cas_server::FleetCas for FleetSvc {
                 let Ok(Some(obj)) = store.get(&id) else {
                     continue;
                 };
+                store.count(
+                    peer,
+                    &[
+                        (window::CAS_HITS, 1),
+                        (window::BYTES_OUT, blob_data(&obj).len() as u64),
+                    ],
+                );
                 for r in &obj.references {
                     if seen.insert(r.id.clone()) {
                         queue.push(r.id.clone());
@@ -1470,9 +1676,10 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             let r = gc::run(&root, std::time::Duration::from_secs(secs), dry_run)?;
             println!(
                 "{}kv kept {} deleted {}; cas kept {} deleted {} ({} bytes); \
-                 kept entries naming no stored object: {}",
+                 kept entries naming no stored object: {}; unreadable entries skipped: {}",
                 if dry_run { "dry run: " } else { "" },
-                r.kv_kept, r.kv_deleted, r.cas_kept, r.cas_deleted, r.bytes_deleted, r.kv_no_roots
+                r.kv_kept, r.kv_deleted, r.cas_kept, r.cas_deleted, r.bytes_deleted, r.kv_no_roots,
+                r.unreadable
             );
             return Ok(std::process::ExitCode::SUCCESS);
         }
@@ -1549,15 +1756,18 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let upstream = match &upstream_url {
         Some(url) => {
             // Lazy: the node starts (and serves local hits) while the fleet
-            // store is down. Each call is bounded, and after a failure calls
-            // are skipped for UPSTREAM_BACKOFF_MS, so a dead store costs a
-            // build at most one timeout per backoff window.
+            // store is down. Each call is bounded; after the store cannot be
+            // reached every call is skipped for UPSTREAM_BACKOFF_MS, and after
+            // a timeout lookups are, so a dead or slow store costs a build at
+            // most one timeout per backoff window (writes: see forward_write).
             let ch = tonic::transport::Endpoint::from_shared(url.clone())?
                 .tcp_nodelay(true)
                 .connect_timeout(std::time::Duration::from_secs(2))
                 .timeout(std::time::Duration::from_secs(30))
                 .http2_keep_alive_interval(std::time::Duration::from_secs(10))
-                .keep_alive_timeout(std::time::Duration::from_secs(5))
+                // A busy store answers a ping late while it takes large
+                // puts; 5 s dropped the connection and every call on it.
+                .keep_alive_timeout(std::time::Duration::from_secs(20))
                 .keep_alive_while_idle(true)
                 .connect_lazy();
             Some(Upstream {
@@ -1582,24 +1792,46 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         trusted,
         strip_signatures: !listen.starts_with("tcp:"),
         upstream_down_until: AtomicU64::new(0),
+        reads_down_until: AtomicU64::new(0),
         stats: Stats {
             instance: AtomicU64::new(now_ms() ^ u64::from(std::process::id()) << 44),
             ..Stats::default()
         },
+        clients: window::Clients::new(window::MAX_CLIENTS),
         key_log,
     });
 
-    let stats_store = store.clone();
+    let monitor = Arc::new(Monitor {
+        store: store.clone(),
+        history: std::sync::Mutex::new(window::History::load(&root, now_ms())),
+        role: if listen.starts_with("tcp:") {
+            "store"
+        } else if store.sign_key.is_some() {
+            "writer"
+        } else {
+            "node"
+        },
+        listen: listen.clone(),
+        started_ms: now_ms(),
+    });
+    monitor.save();
+    let stats_monitor = monitor.clone();
     let stats_path = root.join("stats.json");
     tokio::spawn(async move {
         let mut last = String::new();
+        let mut saved = Instant::now();
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let line = stats_store.stats.line();
+            let line = stats_monitor.store.stats.line();
             if line != last {
                 // Atomically, so a reader never sees a half-written file.
                 let _ = write_atomic(&stats_path, line.as_bytes());
                 last = line;
+            }
+            stats_monitor.sample();
+            if saved.elapsed() >= HISTORY_SAVE_EVERY {
+                stats_monitor.save();
+                saved = Instant::now();
             }
         }
     });
@@ -1620,22 +1852,15 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             .map_or("no".into(), |k| hex::encode(k.verifying_key().as_bytes()))
     );
     let final_store = store.clone();
+    let final_monitor = monitor.clone();
+    // HTTP/1 too, for `GET /stats` (curl http://ADDR/stats, or
+    // --unix-socket on a node); gRPC clients keep speaking HTTP/2.
     let router = tonic::transport::Server::builder()
+        .accept_http1(true)
         .tcp_nodelay(true)
         .http2_keepalive_interval(Some(std::time::Duration::from_secs(10)))
         .http2_keepalive_timeout(Some(std::time::Duration::from_secs(5)))
-        .add_service(
-            cas::casdb_service_server::CasdbServiceServer::new(CasSvc(store.clone()))
-                .max_decoding_message_size(512 << 20)
-                .max_encoding_message_size(512 << 20),
-        )
-        .add_service(kv::key_value_db_server::KeyValueDbServer::new(KvSvc(
-            store.clone(),
-        )))
-        .add_service(
-            fleet::fleet_cas_server::FleetCasServer::new(FleetSvc(store))
-                .max_encoding_message_size(512 << 20),
-        );
+        .add_routes(tonic::service::Routes::from(app(store, monitor)));
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -1653,8 +1878,118 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
             .await?;
     }
+    final_monitor.sample();
+    final_monitor.save();
     eprintln!("{}", final_store.stats.line());
     Ok(std::process::ExitCode::SUCCESS)
+}
+
+/// How often the windowed history is written to disk (and at shutdown): a
+/// crash loses at most this much of it.
+const HISTORY_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The gRPC services and `GET /stats`.
+fn app(store: Arc<Store>, monitor: Arc<Monitor>) -> axum::Router {
+    let mut routes = tonic::service::Routes::builder();
+    routes
+        .add_service(
+            cas::casdb_service_server::CasdbServiceServer::new(CasSvc(store.clone()))
+                .max_decoding_message_size(512 << 20)
+                .max_encoding_message_size(512 << 20),
+        )
+        .add_service(kv::key_value_db_server::KeyValueDbServer::new(KvSvc(
+            store.clone(),
+        )))
+        .add_service(
+            fleet::fleet_cas_server::FleetCasServer::new(FleetSvc(store))
+                .max_encoding_message_size(512 << 20),
+        );
+    routes.routes().into_axum_router().route(
+        "/stats",
+        axum::routing::get(move || {
+            let m = monitor.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    m.json(),
+                )
+            }
+        }),
+    )
+}
+
+/// What `GET /stats` serves: this process's role and configuration, and its
+/// request counters over 5 min, 1 h and 24 h windows kept across restarts
+/// (`window.rs`). The fleet status scraper reads
+/// `windows["1h"].kv_hit_rate` and `windows["1h"].requests`, `uptime_s`,
+/// `writers`.
+struct Monitor {
+    store: Arc<Store>,
+    history: std::sync::Mutex<window::History>,
+    role: &'static str,
+    listen: String,
+    started_ms: u64,
+}
+
+impl Monitor {
+    fn history(&self) -> std::sync::MutexGuard<'_, window::History> {
+        self.history.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sample(&self) {
+        let current = self.store.stats.window_counts();
+        let now = now_ms();
+        self.history().sample(&current, now);
+        self.store.clients.sample(now);
+    }
+
+    fn save(&self) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if let Err(e) = self.history().save() {
+            if !WARNED.swap(true, Relaxed) {
+                eprintln!("fleet-cas: cannot write {}: {e}", window::HISTORY_FILE);
+            }
+        }
+    }
+
+    fn json(&self) -> String {
+        let now = now_ms();
+        let current = self.store.stats.window_counts();
+        let h = self.history();
+        let writers = match &self.store.writers {
+            None => "null".to_string(),
+            Some(w) => format!(
+                "[{}]",
+                w.iter()
+                    .map(|ip| window::quote(&ip.to_string()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        };
+        let trusted = self
+            .store
+            .trusted
+            .as_ref()
+            .map_or("null".to_string(), |k| k.len().to_string());
+        format!(
+            "{{\"schema\":\"fleet-cas-stats/v1\",\"role\":{},\"listen\":{},\"now_ms\":{now},\"started_ms\":{},\"uptime_s\":{},\"history_started_ms\":{},\"starts\":{},\"writers\":{writers},\"trusted_keys\":{trusted},\"read_only_kv\":{},\"upstream\":{},\"windows\":{},\"lifetime\":{},\"counters\":{},\"clients_since_ms\":{},\"clients_max\":{},\"clients_dropped\":{},\"clients\":{}}}",
+            window::quote(self.role),
+            window::quote(&self.listen),
+            self.started_ms,
+            now.saturating_sub(self.started_ms) / 1000,
+            h.first_started_ms,
+            h.starts,
+            self.store.read_only_kv,
+            self.store.upstream.is_some(),
+            window::windows_json(&h, &current, now),
+            window::counts_json(&h.lifetime_with(&current)),
+            self.store.stats.line(),
+            self.started_ms,
+            window::MAX_CLIENTS,
+            self.store.clients.dropped(),
+            self.store.clients.json(now),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1727,6 +2062,84 @@ mod tests {
         assert_eq!(operation.last_success_ms.load(Relaxed), 0);
     }
 
+    fn bare_store() -> Store {
+        Store {
+            root: PathBuf::new(),
+            read_only_kv: false,
+            writers: None,
+            allow_file_paths: false,
+            upstream: None,
+            sign_key: None,
+            trusted: None,
+            strip_signatures: true,
+            upstream_down_until: AtomicU64::new(0),
+            reads_down_until: AtomicU64::new(0),
+            stats: Stats::default(),
+            clients: window::Clients::new(window::MAX_CLIENTS),
+            key_log: None,
+        }
+    }
+
+    #[test]
+    fn the_channels_own_timeout_reads_as_a_timeout() {
+        // What tonic returned on cmux15: Cancelled, "Timeout expired".
+        let e = Status::cancelled("Timeout expired");
+        assert!(matches!(classify_failure(&e), UpstreamFailureCode::Timeout));
+        assert!(matches!(
+            classify_failure(&Status::cancelled("connection reset")),
+            UpstreamFailureCode::Unavailable
+        ));
+    }
+
+    #[test]
+    fn a_timeout_skips_lookups_but_not_writes() {
+        let store = bare_store();
+        store.upstream_failed(UpstreamOperation::CasPut, UpstreamFailureCode::Timeout, "t");
+        assert!(!store.upstream_backing_off(UpstreamOperation::CasPut));
+        assert!(!store.upstream_backing_off(UpstreamOperation::KvPut));
+        assert!(store.upstream_backing_off(UpstreamOperation::KvGet));
+        assert!(store.upstream_backing_off(UpstreamOperation::CasGet));
+    }
+
+    #[test]
+    fn an_unreachable_store_skips_every_call() {
+        let store = bare_store();
+        store.upstream_failed(UpstreamOperation::KvGet, UpstreamFailureCode::Unavailable, "u");
+        for operation in UpstreamOperation::all() {
+            assert!(store.upstream_backing_off(operation), "{}", operation.name());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_write_is_sent_again() {
+        let store = bare_store();
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let r = store
+            .forward_write(UpstreamOperation::CasPut, || {
+                let n = tries.fetch_add(1, Relaxed);
+                async move {
+                    if n == 0 {
+                        Err(Status::cancelled("Timeout expired"))
+                    } else {
+                        Ok(7_u8)
+                    }
+                }
+            })
+            .await;
+        assert_eq!(r.unwrap(), 7);
+        assert_eq!(tries.load(Relaxed), 2);
+        // Timeouts past WRITE_ATTEMPTS tries are the caller's failure.
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let r = store
+            .forward_write(UpstreamOperation::KvPut, || {
+                tries.fetch_add(1, Relaxed);
+                async { Err::<u8, _>(Status::cancelled("Timeout expired")) }
+            })
+            .await;
+        assert!(r.is_err());
+        assert_eq!(tries.load(Relaxed), WRITE_ATTEMPTS as usize);
+    }
+
     #[test]
     fn failures_and_backoff_skips_have_fixed_safe_attribution() {
         let stats = Stats::default();
@@ -1770,6 +2183,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forwarded_write_retries_a_transient_failure_before_counting_it() {
+        let store = Store {
+            root: PathBuf::new(),
+            read_only_kv: false,
+            writers: None,
+            allow_file_paths: false,
+            upstream: None,
+            sign_key: None,
+            trusted: None,
+            strip_signatures: true,
+            upstream_down_until: AtomicU64::new(0),
+            reads_down_until: AtomicU64::new(0),
+            stats: Stats::default(),
+            clients: window::Clients::new(window::MAX_CLIENTS),
+            key_log: None,
+        };
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let r = store
+            .forward_write(UpstreamOperation::KvPut, || {
+                let n = calls.fetch_add(1, Relaxed);
+                async move {
+                    if n == 0 {
+                        Err(Status::unavailable("http2 error: keep-alive timed out"))
+                    } else {
+                        Ok(7u32)
+                    }
+                }
+            })
+            .await;
+        assert_eq!(r.unwrap(), 7);
+        assert_eq!(calls.load(Relaxed), 2);
+        assert_eq!(store.stats.up_write_retries.load(Relaxed), 1);
+        assert_eq!(store.stats.up_errors.load(Relaxed), 0);
+
+        // A refusal is not retried.
+        calls.store(0, Relaxed);
+        let r: Result<u32, Status> = store
+            .forward_write(UpstreamOperation::KvPut, || {
+                calls.fetch_add(1, Relaxed);
+                async { Err(Status::permission_denied("no")) }
+            })
+            .await;
+        assert!(r.is_err());
+        assert_eq!(calls.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn read_only_kv_put_is_separately_attributed_from_write_failures() {
         let store = Arc::new(Store {
             root: PathBuf::new(),
@@ -1781,7 +2241,9 @@ mod tests {
             trusted: None,
             strip_signatures: true,
             upstream_down_until: AtomicU64::new(0),
+            reads_down_until: AtomicU64::new(0),
             stats: Stats::default(),
+            clients: window::Clients::new(window::MAX_CLIENTS),
             key_log: None,
         });
         let response = <KvSvc as kv::key_value_db_server::KeyValueDb>::put_value(

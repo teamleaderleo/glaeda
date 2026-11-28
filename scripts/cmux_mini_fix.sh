@@ -70,10 +70,26 @@ host_held() {
 
 held_refuse() { say "held: $*, skipped" >&2; exit 20; }
 
-host_check() {  # exit 0 when the host is free, 20 (and why on stdout) when it is held
+host_check() {  # [reservation]: exit 0 when the host is free, 20 (and why on stdout) when it is held
   local why
-  if why=$(host_held); then say "held: $why"; exit 20; fi
+  if why=$(host_held "${1:-all}"); then say "held: $why"; exit 20; fi
   say "free"
+}
+
+host_drain() {  # hold new jobs off the fleet host lock until stdin closes (glaeda-mini-fleet onboard --wait)
+  # A host.lock.waiters entry <pid>-onboard, live while perl's pid is: the build worker then leases no new job or
+  # step here, and what runs finishes, so the lock frees between jobs. It takes no lock itself. The caller closes
+  # stdin (or its ssh drops) to remove the entry; no waiters dir means nothing to drain.
+  [ -d "$GLAEDA_FLEET_DIR/host.lock.waiters" ] || { say "no host.lock.waiters here, nothing to drain"; return 0; }
+  perl -e '
+    my $waiter = "$ARGV[0]/host.lock.waiters/$$-onboard";
+    open(my $w, ">", $waiter) or do { print STDERR "glaeda-mini-fleet: cannot write $waiter ($!)\n"; exit 3 };
+    close($w);
+    $SIG{$_} = sub { unlink $waiter; exit 0 } for qw(TERM INT HUP);
+    $| = 1; print "draining\n";
+    my $buf; 1 while sysread(STDIN, $buf, 4096);
+    unlink $waiter;
+  ' "$GLAEDA_FLEET_DIR"
 }
 
 # One changing step at a time per host: an SSH timeout on the operator side does not stop the remote
@@ -615,7 +631,25 @@ share_recv() {  # THING ARGS...: unpack the stream on stdin into the staging dir
   # A staging directory named *.glaeda-share.partial is only ever this file's; start it fresh.
   case "$stage" in */.glaeda-share.partial) rm -rf "$stage" ;; esac
   mkdir -p "$stage"
-  tar -C "$stage" -xf -
+  # Progress bound: a copy gaining under SHARE_MIN_MB_PER_MIN over SHARE_WINDOW_S is stopped (exit 75), so the
+  # caller fails over instead of waiting out its multi-hour timeout. 2026-11-27 an Xcode copy crawled at about
+  # 0.4 MB/s for 70 min with nothing noticing. A copy that finishes inside its first window is never judged.
+  local window=${SHARE_WINDOW_S:-600} min_mb=${SHARE_MIN_MB_PER_MIN:-100} pid last now size
+  tar -C "$stage" -xf - <&0 &
+  pid=$!
+  last=$(du -sk "$stage" 2>/dev/null | cut -f1); now=0
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 1; now=$((now + 1))
+    [ "$now" -ge "$window" ] || continue
+    size=$(du -sk "$stage" 2>/dev/null | cut -f1)
+    if [ $(( (${size:-0} - ${last:-0}) * 60 / window )) -lt $((min_mb * 1024)) ] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true
+      say "share too slow: $(( (${size:-0} - ${last:-0}) / 1024 )) MB in ${window}s, under ${min_mb} MB/min; stopped (staged part kept)"
+      return 75
+    fi
+    last=$size; now=0
+  done
+  wait "$pid"
 }
 
 share_finish() {  # THING ARGS...: move what share_recv staged into place, never over something already there

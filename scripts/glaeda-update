@@ -8,7 +8,8 @@
 A LaunchAgent (macOS), headless LaunchDaemon (GUI-less macOS), or systemd user timer (Linux)
 runs `--apply` every minute (PROBE_EVERY_S); glaeda-mini-setup installs it. A run does the full
 update every ten minutes (APPLY_EVERY_S) and, between those, only when a probe finds the channel
-files changed since the last full run: two anonymous HEADs of github.com/<repo>/releases/download,
+files changed since the last full run (or, on a reporting canary, when the release's soak ends, to ask
+promote.yml at once): two anonymous HEADs of github.com/<repo>/releases/download,
 whose redirect names the uploaded asset (a new upload, a new asset). An unchanged probe prints
 nothing. A full run whose host already holds its ring's release costs two anonymous downloads of
 small channel files, never the GitHub API, so neither spends the shared quota. Configuration is ~/.config/glaeda/update.json,
@@ -72,6 +73,13 @@ What one run does, and what it refuses:
    brought to the release's bytes: installed when missing, replaced when it is a version the release descends from
    (hook-history.json), kept when newer. Under the helper's admit.lock and never while a lease's supervisor runs (a
    later run swaps it); the copy and the installed file are each checked against the release's SHA-256.
+   6c. A host with a LAN seed role keeps its seed scripts in ~/.local/libexec, installed by hand over SSH
+   (glaeda-seed-lan, glaeda-seed-archive install): those are brought to the release's bytes the same way
+   (LIBEXEC_FILES), and only the names already there, so no host is given a seed role it does not have. Each job
+   runs its script fresh (the archive daemon's plist names the path, StartInterval 15; a serve runs per
+   forced-command SSH), so there is nothing to restart. Without this, a merged fix never reached the host: on
+   2026-11-27 cmux-lawrence's seed archive crash-looped on an unreadable entry the 2026-11-21 fix already skips,
+   because the installed copy was a standalone Sep 28 one (cmuxterm-hq forum/903).
 
 7. Then the runners' installed hook files: the release's own glaeda-cmux-runner --refresh-hooks --apply
    brings each owned runner's glaeda-hooks/glaeda-cmux-runner-hook and glaeda_reservation.py to the
@@ -81,6 +89,13 @@ What one run does, and what it refuses:
    downgraded. A runner with a job is watched up to 4 minutes for a gap between jobs; after that the new hook
    is staged for that job's job-completed to install. Each listener gate sees its hook change and
    re-execs it, keeping its runner.
+   7b. The same refresh runs as every other account this member's runners run as (RUNNER_ACCOUNTS): the staged
+   member manifest's runner.poolUser (an AWS Mac's PR runners, in the non-admin cmux-pr-runner account since
+   glaeda#2460) and each runner.dedicated entry's user. Their receipts and runner directories are in that account's
+   home, which step 7 never reads, so before this their hooks stayed at whatever the last fleet --apply installed
+   (2026-11-25: aws-m4pro-7-glaeda-15 refused cmux-next-ios-kit.yml link-ffi-fleet a day after #2732 went
+   stable, and converge.json said converged). It runs through `sudo -n -u ACCOUNT` from a copy of the release's
+   runner files that account can read; a refusal is a blocked hook in step 8, never silence.
 
 8. Convergence (converge.json beside state.json, glaeda-ota-converge/v1): after every --apply run
    the host records what it actually runs, not just the tag in state.json: the SHA-256 of each
@@ -109,17 +124,20 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import contextlib
 import fcntl
 import hashlib
 import json
 import os
 import platform
 import plistlib
+import pwd
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -137,9 +155,11 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 MAX_EXTRACTED = 1024 * 1024 * 1024
 # what setup installs and a first update snapshots, so it can roll back without a previous release
 TOOLS = ("glaeda-disk", "glaeda-worktree", "glaeda-projects", "glaeda-runner-hygiene", "glaeda-procs", "glaeda-local-guard", "glaeda-worktree-reclaim", "glaeda-worktree-reclaim-all",
-         "glaeda-fleet-cas-prune", "glaeda-seed-prefetch", "glaeda-git-mirror", "glaeda-idle-warm", "glaeda-mini-health", "glaeda-update", "glaeda-gh")
+         "glaeda-fleet-cas-prune", "glaeda-seed-prefetch", "glaeda-git-mirror", "glaeda-idle-warm", "glaeda-mini-health", "glaeda-update", "glaeda-gh",
+         "cmux-gh", "cmux-disk", "cmux-procs", "cmux-disk-registry", "cmux-idle-repair", "cmux-mini-health",
+         "cmux-local-guard")  # the cmux-* primary names (glaeda-mini-setup TOOL_ALIASES)
 # what a --gh-only host installs (glaeda-mini-setup GH_ONLY_TOOLS): its health and drift checks cover only these
-GH_ONLY_TOOLS = ("glaeda-update", "glaeda-gh", "glaeda-disk")
+GH_ONLY_TOOLS = ("glaeda-update", "glaeda-gh", "glaeda-disk", "cmux-gh", "cmux-disk")
 RELEASE_SCHEMA = "glaeda-release/v1"
 STATUS_PREFIX = "glaeda-ota/"
 MAX_ASSET = 200 * 1024 * 1024
@@ -160,6 +180,14 @@ RUNNER_FILES = ("glaeda-cmux-runner", "glaeda-cmux-runner-hook", "glaeda_fleet_l
                 "glaeda-nightly-only-admit", "glaeda-promotion-admit", "glaeda-capture-admit",
                 "glaeda-job-needs.json",  # the hook reads its measured job needs from this copy (CAPACITY_ARITHMETIC)
                 "glaeda-runner-job-disk.json")  # and one runner job's measured disk (RUNNER_JOBS_DISK)
+# The seed scripts an operator installs by hand over SSH into ~/.local/libexec (docs/CMUX_MINI_RUNNER.md; the LAN
+# seed install "is not an OTA", glaeda-seed-lan): glaeda-seed-lan puts glaeda-seed-serve there on a seeder and on
+# each client, and cmux-lawrence's archive LaunchDaemon runs ~/.local/libexec/glaeda-seed-archive from its plist.
+# Nothing brought those copies to the release, so a merged fix never reached the host: on 2026-11-27 the archive
+# crash-looped on an unreadable entry its 2026-11-21 fix already skips, because the installed copy was from Sep 28
+# (cmuxterm-hq forum/903, "nothing on the host pulls it toward main"). Step 6c refreshes the ones already there.
+LIBEXEC_RELATIVE = ".local/libexec"
+LIBEXEC_FILES = ("glaeda-seed-archive", "glaeda-seed-prefetch", "glaeda-seed-serve")
 SOURCE_STAMP = ".glaeda-source.json"
 STAMP_BY = "glaeda-update"
 ANCESTRY = "ancestry.txt"  # glaeda_release.ANCESTRY: the release's commit and its ancestors
@@ -175,6 +203,13 @@ APPLY_EVERY_S = 600  # a full run at least this often, and the first retry's wai
 # full run only probes the channel (channel_fingerprint: two anonymous HEADs) and does the full run when it changed, so
 # a host sees a new release (or a pause) within about a minute instead of 10-13 (Leo, 2026-11-17).
 PROBE_EVERY_S = 60
+# A runner mini (FLEET_DIR exists) probes at most this often. The ~25 office minis leave through one address, and
+# GitHub limits anonymous requests to github.com per address: on 2026-11-26 it answered the whole office 403. Each
+# probe is two anonymous HEADs of github.com, so the minute probe was ~108 of a mini's ~132 github.com requests an
+# hour (6 full runs of 4 requests each, 54 probe-only runs of 2), about 3,200 an hour across the office. At 300 s a
+# mini makes ~36 (6 probes, 6 full runs); a stable mini still sees a promotion within five minutes. Leo,
+# 2026-11-27: "minis tho," / "we dont wanna like... get banned again ideally".
+SHARED_EGRESS_PROBE_EVERY_S = 300
 PROBE_TIMEOUT = 15
 PROBE = STATE_DIR / "probe.json"
 BACKOFF_MAX_S = 3600  # an unconverged host still retries at least hourly, as the agent used to run
@@ -185,6 +220,12 @@ LAUNCHCTL = "/bin/launchctl"
 ALERT_AFTER_S = 2 * BACKOFF_MAX_S
 STALE_AFTER_S = 3 * BACKOFF_MAX_S
 HOOK_RELEASE_FILES = ("glaeda-cmux-runner-hook", "glaeda_reservation.py")  # what --refresh-hooks installs
+# Step 7b. The member manifest glaeda-cmux-runner-fleet stages beside RUNNER_SCRIPTS (trimmed to this member) names the
+# other accounts runners run as here (glaeda_fleet_labels POOL_USER, DEDICATED_USER); this updater refreshes theirs too.
+RUNNER_MANIFEST = "glaeda-runner/mini-fleet.json"  # under home
+ACCOUNT_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")  # glaeda_fleet_labels DEDICATED_USER_RE
+SUDO = "/usr/bin/sudo"
+ACCOUNT_TMP = "/tmp"
 # Step 6b. HQ's nightly promotion lease runs ~/.local/bin/glaeda-promotion-admit over ssh. glaeda-cmux-runner-fleet
 # --apply installs it on every member it stages (PROMOTION_ADMIT); OTA brings it to the release's bytes on the same
 # hosts (those with RUNNER_SCRIPTS), so a merged fix reaches the minis without a fleet --apply (2026-11-01: #1780 and
@@ -371,13 +412,60 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # the probe reads the redirect itself
 
 
-def channel_fingerprint(ring: str, source: str = REPOSITORY) -> dict | None:
+# The build controller's release probe (cmuxterm-hq build-fleet/cmd/controller/github_release_probe.go): it reads
+# the channel release's assets from GitHub's REST API at most once a minute for the whole fleet, with an App token and
+# an ETag (an unchanged channel is a 304). Before it, every fleet Mac HEADed github.com anonymously for each probe, from
+# the office's one address GitHub refused on 2026-11-26 (Leo, 2026-11-27: "we dont wanna like... get banned again
+# ideally"). GLAEDA_UPDATE_PROBE: a controller base URL, or "off"; else $CMUX_CI_CONTROLLER, else the cmux-ci client
+# config. A host with none probes github.com as before.
+PROBE_CONTROLLER_CONFIG = ".local/share/cmux-fleet-client/client.json"
+
+
+def probe_controller(home: Path | None = None) -> str | None:
+    """The controller this host probes its channel through, or None (off, or this host has none)."""
+    base = os.environ.get("GLAEDA_UPDATE_PROBE", "").strip()
+    if base == "off":
+        return None
+    base = base or os.environ.get("CMUX_CI_CONTROLLER", "").strip()
+    if not base:
+        try:
+            doc = json.loads(((home or Path.home()) / PROBE_CONTROLLER_CONFIG).read_text())
+            base = doc.get("controller") if isinstance(doc, dict) else None
+        except (OSError, ValueError):
+            base = None
+    return base.rstrip("/") if isinstance(base, str) and base.startswith(("http://", "https://")) else None
+
+
+def controller_fingerprint(base: str, ring: str, repo: str) -> dict | None:
+    """channel_fingerprint through the controller: each channel file's asset id, update time and size. None when the
+    controller cannot tell (starting, unreachable, GitHub refused it): the caller waits for its next full run, and
+    github.com is not asked."""
+    request = urllib.request.Request(f"{base}/v1/github-release-probe/{repo}/ota-channels",
+                                     headers={"User-Agent": "glaeda-update"})
+    try:
+        with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT) as response:
+            doc = json.loads(response.read(1 << 20))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("status") not in (200, 404) or not isinstance(doc.get("assets"), dict):
+        return None
+    out: dict = {"repo": repo, "via": "controller"}
+    for name in ("control.json", f"{ring}.json"):
+        value = doc["assets"].get(name)
+        out[name] = value if isinstance(value, str) else "absent"
+    return out
+
+
+def channel_fingerprint(ring: str, source: str = REPOSITORY, home: Path | None = None) -> dict | None:
     """What control.json and <ring>.json are now, without downloading them: one anonymous HEAD each at the first
     channel source, never the GitHub API. github.com answers a release download with a redirect to the asset's
     storage path, and every upload (`gh release upload --clobber`) is a new asset with a new path; an ETag stands
     in where there is no redirect. None when it cannot tell (offline, an unexpected answer): the caller then waits
     for its next full run."""
     repo = channel_sources(source)[0]
+    base = probe_controller(home)
+    if base:
+        return controller_fingerprint(base, ring, repo)
     opener = urllib.request.build_opener(_NoRedirect)
     out: dict = {"repo": repo}
     for name in ("control.json", f"{ring}.json"):
@@ -417,18 +505,44 @@ def save_probe(doc: dict, state_dir: Path = STATE_DIR) -> None:
     os.replace(tmp, state_dir / PROBE.name)
 
 
+def shared_egress() -> bool:
+    """This host is a runner mini, one of many behind the office's single address (SHARED_EGRESS_PROBE_EVERY_S)."""
+    return FLEET_DIR.is_dir()
+
+
+def probe_every() -> int:
+    return SHARED_EGRESS_PROBE_EVERY_S if shared_egress() else PROBE_EVERY_S
+
+
+def _when(value: object) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
 def probe_gate(config: dict, now: float, state_dir: Path = STATE_DIR) -> tuple[bool, dict | None, str]:
     """(do a full run now, the fingerprint seen, why). A full run is due APPLY_EVERY_S after the last one, as the
     agent used to run; between them, only when the channel files changed since the last full run. A probe that
     cannot tell starts nothing, so an outage never turns the minute probe into a full run every minute, and the
-    backoff and quarantine of a full run apply as before."""
+    backoff and quarantine of a full run apply as before. On a runner mini a probe within probe_every() of the last
+    probe or full run is skipped, with no request at all ("probed recently"); a due full run or soak end is not."""
     doc = load_probe(state_dir)
-    seen = channel_fingerprint(config["ring"], config.get("source", REPOSITORY))
     last = doc.get("fullRunAt")
-    if not isinstance(last, (int, float)) or not 0 <= now - last < APPLY_EVERY_S:
+    due = not isinstance(last, (int, float)) or not 0 <= now - last < APPLY_EVERY_S
+    soak = _when(doc.get("soakEndsAt"))
+    soak_due = soak is not None and now >= soak
+    every = probe_every()
+    if not due and not soak_due and every > PROBE_EVERY_S:
+        probed = max((t for t in (_when(doc.get("probedAt")), _when(last)) if t is not None), default=None)
+        if probed is not None and 0 <= now - probed < every:
+            return False, doc.get("channel"), "probed recently"
+    seen = channel_fingerprint(config["ring"], config.get("source", REPOSITORY))
+    if due:
         return True, seen, "due"
     if seen is not None and seen != doc.get("channel"):
         return True, seen, "channel changed"
+    if soak_due:
+        return True, seen, "soak ended"  # this canary's post-soak promote nudge (nudge_pending_at)
+    if every > PROBE_EVERY_S:
+        save_probe({**doc, "probedAt": now}, state_dir)
     return False, seen, "unchanged"
 
 
@@ -505,10 +619,34 @@ def gh_kind(text: str) -> str | None:
     return None
 
 
+# GitHub quotes the token's numeric account id in its own quota refusal ("API rate limit already exceeded for user
+# ID NNNN") and gh passes that sentence on. The id is personal data, and this updater's status lines are pasted into
+# PR bodies, ledger rows and handoff issues by the agents that read them, so it must not carry one -- the same defect
+# glaeda-gh's gh_said fixed (glaeda#2582). This file runs with no sibling imports on purpose: it replaces glaeda-gh
+# and must keep working while that file is half-written, so it cannot import gh_said and says the substitution again
+# here. test-glaeda-update pins this function's answer to glaeda-gh's own for the measured refusal, so the two cannot
+# drift apart. No login is readable here without an API call, so the holder is named the way glaeda-gh names it when
+# its host has no login to read. What the refusal says -- which limit, and any reset it names -- is kept word for word.
+GH_USER_ID = re.compile(r"\b(users?)(?:\s+id)?\s+\d{3,}\b", re.I)
+GH_INSTALL_ID = re.compile(r"\b(installations?)(?:\s+id)?\s+\d{3,}\b", re.I)
+GH_CALLER_IP = re.compile(r"\bfor (?:IP\s+)?(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f:]*::[0-9a-f:]*[0-9a-f])\b", re.I)
+GH_NO_HOLDER = "(this host's gh login)"  # glaeda-gh's own phrase for a host with no login to name
+
+
+def gh_said(text: str) -> str:
+    """TEXT with GitHub's personal identifiers replaced by the holder they stand for (GH_USER_ID's comment).
+
+    Idempotent, so text with no identifier in it comes back byte for byte and gh's words stay gh's own."""
+    out = GH_USER_ID.sub(rf"\1 {GH_NO_HOLDER}", str(text or ""))
+    out = GH_INSTALL_ID.sub(r"\1 (an App of this repository's owner)", out)
+    return GH_CALLER_IP.sub("for an unauthenticated caller", out)
+
+
 def gh_output(result: "subprocess.CompletedProcess[str]") -> str:
-    """Both of gh's streams. gh writes its own errors to stderr, but the quota shim in front of it may
-    answer on either, and one stream holding a warning must not hide the other's refusal."""
-    return "\n".join(part for part in (result.stderr, result.stdout) if part).strip()
+    """Both of gh's streams, with GitHub's account id out of them (gh_said). gh writes its own errors to stderr,
+    but the quota shim in front of it may answer on either, and one stream holding a warning must not hide the
+    other's refusal."""
+    return gh_said("\n".join(part for part in (result.stderr, result.stdout) if part).strip())
 
 
 def gh_call(gh: str, args: list[str], timeout: int,
@@ -550,11 +688,13 @@ def attestation(path: Path) -> tuple[bool | None, str]:
         return None, "no gh on this host"
     # a local check: `gh auth status` calls the API, so a spent quota made it say "not signed in"
     try:
-        token = subprocess.run([gh, "auth", "token"], capture_output=True, text=True, timeout=60)
+        # gh-auth-token-lint: allow presence-only: never read the credential or use it for API calls.
+        token = subprocess.run([gh, "auth", "token"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, f"gh not signed in ({type(e).__name__})"
     if token.returncode != 0:
-        return None, f"gh not signed in: {token.stderr.strip()}"[:200]
+        return None, f"gh not signed in: {gh_said(token.stderr.strip())}"[:200]
     result, why = gh_call(gh, ["attestation", "verify", str(path), "--repo", REPOSITORY,
                                "--signer-workflow", SIGNER_WORKFLOW, "--source-ref", "refs/heads/main"], 120)
     if result is None:
@@ -585,14 +725,58 @@ def setup_command(gen: Path, args: list[str]) -> list[str]:
             "--reclaim-binary", str(gen / "bin/glaeda-worktree-reclaim")]
 
 
-def run_setup(gen: Path, args: list[str]) -> tuple[bool, str]:
+def run_setup(gen: Path, args: list[str], bin_dir: Path | None = None) -> tuple[bool, str]:
+    """GEN's setup. With BIN_DIR, a tool fast-patch put live from a main commit GEN does not include (fast_patched)
+    keeps those bytes: setup installs every tool, so a repair for any other tool's drift, or a release cut before
+    that commit, put the older glaeda-gh back and the daemon re-exec'd onto it (a lane VM, 2026-11-25: three
+    flips to the ring's release in 11 min, each undone by fast-patch a second later, every one a restart of the
+    daemon's land work). The newest bytes win; once a release includes the commit, setup's are as new."""
+    kept = fast_patch_kept(gen, bin_dir) if bin_dir is not None else {}
     try:
         result = subprocess.run(setup_command(gen, args), capture_output=True, text=True,
                                 timeout=SETUP_TIMEOUT, stdin=subprocess.DEVNULL,
                                 env={**os.environ, "GLAEDA_UPDATE_RUNNING": "1"})
     except (OSError, subprocess.TimeoutExpired) as e:
+        put_back(kept)
         return False, str(e)
-    return result.returncode == 0, (result.stdout + result.stderr)[-2000:]
+    put_back(kept)
+    return result.returncode == 0, gh_said((result.stdout + result.stderr)[-2000:])
+
+
+def fast_patch_kept(gen: Path, bin_dir: Path) -> dict[Path, bytes]:
+    """{path: bytes} of each tool in BIN_DIR that is fast-patch's install of a commit GEN does not include."""
+    try:
+        doc = json.loads(FAST_PATCH_LIVE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    tools = doc.get("tools") if isinstance(doc, dict) else None
+    kept: dict[Path, bytes] = {}
+    for name in tools if isinstance(tools, dict) else {}:
+        path = bin_dir / str(name)
+        if "/" in str(name) or not path.is_file():
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if fast_patched(gen, str(name), sha256(data)):
+            kept[path] = data
+    return kept
+
+
+def put_back(kept: dict[Path, bytes]) -> None:
+    """Each kept tool's bytes, where setup replaced them: one atomic rename, executable as setup leaves it."""
+    for path, data in kept.items():
+        if file_sha256(path) == sha256(data):
+            continue
+        tmp = path.with_name(f".{path.name}.fast-patch")
+        try:
+            tmp.write_bytes(data)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
 
 
 def gh_only(config: dict) -> bool:
@@ -670,14 +854,17 @@ def clear_stall() -> None:
         pass
 
 
-def health(bin_dir: Path, channel_dir: Path, gh_only: bool = False) -> tuple[bool | None, str]:
+def health(bin_dir: Path, channel_dir: Path, gh_only: bool = False, update_only: bool = False) -> tuple[bool | None, str]:
     """The installed tools run, and the installed glaeda-update plans from the channel files this
     run already fetched, so a network blip cannot fail (and quarantine) a good release. A --gh-only
     host installs only glaeda-gh, glaeda-update and glaeda-disk, so only those are checked there. (None, why) when a
     check timed out: a host too busy to start Python in 120 s says nothing about the release (cosmic-gray
     at load 200 quarantined r-20261022-e5ce794d9efd on `glaeda-disk --help`, 2026-10-22)."""
-    hygiene = [[sys.executable, str(bin_dir / "glaeda-disk"), "--help"]] if gh_only else [
-        [sys.executable, str(bin_dir / "glaeda-disk"), "--help"],
+    # cmux-disk is glaeda-disk's primary name (Leo, 2026-11-25): checking it runs both the shim and the program, and
+    # keeps this check off glaeda-disk's old-name use counter. A setup that installed no cmux-disk checks the old name.
+    disk = bin_dir / "cmux-disk" if (bin_dir / "cmux-disk").is_file() else bin_dir / "glaeda-disk"
+    hygiene = [[sys.executable, str(disk), "--help"]] if gh_only else [
+        [sys.executable, str(disk), "--help"],
         [sys.executable, str(bin_dir / "glaeda-worktree"), "--help"],
         [sys.executable, str(bin_dir / "glaeda-projects"), "--help"],
         [str(bin_dir / "glaeda-worktree-reclaim"), "--help"],
@@ -686,6 +873,8 @@ def health(bin_dir: Path, channel_dir: Path, gh_only: bool = False) -> tuple[boo
         [sys.executable, str(bin_dir / "glaeda-gh"), "--help"],
         [sys.executable, str(bin_dir / "glaeda-update"), "--channel-dir", str(channel_dir)],
     ]
+    if update_only:
+        checks = checks[-1:]  # no hygiene or watcher tools are installed by this profile
     for argv in checks:
         name = Path(argv[1] if argv[0] == sys.executable else argv[0]).name
         try:
@@ -754,7 +943,7 @@ def report(config: dict, entry: dict, ok: bool | None, detail: str) -> str:
     if result is None:
         return f"not reported ({why})"
     if result.returncode != 0:
-        return f"not reported (gh exited {result.returncode}: {(result.stderr or result.stdout).strip()[:160]})"
+        return f"not reported (gh exited {result.returncode}: {gh_said((result.stderr or result.stdout).strip())[:160]})"
     return "reported"
 
 
@@ -799,11 +988,32 @@ def nudge_due(result: dict, entry: dict | None, nudged: str | None, now: float) 
         return True
     if result.get("result") != "current" or entry is None or nudged == entry.get("tag"):
         return False
+    end = soak_ends_at(entry)
+    return end is not None and now >= end
+
+
+def soak_ends_at(entry: dict) -> float | None:
+    """When the release's signed soak floor passes (its publication plus policy soakHours), or None if unreadable."""
     try:
         soak = float((entry.get("policy") or {}).get("soakHours") or 0)
-        return now >= parse_utc(str(entry.get("published"))) + soak * 3600
+        return parse_utc(str(entry.get("published"))) + soak * 3600
     except (TypeError, ValueError):
-        return False
+        return None
+
+
+def nudge_pending_at(config: dict, result: dict, entry: dict | None, nudged: str | None, now: float) -> float | None:
+    """When this reporting canary's post-soak nudge falls due, if that is still ahead. main keeps it in probe.json and
+    the minute probe starts a full run then (probe_gate "soak ended"), so promote.yml is asked within a minute of the
+    soak's end. Waiting for the next APPLY_EVERY_S run instead held stable up to ten more minutes on every release
+    the second canary reported late on. air-blue and cosmic-gray are the only canaries, so the quorum of two needs
+    both; cosmic-gray reported 16-34 min after publication or stayed pending on 5 of 8 releases (2026-11-24), and
+    each of those waited the 900 s soak plus up to 600 s for a canary's next full run (docs/GLAEDA_OTA.md step 5)."""
+    if config.get("ring") != "canary" or not config.get("reportStatus"):
+        return None
+    if result.get("result") not in ("updated", "current") or entry is None or nudged == entry.get("tag"):
+        return None
+    end = soak_ends_at(entry)
+    return end if end is not None and end > now else None
 
 
 def nudge_promotion(config: dict) -> str:
@@ -1017,6 +1227,67 @@ def refresh_runner_scripts(state_dir: Path = STATE_DIR, target: Path = RUNNER_SC
     return f"refreshed to {tag}"
 
 
+def refresh_libexec_scripts(state_dir: Path = STATE_DIR, target: Path | None = None,
+                            names: tuple[str, ...] = LIBEXEC_FILES) -> str:
+    """Step 6c: bring the seed scripts installed in ~/.local/libexec to the installed release. Returns what it did.
+
+    Only names already there are refreshed: a host with no seed role never gets one installed, and a role is still
+    glaeda-seed-lan's (or glaeda-seed-archive install's) to give. Each job runs its script fresh (the archive
+    daemon's plist names the path and starts every 15 s; a serve runs per forced-command SSH), so new bytes are
+    live on the next run with nothing to restart. An operator copy staged no earlier than the release and not an
+    ancestor of it is kept, exactly as the staged runner copy is (SOURCE_STAMP)."""
+    target = (HOME / LIBEXEC_RELATIVE) if target is None else target
+    linked = [path.name for path in (target, target / SOURCE_STAMP)
+              if path.is_symlink()]
+    if linked:
+        return "kept (operator symlink: " + ", ".join(linked) + ")"
+    if not target.is_dir():
+        return "absent"
+    linked = [name for name in names if (target / name).is_symlink()]
+    kept = "kept (operator symlink: " + ", ".join(linked) + ")" if linked else ""
+    present = [name for name in names if name not in linked and (target / name).is_file()]
+    if not present:
+        return kept or "no seed scripts"
+    tag = load_state(state_dir)["current"]
+    gen = generation(state_dir, tag) if tag else None
+    if gen is None or not (gen / ".complete").is_file():
+        return "no installed release"
+    src = gen / "glaeda/scripts"
+    absent = [name for name in present if not (src / name).is_file()]
+    if absent:
+        return f"{tag} has no " + ", ".join(absent)
+    stale = [name for name in present if (target / name).read_bytes() != (src / name).read_bytes()]
+    if not stale:
+        return kept or "current"
+    try:
+        stamp = json.loads((target / SOURCE_STAMP).read_text())
+    except (OSError, ValueError):
+        stamp = None
+    if (isinstance(stamp, dict) and stamp.get("by") != STAMP_BY
+            and str(stamp.get("date") or "")[:10] >= tag_date(tag) and not release_descends_from(gen, stamp.get("source"))):
+        return f"kept (staged {str(stamp.get('source') or '?')[:12]} on {str(stamp['date'])[:10]}, not older than {tag})"
+    for name in stale:
+        data, dest = (src / name).read_bytes(), target / name
+        with tempfile.NamedTemporaryFile(dir=target, prefix=f".{name}.glaeda-update-", delete=False) as staged:
+            tmp = Path(staged.name)
+            staged.write(data)
+        try:
+            tmp.chmod(0o755 if os.access(src / name, os.X_OK) else 0o644)
+            os.replace(tmp, dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+    source = json.loads((gen / "release.json").read_text()).get("source")
+    with tempfile.NamedTemporaryFile(dir=target, prefix=f".{SOURCE_STAMP}.glaeda-update-", mode="w", delete=False) as staged:
+        tmp = Path(staged.name)
+        staged.write(json.dumps({"by": STAMP_BY, "date": tag_date(tag), "source": source, "tag": tag}, sort_keys=True) + "\n")
+    try:
+        tmp.chmod(0o644)
+        os.replace(tmp, target / SOURCE_STAMP)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return f"refreshed {', '.join(stale)} to {tag}" + (f"; {kept}" if kept else "")
+
+
 def refresh_runner_hooks(state_dir: Path = STATE_DIR, home: Path = HOME, detail: list | None = None) -> str:
     """Step 7: the runners' installed hook files, from the installed release by its own glaeda-cmux-runner.
     With `detail`, each runner's {runnerDir, state, note} is appended to it (step 8 names the blocked ones)."""
@@ -1055,6 +1326,110 @@ def refresh_runner_hooks(state_dir: Path = STATE_DIR, home: Path = HOME, detail:
     notes = sorted({str(r.get("note"))[:160] for r in runners if r.get("state") in ("blocked", "kept", "skipped") and r.get("note")})
     return f"{tag}: " + ", ".join(f"{n} {state}" for state, n in sorted(counts.items())) + \
         ("" if not notes else " (" + "; ".join(notes)[:400] + ")") + \
+        ("" if not held else "; sign hold: " + " | ".join(held)[:800])
+
+
+def runner_accounts(home: Path = HOME) -> list[str]:
+    """Step 7b: the other macOS accounts this member's runners run as, from the staged member manifest: each host's
+    runner.poolUser and the user of each runner.dedicated entry (overrides, then defaults). Never root, never this
+    user; an unreadable manifest names none."""
+    try:
+        manifest = json.loads((home / RUNNER_MANIFEST).read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(manifest, dict):
+        return []
+    runners = []
+    defaults = manifest.get("defaults")
+    if isinstance(defaults, dict) and isinstance(defaults.get("runner"), dict):
+        runners.append(defaults["runner"])
+    for host in (manifest.get("hosts") or {}).values() if isinstance(manifest.get("hosts"), dict) else []:
+        overrides = host.get("overrides") if isinstance(host, dict) else None
+        if isinstance(overrides, dict) and isinstance(overrides.get("runner"), dict):
+            runners.append(overrides["runner"])
+    names = []
+    for runner in runners:
+        names.append(runner.get("poolUser"))
+        dedicated = runner.get("dedicated")
+        names += [entry.get("user") for entry in dedicated if isinstance(entry, dict)] if isinstance(dedicated, list) else []
+    try:
+        me = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        me = None
+    out = []
+    for name in names:
+        if isinstance(name, str) and ACCOUNT_RE.fullmatch(name) and name not in ("root", me) and name not in out:
+            out.append(name)
+    return out
+
+
+def refresh_account_hooks(user: str, state_dir: Path = STATE_DIR, detail: list | None = None) -> str:
+    """Step 7b for one account: the installed release's glaeda-cmux-runner --refresh-hooks --apply, run as `user`
+    (sudo -n) from a copy of the release's runner files and hook-history.json that account can read. Rows go to
+    `detail` with "account", so step 8 counts that account's runners; one that cannot be reached is a blocked row."""
+    tag = load_state(state_dir)["current"]
+    if tag is None:
+        return "no installed release"
+    gen = generation(state_dir, tag)
+    src = gen / "glaeda/scripts"
+    if not (src / "glaeda-cmux-runner").is_file():
+        return f"{tag} has no runner script"
+    where = f"~{user}"
+
+    def blocked(note: str) -> str:
+        if detail is not None:
+            detail.append({"runnerDir": where, "account": user, "state": "blocked", "note": note[:200]})
+        return f"not refreshed ({note})"[:300]
+
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return blocked(f"no account {user} on this host")
+    # /tmp, never $TMPDIR: a macOS user's /var/folders/.../T is 0700, so the account could not reach the copy
+    with tempfile.TemporaryDirectory(prefix="glaeda-update-hooks-", dir=ACCOUNT_TMP) as tmp:
+        # the release lives under this user's home, which the account cannot read: a world-readable copy keeps the
+        # layout glaeda-cmux-runner reads its HOOK_HISTORY by (two levels above its scripts)
+        root = Path(tmp)
+        scripts = root / "glaeda/scripts"
+        scripts.mkdir(parents=True)
+        for name in RUNNER_FILES:
+            if (src / name).is_file():
+                shutil.copyfile(src / name, scripts / name)
+                (scripts / name).chmod(0o755 if os.access(src / name, os.X_OK) else 0o644)
+        if (gen / "hook-history.json").is_file():
+            shutil.copyfile(gen / "hook-history.json", root / "hook-history.json")
+            (root / "hook-history.json").chmod(0o644)
+        for d in (root, root / "glaeda", scripts):
+            d.chmod(0o755)
+        argv = [SUDO, "-n", "-u", user, "--", "/usr/bin/env", f"HOME={home}", f"PATH={CHILD_PATH}",
+                sys.executable, os.fspath(scripts / "glaeda-cmux-runner"), "--refresh-hooks", "--apply", "--output", "json"]
+        try:
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=HOOKS_TIMEOUT, stdin=subprocess.DEVNULL,
+                                    cwd="/")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return blocked(f"as {user}: {type(e).__name__}")
+    try:
+        doc = json.loads(result.stdout.strip().splitlines()[-1])
+        runners = doc["runners"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        why = (result.stderr or "").strip().splitlines()[-1:] or [f"exit {result.returncode}"]
+        return blocked(f"as {user}: no refresh report ({why[0][:160]})")
+    counts: dict[str, int] = {}
+    for runner in runners:
+        counts[str(runner.get("state"))] = counts.get(str(runner.get("state")), 0) + 1
+        if detail is not None and isinstance(runner, dict):
+            detail.append({"runnerDir": str(runner.get("runnerDir") or runner.get("receipt") or "?")[:300],
+                           "account": user, "state": str(runner.get("state")), "note": str(runner.get("note") or "")[:200],
+                           "hookSha256": str(doc.get("hookSha256") or "").removeprefix("sha256:") or None})
+    held = [str(line)[:400] for line in doc.get("signHold") or [] if isinstance(line, str)][:8] \
+        if isinstance(doc.get("signHold"), list) else []
+    if detail is not None:
+        detail.extend({"signHold": line} for line in held)
+    if doc.get("error"):
+        return blocked(f"as {user}: {str(doc['error'])[:200]}")
+    if not counts:
+        return f"{user}: no runners"
+    return f"{user} {tag}: " + ", ".join(f"{n} {state}" for state, n in sorted(counts.items())) + \
         ("" if not held else "; sign hold: " + " | ".join(held)[:800])
 
 
@@ -1148,15 +1523,30 @@ def refresh_promotion_admit(state_dir: Path = STATE_DIR, target: Path = RUNNER_S
 
 def runner_steps(state_dir: Path = STATE_DIR, target: Path = RUNNER_SCRIPTS, home: Path = HOME,
                  detail: list | None = None, bin_dir: Path = BIN) -> dict:
-    """Steps 6, 6b and 7, after a run that installed a release or found it current. None fails the update."""
+    """Steps 6, 6b, 6c and 7, after a run that installed a release or found it current. None fails the update."""
     out = {}
     for key, step in (("runnerScripts", lambda: refresh_runner_scripts(state_dir, target)),
                       ("promotionAdmit", lambda: refresh_promotion_admit(state_dir, target, bin_dir, home)),
+                      ("libexecScripts", lambda: refresh_libexec_scripts(state_dir, home / LIBEXEC_RELATIVE)),
+                      ("casScripts", lambda: refresh_libexec_scripts(
+                          state_dir, home / ".cache/glaeda-fleet-cas/launch", ("glaeda-fleet-cas-prune",))),
                       ("runnerHooks", lambda: refresh_runner_hooks(state_dir, home, detail))):
         try:
             out[key] = step()
         except (OSError, ValueError, UpdateError) as e:
             out[key] = f"not refreshed ({type(e).__name__}: {e})"[:300]
+    if out.get("libexecScripts") in ("absent", "no seed scripts"):
+        del out["libexecScripts"]  # no seed role on this host: nothing to say
+    if out.get("casScripts") in ("absent", "no seed scripts"):
+        del out["casScripts"]
+    accounts = []
+    for user in runner_accounts(home):  # step 7b
+        try:
+            accounts.append(refresh_account_hooks(user, state_dir, detail))
+        except (OSError, ValueError, UpdateError) as e:
+            accounts.append(f"{user}: not refreshed ({type(e).__name__}: {e})"[:300])
+    if accounts:
+        out["accountHooks"] = "; ".join(accounts)[:1200]
     return out
 
 
@@ -1167,25 +1557,45 @@ def file_sha256(path: Path) -> str | None:
         return None
 
 
-def tool_drift(gen: Path, bin_dir: Path, gh_only: bool = False) -> tuple[int, list[str]]:
+# leo-workspace tools/fast-patch puts a commit already on main live ahead of the ring (glaeda-gh re-execs onto it in
+# seconds) and names what it installed here: {"commit": SHA, "tools": {NAME: SHA256}}. Without this, the next full run
+# saw that install as drift and put the ring's older bytes back (a lane VM, 2026-11-23: fast-patch put
+# 4bcb452c live at 03:22:02Z, this updater reinstalled a02f5478 at 03:23:22Z). A tool whose installed bytes are the
+# ones named there is not drift until the installed release includes that commit (its ancestry.txt); then the
+# release is as new or newer and is put back as before.
+FAST_PATCH_LIVE = Path(os.environ.get("GLAEDA_FAST_PATCH_LIVE") or HOME / ".local/state/fast-patch/glaeda/live.json")
+
+
+def fast_patched(gen: Path, name: str, have_sha: str, path: Path | None = None) -> bool:
+    """NAME's installed bytes (HAVE_SHA) are fast-patch's install of a main commit the release GEN does not include."""
+    try:
+        doc = json.loads((path or FAST_PATCH_LIVE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    tools = doc.get("tools") if isinstance(doc, dict) else None
+    return (isinstance(tools, dict) and tools.get(name) == have_sha
+            and SHA_RE.fullmatch(str(doc.get("commit"))) is not None and not release_descends_from(gen, doc["commit"]))
+
+
+def tool_drift(gen: Path, bin_dir: Path, gh_only: bool = False, update_only: bool = False) -> tuple[int, list[str]]:
     """(tools compared, tools whose installed bytes are not the release's). Only a tool both installed and
     in the release is compared: a host profile need not install every tool, and setup owns which. A
     --gh-only host compares only its own: hygiene tools left from an earlier profile are no longer setup's,
     and a "repair" that reran setup for them would fail on every run."""
     checked, drift = 0, []
-    for name in GH_ONLY_TOOLS if gh_only else TOOLS:
+    for name in ("glaeda-update",) if update_only else GH_ONLY_TOOLS if gh_only else TOOLS:
         want = gen / "bin" / name if name == "glaeda-worktree-reclaim" else gen / "glaeda/scripts" / name
         have = bin_dir / name
         want_sha, have_sha = file_sha256(want), file_sha256(have)
         if want_sha is None or have_sha is None:
             continue
         checked += 1
-        if want_sha != have_sha:
+        if want_sha != have_sha and not fast_patched(gen, name, have_sha):
             drift.append(name)
     # The fleet's glaeda-gh pacing (every profile installs it). Missing counts as drift too: without it the
     # daemon falls back to its own default REST share, which the fleet's shares are split to stay under.
     want_sha = file_sha256(gen / "glaeda" / GH_POLICY)
-    if want_sha is not None:
+    if want_sha is not None and not update_only:
         checked += 1
         if file_sha256(bin_dir.parent / "share/glaeda" / Path(GH_POLICY).name) != want_sha:
             drift.append(Path(GH_POLICY).name)
@@ -1246,9 +1656,11 @@ def live_summary(running: dict) -> dict:
 
 
 def observe(state_dir: Path = STATE_DIR, bin_dir: Path = BIN, home: Path = HOME,
-            staged: Path = RUNNER_SCRIPTS, gh_only: bool = False) -> dict:
+            staged: Path = RUNNER_SCRIPTS, gh_only: bool = False, hook_states: list | None = None,
+            update_only: bool = False) -> dict:
     """Step 8: what this host actually runs, by content: the installed release, its tools and each runner's
-    installed hook files, each compared with the release's bytes. Reads local files only."""
+    installed hook files, each compared with the release's bytes. Reads local files only; another account's runners
+    (step 7b) are this run's refresh rows from `hook_states`, which read them as that account."""
     state = load_state(state_dir)
     tag = state["current"]
     out: dict = {"tag": tag, "source": installed_source(state_dir, tag), "tools": {"checked": 0, "drift": []},
@@ -1256,7 +1668,7 @@ def observe(state_dir: Path = STATE_DIR, bin_dir: Path = BIN, home: Path = HOME,
     gen = generation(state_dir, tag) if tag else None
     if gen is None or not (gen / ".complete").is_file():
         return out
-    checked, drift = tool_drift(gen, bin_dir, gh_only)
+    checked, drift = tool_drift(gen, bin_dir, gh_only, update_only)
     out["tools"] = {"checked": checked, "drift": drift}
     # merge-to-live: when the release's commit landed on main (release.json `committed`, glaeda_release.py) and when
     # this host installed it
@@ -1284,6 +1696,16 @@ def observe(state_dir: Path = STATE_DIR, bin_dir: Path = BIN, home: Path = HOME,
         if row["current"]:
             row["installedAt"] = hook_installed_at(hook_dir)
         out["hooks"].append(row)
+    for state in hook_states or []:
+        if isinstance(state, dict) and state.get("account") and "runnerDir" in state:
+            # unchanged or updated: the account's hook files are the release's bytes now (the refresh compared them)
+            current = state.get("state") in ("unchanged", "updated") and state.get("hookSha256") == want["glaeda-cmux-runner-hook"]
+            row = {"runnerDir": state["runnerDir"], "account": state["account"], "current": current,
+                   "glaeda-cmux-runner-hook": state.get("hookSha256") if current else None}
+            if current:  # this run put it in, or it already was (then no later than the release's install: a bound)
+                row["installedAt"] = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                                      if state.get("state") == "updated" else out.get("installedAt"))
+            out["hooks"].append(row)
     if staged.is_dir():
         out["runnerScripts"] = "current" if all(
             file_sha256(staged / name) == file_sha256(scripts / name) for name in RUNNER_FILES) else "differs"
@@ -1292,6 +1714,19 @@ def observe(state_dir: Path = STATE_DIR, bin_dir: Path = BIN, home: Path = HOME,
             installed = file_sha256(bin_dir / PROMOTION_ADMIT)
             out["promotionAdmit"] = {"installedSha256": installed, "releaseSha256": release,
                                      "current": installed == release}
+    libexec = home / LIBEXEC_RELATIVE  # step 6c: the seed scripts this host has, by content against the release
+    seeds = {name: None if libexec.is_symlink() or (libexec / name).is_symlink() else file_sha256(libexec / name)
+             for name in LIBEXEC_FILES if (libexec / name).is_file() or (libexec / name).is_symlink()}
+    if seeds:
+        out["libexecScripts"] = {name: {"installedSha256": have, "releaseSha256": file_sha256(scripts / name),
+                                        "current": have is not None and have == file_sha256(scripts / name)}
+                                 for name, have in seeds.items()}
+    cas = home / ".cache/glaeda-fleet-cas/launch/glaeda-fleet-cas-prune"
+    if cas.exists() or cas.is_symlink():
+        have = None if cas.is_symlink() or cas.parent.is_symlink() else file_sha256(cas)
+        want = file_sha256(scripts / cas.name)
+        out["casScripts"] = {cas.name: {"installedSha256": have, "releaseSha256": want,
+                                       "current": have is not None and have == want}}
     return out
 
 
@@ -1332,6 +1767,10 @@ def convergence(result: dict, running: dict, wants: dict | None, hook_states: li
                    f"{running.get('tag')}'s {str(helper.get('releaseSha256') or '?')[:12]}"
                    + (f" ({step[:200]})" if step else ""))
         blocking = blocking or step.startswith(("kept", "failed"))
+    for key in ("libexecScripts", "casScripts"):
+        for name, script in (running.get(key) or {}).items():
+            if not script.get("current"):
+                why.append(f"{name}: installed service script differs from {running.get('tag')}")
     return not why, why, blocking
 
 
@@ -1365,6 +1804,7 @@ def record_convergence(config: dict, result: dict, wants: dict | None, previous:
     if held:
         doc["signHold"] = held
     doc["staleAfter"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + STALE_AFTER_S))
+    stale_since = carry_stale_since(running, previous, stamp)
     if converged:
         doc.update(since=None, attempts=0, nextAttempt=None, alertAfter=None)
     else:
@@ -1372,14 +1812,44 @@ def record_convergence(config: dict, result: dict, wants: dict | None, previous:
                 and (previous.get("wants") or {}).get("tag") == (wants or {}).get("tag"))
         attempts = int(previous.get("attempts") or 0) + 1 if same else 1
         since = previous["since"] if same else stamp
+        # A new release restarts `since`, but not a runner's own clock: a hook that has not changed through
+        # several releases alerts from when it first fell behind (stale_since), not from the latest release.
+        alert_from = min([parse_utc(since), *(parse_utc(t) for t in stale_since)])
         doc.update(since=since, attempts=attempts,
                    nextAttempt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + backoff_s(attempts))),
-                   alertAfter=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(parse_utc(since) + ALERT_AFTER_S)))
+                   alertAfter=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(alert_from + ALERT_AFTER_S)))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}")
     tmp.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
     os.replace(tmp, path)
     return doc
+
+
+def carry_stale_since(running: dict, previous: dict, stamp: str) -> list[str]:
+    """Give each stale runner row in `running` its staleSince: the previous run's, when that run saw the same runner
+    stale on the same hook bytes, else this run's stamp. Returns them. Before this, every new release reset `since`,
+    so on a ring that releases every half hour a runner left on one old hook never reached alertAfter: a runner on a
+    hook five hours and three releases old read "alert after 15:08" at 13:08 (2026-11-26)."""
+    before = {}
+    for row in (previous.get("running") or {}).get("hooks") or []:
+        if isinstance(row, dict) and row.get("runnerDir") and not row.get("current") and row.get("staleSince"):
+            before[row["runnerDir"]] = row
+    out = []
+    for row in running.get("hooks") or []:
+        if not isinstance(row, dict) or row.get("current") or not row.get("runnerDir"):
+            continue
+        prior = before.get(row["runnerDir"])
+        since = stamp
+        if prior and prior.get("glaeda-cmux-runner-hook") == row.get("glaeda-cmux-runner-hook") \
+                and prior.get("glaeda_reservation.py") == row.get("glaeda_reservation.py"):
+            try:
+                parse_utc(str(prior["staleSince"]))
+                since = str(prior["staleSince"])
+            except ValueError:
+                pass
+        row["staleSince"] = since
+        out.append(since)
+    return out
 
 
 def parse_utc(stamp: str) -> float:
@@ -1448,12 +1918,12 @@ def update(apply: bool, config: dict, state_dir: Path = STATE_DIR,
     if entry["tag"] == state["current"]:
         gen = generation(state_dir, entry["tag"])
         if apply and (gen / ".complete").is_file():
-            _, drift = tool_drift(gen, bin_dir, gh_only(config))
+            _, drift = tool_drift(gen, bin_dir, gh_only(config), "--update-only" in config["setupArgs"])
             if drift:
                 # Step 8: the installed tools are not this release's bytes (a partial or hand install):
                 # its own idempotent setup puts them back. Never a quarantine: the release was healthy here.
-                ok, log = run_setup(gen, config["setupArgs"])
-                _, left = tool_drift(gen, bin_dir, gh_only(config))
+                ok, log = run_setup(gen, config["setupArgs"], bin_dir)
+                _, left = tool_drift(gen, bin_dir, gh_only(config), "--update-only" in config["setupArgs"])
                 out["repair"] = (f"reinstalled {', '.join(drift)}" if ok and not left
                                  else f"failed: setup {'exited' if not ok else 'left ' + ', '.join(left)}: {log[-200:]}")[:400]
         return {**out, "result": "current"}
@@ -1493,14 +1963,14 @@ def update(apply: bool, config: dict, state_dir: Path = STATE_DIR,
         return {**out, "result": "refused", "detail": detail, "status": post(None, detail)}
     if state["current"] is None:
         snapshot(state_dir, bin_dir)
-    ok, log = run_setup(gen, config["setupArgs"])
+    ok, log = run_setup(gen, config["setupArgs"], bin_dir)
     detail = "installed" if ok else "setup failed"
     if ok:
         channel_dir = state_dir / "health-channel"
         channel_dir.mkdir(parents=True, exist_ok=True)
         (channel_dir / "control.json").write_bytes(control_raw)
         (channel_dir / f"{config['ring']}.json").write_bytes(ring_raw or b"")
-        ok, detail = health(bin_dir, channel_dir, gh_only=gh_only(config))
+        ok, detail = health(bin_dir, channel_dir, gh_only=gh_only(config), update_only="--update-only" in config["setupArgs"])
     timeouts = state.pop("healthTimeouts", None)
     if ok is None:
         n = (timeouts or {}).get("n", 0) + 1 if (timeouts or {}).get("tag") == entry["tag"] else 1
@@ -1519,7 +1989,7 @@ def update(apply: bool, config: dict, state_dir: Path = STATE_DIR,
         state["quarantined"] = sorted(set(state["quarantined"]) | {entry["tag"]})[-20:]
     previous = state["current"]
     if previous and (generation(state_dir, previous) / ".complete").is_file():
-        back, _ = run_setup(generation(state_dir, previous), config["setupArgs"])
+        back, _ = run_setup(generation(state_dir, previous), config["setupArgs"], bin_dir)
         rolled = f"restored {previous}" if back else f"restoring {previous} failed too"
     elif restore(state_dir, bin_dir):
         back, rolled = True, "restored the tools installed before the first update"
@@ -1658,14 +2128,17 @@ def apply_once(config: dict, state_dir: Path = STATE_DIR, bin_dir: Path = BIN, h
             result["promotion"] = nudge_promotion(config)
             if entry is not None and result.get("result") == "current":
                 previous["nudged"] = entry["tag"]  # the post-soak nudge; the install's own does not count
+        pending = nudge_pending_at(config, result, entry, previous.get("nudged"), now)
+        if pending is not None:
+            result["soakEndsAt"] = pending
         if result["result"] in ("updated", "current"):
             result.update(runner_steps(state_dir, staged, home, hook_states, bin_dir))
     except Exception as e:  # noqa: BLE001  (recorded below, then re-raised for the one JSON line)
         result = {"result": "error", "why": f"{type(e).__name__}: {e}"[:500]}
-        record_convergence(config, result, wants, previous, now, observe(state_dir, bin_dir, home, staged, gh_only(config)),
+        record_convergence(config, result, wants, previous, now, observe(state_dir, bin_dir, home, staged, gh_only(config), hook_states, "--update-only" in config["setupArgs"]),
                            hook_states, converge_path)
         raise
-    doc = record_convergence(config, result, wants, previous, now, observe(state_dir, bin_dir, home, staged, gh_only(config)),
+    doc = record_convergence(config, result, wants, previous, now, observe(state_dir, bin_dir, home, staged, gh_only(config), hook_states, "--update-only" in config["setupArgs"]),
                              hook_states, converge_path)
     result["converge"] = {k: doc[k] for k in ("converged", "why", "blocking", "since", "attempts")}
     return result
@@ -1674,6 +2147,8 @@ def apply_once(config: dict, state_dir: Path = STATE_DIR, bin_dir: Path = BIN, h
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--apply", action="store_true", help="install the ring's release if it is new")
+    ap.add_argument("--now", action="store_true",
+                    help="with --apply: the full update now, not only when due or the channel changed (one host, by hand)")
     ap.add_argument("--status", action="store_true", help="print config and state, contact nothing")
     ap.add_argument("--channel-dir", type=Path, help=argparse.SUPPRESS)  # health check: plan offline
     a = ap.parse_args(argv)
@@ -1686,7 +2161,7 @@ def main(argv: list[str] | None = None) -> int:
                  "release": {"tag": state["current"],
                              "source": installed_source(STATE_DIR, state["current"])},
                  # what the last run recorded (wants, why), and what the host runs now, by content
-                 "converge": load_converge(), "running": observe(gh_only=gh_only(config))},
+                 "converge": load_converge(), "running": observe(gh_only=gh_only(config), update_only="--update-only" in config["setupArgs"])},
                 indent=1, sort_keys=True))
             return 0
         if not a.apply:  # planning reads only, so it needs no lock (health checks plan mid-update)
@@ -1709,7 +2184,10 @@ def main(argv: list[str] | None = None) -> int:
             result = update(False, config, channel=channel, candidate_channel=candidate_channel)
         else:
             now = time.time()
-            full, seen, why = probe_gate(config, now, STATE_DIR)
+            if a.now:  # an operator applying on this one host: no wait for the minute probe or APPLY_EVERY_S
+                full, seen, why = True, channel_fingerprint(config["ring"], config.get("source", REPOSITORY)), "asked"
+            else:
+                full, seen, why = probe_gate(config, now, STATE_DIR)
             if not full:
                 return 0  # the channel is as the last full run read it: nothing to log, every minute
             STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1719,11 +2197,15 @@ def main(argv: list[str] | None = None) -> int:
                 except BlockingIOError:
                     print(json.dumps({"result": "busy", "why": "another glaeda-update is running"}))
                     return 0
+                result = None
                 try:
                     result = apply_once(config)
                 finally:
                     # recorded whatever the run did: a failing run waits for the next change or APPLY_EVERY_S
-                    save_probe({"channel": seen, "fullRunAt": now}, STATE_DIR)
+                    probe = {"channel": seen, "fullRunAt": now}
+                    if isinstance(result, dict) and isinstance(result.get("soakEndsAt"), (int, float)):
+                        probe["soakEndsAt"] = result["soakEndsAt"]
+                    save_probe(probe, STATE_DIR)
                 result["trigger"] = why
                 schedule = schedule_reload(config)
                 if schedule:

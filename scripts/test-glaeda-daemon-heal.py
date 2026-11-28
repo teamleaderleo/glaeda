@@ -1080,7 +1080,7 @@ class SelfUpdate(unittest.TestCase):
 
 class FleetOps(unittest.TestCase):
     """The fleet's root ops scripts (config/fleet-ops.json): pinned bodies, installed only on an eligible host that
-    is not reserved, and a reservation list that cannot be read, or has expired, holds."""
+    is not reserved, and a reservation list that cannot be read holds; an expired one holds only by a live entry."""
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -1113,14 +1113,40 @@ class FleetOps(unittest.TestCase):
             self.loaded.discard(args[1])
         return 0, ""
 
-    def run_ops(self, apply: bool = True, hold: str = "", eligible: str = "") -> dict:
+    def run_ops(self, apply: bool = True, hold: str = "", eligible: str = "", ec2: bool = False) -> dict:
         return heal.fleet_ops_pass(self.path, T0, apply, ops_dir=self.ops_dir, plist_dir=self.plists, root=False,
-                                   hold=lambda now: hold, eligible=lambda d: eligible, ctl=self.ctl,
+                                   hold=lambda now: hold, eligible=lambda d: eligible, ec2=lambda: ec2, ctl=self.ctl,
                                    ledger=self.ledger, wait=lambda s: None)
+
+    def test_an_ec2_mac_keeps_its_installed_ops_current_and_installs_no_other(self) -> None:
+        # aws-m4pro-7, 2026-11-27: the pass held every EC2 Mac, so an op installed there by hand never got a newer
+        # body and each change took another hand install.
+        (self.ops_dir / "seed-root").write_bytes(b"#!/bin/bash\n# older\n")
+        out = self.run_ops(ec2=True)
+        self.assertIn("EC2", out["scope"])
+        self.assertEqual(out["installed"], ["seed-root"])
+        self.assertEqual((self.ops_dir / "seed-root").read_bytes(), self.doc["ops"]["seed-root"]["body"].encode())
+        self.assertEqual(self.loaded, {"system/ai.manaflow.seed-root"})
+        for name in ("console-unlock-guard", "symbol-cache-cap"):
+            self.assertFalse((self.ops_dir / name).exists(), name)
+            self.assertFalse((self.plists / f"ai.manaflow.{name}.plist").exists(), name)
+            self.assertEqual(out["ops"][name]["state"], "missing")
+        self.calls.clear()
+        self.assertEqual(self.run_ops(ec2=True)["installed"], [])
+        self.assertEqual([c[0] for c in self.calls], ["print"], "a current EC2 Mac: only is its op loaded")
+
+    def test_the_sandboxd_reboot_still_never_takes_an_ec2_mac_but_the_ops_pass_does(self) -> None:
+        with mock.patch.object(heal.sys, "platform", "darwin"), mock.patch.object(heal, "is_ec2_mac", return_value=True):
+            self.assertIn("EC2", heal.fleet_ops_eligible(self.ops_dir))
+            self.assertEqual(heal.fleet_ops_dir_eligible(self.ops_dir), "")
+        with mock.patch.object(heal.sys, "platform", "darwin"), mock.patch.object(heal, "is_ec2_mac", return_value=False):
+            self.assertEqual(heal.fleet_ops_eligible(self.ops_dir), "")
 
     def test_shipped_ops_are_pinned_to_their_source(self) -> None:
         doc = heal.load_fleet_ops(OPS_BYTES)
-        self.assertEqual(sorted(doc["ops"]), ["console-unlock-guard", "symbol-cache-cap"])
+        # HQ's fleet-ops-export adds ops over time (leo-workspace tools/fleet_ops_pin.py opens each re-export PR),
+        # so pin the ops these tests lean on, not the whole set: an added op must not turn its own PR red.
+        self.assertLessEqual({"console-unlock-guard", "seed-root", "symbol-cache-cap"}, set(doc["ops"]))
         for name, op in doc["ops"].items():
             self.assertEqual(heal.sha256(op["body"].encode()), op["sha256"])
             self.assertRegex(op["source"]["commit"], r"^[0-9a-f]{40}$")
@@ -1131,7 +1157,7 @@ class FleetOps(unittest.TestCase):
     def test_a_stale_or_missing_body_is_installed_with_its_launchdaemon(self) -> None:
         (self.ops_dir / "console-unlock-guard").write_bytes(b"#!/bin/bash\n# older\n")
         out = self.run_ops()
-        self.assertEqual(out["installed"], ["console-unlock-guard", "symbol-cache-cap"])
+        self.assertEqual(out["installed"], sorted(self.doc["ops"]))
         for name, op in self.doc["ops"].items():
             self.assertEqual((self.ops_dir / name).read_bytes(), op["body"].encode())
             self.assertEqual((self.ops_dir / name).stat().st_mode & 0o777, 0o755)
@@ -1140,7 +1166,7 @@ class FleetOps(unittest.TestCase):
                                      "StartInterval": op["every_s"], "StandardOutPath": f"/var/log/{name}.log",
                                      "StandardErrorPath": f"/var/log/{name}.log"})
             self.assertEqual(out["ops"][name]["state"], "current")
-        self.assertEqual(self.loaded, {"system/ai.manaflow.console-unlock-guard", "system/ai.manaflow.symbol-cache-cap"})
+        self.assertEqual(self.loaded, {f"system/ai.manaflow.{name}" for name in self.doc["ops"]})
 
     def test_an_op_dropped_from_the_file_is_unloaded_and_removed_but_nothing_else(self) -> None:
         self.run_ops()
@@ -1155,7 +1181,7 @@ class FleetOps(unittest.TestCase):
         self.assertFalse((self.plists / "ai.manaflow.symbol-cache-cap.plist").exists())
         self.assertNotIn("system/ai.manaflow.symbol-cache-cap", self.loaded)
         self.assertTrue((self.ops_dir / "by-hand").exists() and (self.plists / "ai.manaflow.by-hand.plist").exists())
-        self.assertEqual(json.loads(self.ledger.read_text())["ops"], ["console-unlock-guard"])
+        self.assertEqual(json.loads(self.ledger.read_text())["ops"], sorted(doc["ops"]))
         self.assertNotIn("removed", self.run_ops())
 
     def test_a_load_that_fails_is_retried_at_the_next_pass(self) -> None:
@@ -1220,7 +1246,8 @@ class FleetOps(unittest.TestCase):
         self.calls.clear()
         out = self.run_ops()
         self.assertEqual(out["installed"], [])
-        self.assertEqual([c[0] for c in self.calls], ["print", "print"], "no bootout, no rewrite: only is it loaded")
+        self.assertEqual([c[0] for c in self.calls], ["print"] * len(self.doc["ops"]),
+                         "no bootout, no rewrite: only is it loaded")
 
     def test_a_held_or_ineligible_host_installs_nothing_but_reports(self) -> None:
         (self.ops_dir / "console-unlock-guard").write_bytes(b"#!/bin/bash\n# older\n")
@@ -1288,9 +1315,14 @@ class FleetOps(unittest.TestCase):
         self.assertIn("unreadable", self.reservations(self.lst(schema="other/v1")))
         self.assertIn("unreadable", self.reservations(self.lst(expires=None)), "no expires: held")
         self.assertIn("unreadable", self.reservations(self.lst(expires="soon")))
-        self.assertIn("expired", self.reservations(self.lst(expires=heal.iso(T0 - 1))), "an old list: held")
+        self.assertEqual(self.reservations(self.lst(expires=heal.iso(T0 - 1))), "", "an old, empty list: released")
         entry = {"id": "r1", "owner": "someone", "hosts": ["build-mini-7"], "from": heal.iso(T0 - 60),
                  "until": heal.iso(T0 + 60)}
+        old = heal.iso(T0 - 1)
+        self.assertIn("list expired at", self.reservations(self.lst(expires=old, reservations=[entry])),
+                      "an old list's entry still live by its own until: held")
+        self.assertEqual(self.reservations(self.lst(expires=old, reservations=[{**entry, "until": old}])), "",
+                         "an old list whose entry lapsed: released")
         self.assertIn("reserved until", self.reservations(self.lst(reservations=[entry])))
         self.assertEqual(self.reservations(self.lst(reservations=[{**entry, "until": heal.iso(T0 - 1)}])), "", "lapsed")
         other = {**entry, "hosts": ["build-mini-8"]}
@@ -1304,6 +1336,9 @@ class FleetOps(unittest.TestCase):
             "schema": "glaeda-reservation/v1", "since": int(T0) - 60, "until": int(T0) + 60}))
         self.assertEqual(self.reservations(self.lst(), local={
             "schema": "glaeda-reservation/v1", "since": int(T0) - 60, "until": int(T0) - 1}), "", "lapsed")
+        self.assertIn("host reservation", self.reservations(self.lst(expires=old), local={
+            "schema": "glaeda-reservation/v1", "since": int(T0) - 60, "until": int(T0) + 60}),
+            "an old list still reads the host-local marker")
 
     def test_a_malformed_reservation_anywhere_holds(self) -> None:
         entry = {"id": "r1", "owner": "someone", "hosts": ["build-mini-8"], "from": heal.iso(T0 - 60),
@@ -1334,10 +1369,12 @@ class FleetOps(unittest.TestCase):
 
     def test_the_fleet_ops_file_names_no_host_or_login(self) -> None:
         """This file is public: no host, address, account or person in it. The real fleet's names are checked
-        where they live, against this file as published; here, the shapes they take."""
+        where they live, against this file as published; here, the shapes they take. /Users/runner is the
+        CI runner account every Actions mini has (seed-root's /Users/runner/_work/cmux, glaeda-disk CMUX_SEED_ROOT),
+        not a person's login."""
         text = OPS_BYTES.decode()
         for pattern in (r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", r"\.ts\.net\b", r"\b[\w.-]+@[\w-]+\.[\w.]+\b",
-                        r"\b\w+-mac-mini(?:-\d+)?\b", r"\b(?!python\d|sha\d)[a-z]{3,}\d{1,3}s?\b", r"/Users/(?!Shared/)\w+",
+                        r"\b\w+-mac-mini(?:-\d+)?\b", r"\b(?!python\d|sha\d)[a-z]{3,}\d{1,3}s?\b", r"/Users/(?!Shared/|runner/)\w+",
                         r"\b(?:aws|ec2)-[a-z0-9]+-\d+\b", r"\bmsg \d+\b", r"\b[A-Z][a-z]+, 20\d\d-\d\d-\d\d\b"):
             with self.subTest(pattern=pattern):
                 self.assertEqual(re.findall(pattern, text), [], pattern)

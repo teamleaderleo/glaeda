@@ -292,11 +292,21 @@ class MiniSetupTest(unittest.TestCase):
             # dedupe is never urgent; pressure must still free space while a build fills the disk
             self.assertEqual(doc.get("ProcessType"),
                              "Background" if label in ("disk-dedupe", "fleet-cas-prune", "seed-prefetch", "worktree-reclaim") else None)
+        # the declared-cache evictor ships as a dry run: its plist never carries the deletion flag
+        registry = plistlib.loads(
+            (self.home / "Library/LaunchAgents/com.teamleaderleo.glaeda.disk-registry-evict.plist").read_bytes())
+        self.assertEqual(registry["ProgramArguments"][1:],
+                         [os.fspath(bin_dir / "cmux-disk-registry"), "evict", "--json", "--apply"])
+        self.assertNotIn("GLAEDA_DISK_REGISTRY", registry.get("EnvironmentVariables", {}))
+        self.assertEqual((bin_dir / "glaeda-disk-registry").read_bytes(), (ROOT / "scripts/glaeda-disk-registry").read_bytes())
         warm = plistlib.loads((self.home / "Library/LaunchAgents/com.teamleaderleo.glaeda.idle-warm.plist").read_bytes())
         repair = plistlib.loads((self.home / "Library/LaunchAgents/com.teamleaderleo.glaeda.idle-repair.plist").read_bytes())
-        self.assertEqual(repair["ProgramArguments"], ["/usr/bin/python3", os.fspath(bin_dir / "glaeda-idle-repair"), "--apply"])
+        self.assertEqual(repair["ProgramArguments"],
+                         ["/usr/bin/python3", os.fspath(bin_dir / "glaeda-idle-repair"), "--apply", "--scheduled-log"])
+        self.assertEqual(repair["StandardOutPath"], "/dev/null")
         self.assertEqual(repair["StartInterval"], 60)
         self.assertEqual(repair["EnvironmentVariables"]["GLAEDA_ROLE"], "fleet-mini")
+        self.assertEqual(repair["EnvironmentVariables"]["BOOT_SPREAD_S"], "300", "boot's first pass waits 0-300 s")
         self.assertEqual(warm["ProgramArguments"][1:], [os.fspath(bin_dir / "glaeda-idle-warm"), "--apply"])
         self.assertIsNone(warm.get("ProcessType"), "its build runs only while the mini is idle and should be fast")
         self.assertEqual((bin_dir / "glaeda-idle-warm").read_bytes(), (ROOT / "scripts/glaeda-idle-warm").read_bytes())
@@ -315,6 +325,7 @@ class MiniSetupTest(unittest.TestCase):
         guard = plistlib.loads((self.home / "Library/LaunchAgents/com.teamleaderleo.glaeda.local-guard.plist").read_bytes())
         self.assertEqual(guard["ProgramArguments"][1:], [os.fspath(bin_dir / "glaeda-local-guard"), "--apply"])
         self.assertEqual(guard["StartInterval"], 30)
+        self.assertEqual(guard["EnvironmentVariables"], {"BOOT_SPREAD_S": "120"}, "boot's first pass waits 0-120 s")
         self.assertIsNone(guard.get("ProcessType"), "it must get CPU while the runs it stops hold the machine")
         self.assertTrue(os.access(bin_dir / "glaeda-local-guard", os.X_OK))
         gh = plistlib.loads((self.home / "Library/LaunchAgents/com.teamleaderleo.glaeda.gh-watch.plist").read_bytes())
@@ -322,6 +333,7 @@ class MiniSetupTest(unittest.TestCase):
         self.assertTrue(gh["KeepAlive"])
         self.assertIn("/opt/homebrew/bin", gh["EnvironmentVariables"]["PATH"])  # gh supplies the token
         self.assertTrue(os.access(bin_dir / "glaeda-gh", os.X_OK))
+        self.assertTrue(os.access(bin_dir / "cmux-gh", os.X_OK))  # the primary name, beside the old one
         skill = self.home / ".claude/skills/github-ci-wait/SKILL.md"
         self.assertEqual(skill.read_bytes(), (ROOT / "skills/github-ci-wait/SKILL.md").read_bytes())
         self.assertEqual(skill.stat().st_mode & 0o777, 0o644)
@@ -428,6 +440,61 @@ class MiniSetupTest(unittest.TestCase):
         act = next(a for a in receipt["actions"] if a.get("path") == os.fspath(old))
         self.assertEqual(act["state"], "update")
         self.assertEqual(Path(act["backup"]).read_text(), "#!/bin/sh\necho old\n")
+
+    def test_ota_uses_its_retained_rollback_copy_only_for_identical_owned_tools(self) -> None:
+        update = self.home / ".local/state/glaeda/update"
+        tag = "r-20261123-0123456789ab"
+        gen = update / "generations" / tag
+        scripts = gen / "glaeda/scripts"
+        scripts.mkdir(parents=True)
+        for name in (*ms.GH_ONLY_TOOLS, "cmux-gh", "cmux-disk"):
+            shutil.copy2(ms.SCRIPT_DIR / name, scripts / name)
+        old = b"#!/bin/sh\necho previous release\n"
+        for name in ("glaeda-gh", "glaeda-disk", "disk-pressure.sh"):
+            (scripts / name).write_bytes(old)
+        with (scripts / "glaeda-update").open("ab") as updater:
+            updater.write(b"\n# previous release\n")
+        prior_updater = (scripts / "glaeda-update").read_bytes()
+        installed = self.home / ".local/bin"
+        installed.mkdir(parents=True)
+        shutil.copy2(scripts / "disk-pressure.sh", installed / "disk-pressure.sh")
+        # Identical pre-existing tools are unowned only when their mode also matches.
+        # Carrier checkouts may materialize source scripts without executable bits.
+        (installed / "disk-pressure.sh").chmod(0o755)
+        (gen / ".complete").write_text(tag + "\n")
+        (update / "state.json").write_text(json.dumps({"current": tag, "previous": None}))
+        with mock.patch.object(ms, "SCRIPT_DIR", scripts), mock.patch.object(ms, "REPO", scripts.parent):
+            first = self.invoke("--gh-only", "--apply")
+        preexisting = next(a for a in first["actions"] if a.get("path") == str(installed / "disk-pressure.sh"))
+        self.assertEqual(preexisting["state"], "unchanged")
+        self.assertFalse(preexisting["owned"])
+        (installed / "glaeda-disk").write_bytes(b"local edit")
+        (scripts / "glaeda-update").write_bytes(b"different release bytes")
+        with mock.patch.dict(os.environ, {ms.UPDATE_ENV: "1"}):
+            receipt = self.invoke("--gh-only", "--apply")
+        actions = {Path(a["path"]).name: a for a in receipt["actions"] if a["kind"] == "tool"}
+        gh = actions["glaeda-gh"]
+        self.assertNotIn("backup", gh)
+        self.assertEqual(Path(gh["rollbackSource"]).read_bytes(), old)
+        self.assertEqual((installed / "glaeda-gh").read_bytes(), (ROOT / "scripts/glaeda-gh").read_bytes())
+        self.assertEqual(Path(actions["glaeda-disk"]["backup"]).read_bytes(), b"local edit")
+        self.assertEqual(Path(actions["glaeda-update"]["backup"]).read_bytes(), prior_updater)
+        self.assertEqual(Path(actions["disk-pressure.sh"]["backup"]).read_bytes(), old)
+        backups = self.home / ".local/state/glaeda/mini-setup/backup"
+        self.assertEqual(list(backups.glob("glaeda-gh.*")), [])
+
+    def test_two_backups_in_one_second_preserve_both_files(self) -> None:
+        ctx = mock.Mock(state=self.home / "state")
+        file = self.home / "glaeda-gh"
+        fixed = ms.datetime.datetime(2026, 11, 23, 10, 0, 0)
+        with mock.patch.object(ms.datetime, "datetime") as clock:
+            clock.now.return_value = fixed
+            file.write_bytes(b"original")
+            first = ms.backup(ctx, file)
+            file.write_bytes(b"edit")
+            second = ms.backup(ctx, file)
+        self.assertEqual(Path(first).read_bytes(), b"original")
+        self.assertEqual(Path(second).read_bytes(), b"edit")
 
     def test_git_defaults_only_fill_unset_keys_and_uninstall_only_ours(self) -> None:
         (self.home / ".gitconfig").write_text("[fetch]\n\tparallel = 4\n")
@@ -971,6 +1038,28 @@ class MiniSetupTest(unittest.TestCase):
         platform_patch.start()
         self.patches.append(platform_patch)
 
+    def test_the_gh_daemon_unit_never_parks_in_failed_and_rows_each_stop(self) -> None:
+        # A crash that met a repair's own restart hit systemd's default start limit (5 in 10 s): the
+        # unit sat in failed with Restart=always never running again. Each stop leaves a row too.
+        text = (ROOT / "ops/systemd/glaeda-gh.service").read_text()
+        unit, service = text.split("[Service]", 1)
+        self.assertIn("\nStartLimitIntervalSec=0\n", unit)
+        self.assertIn("\nRestart=always\n", service)
+        post = [l for l in service.splitlines() if l.startswith("ExecStopPost=")]
+        self.assertEqual(len(post), 1, post)
+        self.assertIn("StandardOutput=append:%h/.local/state/glaeda-gh.jsonl", service)
+        # The row's command, as systemd passes it: python3 -c "<code>". Run it with a stop's env.
+        code = post[0].split(' -c "', 1)[1].rsplit('"', 1)[0]
+        self.assertNotIn("%", code)  # systemd would expand a specifier
+        self.assertNotIn("$", code)  # and a variable
+        env = {**os.environ, "SERVICE_RESULT": "exit-code", "EXIT_CODE": "exited", "EXIT_STATUS": "1"}
+        out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True,
+                             timeout=30, stdin=subprocess.DEVNULL)
+        row = json.loads(out.stdout)
+        self.assertEqual((row["event"], row["result"], row["exitCode"], row["exitStatus"]),
+                         ("service-exit", "exit-code", "exited", "1"))
+        self.assertTrue(row["at"].endswith("+00:00"), row)
+
     def test_linux_installs_the_ops_systemd_units_then_is_idempotent(self) -> None:
         self.linux()
         receipt = self.invoke("--apply")  # Linux gets the hygiene profile without the flag
@@ -981,6 +1070,10 @@ class MiniSetupTest(unittest.TestCase):
         for name in ms.LINUX_UNITS:
             expected = (ROOT / "ops/systemd" / name).read_bytes().replace(b"@GLAEDA_ROLE@", b"devbox")
             self.assertEqual((units / name).read_bytes(), expected, name)
+        self.assertIn(
+            b"Environment=PATH=%h/.local/lib/gh-quota/bin:%h/.local/bin:",
+            (units / "glaeda-gh.service").read_bytes(),
+        )
         for name in ("glaeda-disk", "glaeda-worktree-reclaim", "glaeda-worktree-reclaim-all"):
             self.assertTrue(os.access(self.home / ".local/bin" / name, os.X_OK), name)
         self.assertTrue((self.home / ".local/state").is_dir())
@@ -992,6 +1085,81 @@ class MiniSetupTest(unittest.TestCase):
         again = self.invoke("--apply")
         self.assertEqual(self.states(again), {"unchanged"})
         self.assertFalse(any("systemctl" in os.path.basename(c[0]) for c in self.calls))
+
+    def test_update_only_installs_a_recurring_updater_on_linux(self) -> None:
+        self.linux()
+        unrelated = self.home / ".config/systemd/user/glaeda-custom.service"
+        unrelated.parent.mkdir(parents=True)
+        unrelated.write_text("[Service]\nExecStart=/opt/glaeda-custom\n")
+        before = unrelated.read_bytes()
+        receipt = self.invoke("--update-only", "--apply")
+        self.assertTrue(receipt["ready"], receipt["blocking"])
+        self.assertEqual(receipt["profile"], "update")
+        self.assertEqual(sorted(p.name for p in unrelated.parent.iterdir()),
+                         ["glaeda-custom.service", "glaeda-update.service", "glaeda-update.timer"])
+        self.assertEqual(unrelated.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in (self.home / ".local/bin").iterdir()), ["glaeda-update"])
+        config = json.loads((self.home / ".config/glaeda/update.json").read_text())
+        self.assertEqual(config["setupArgs"], ["--update-only"])
+        self.assertFalse((self.home / "Projects").exists())
+        self.assertFalse((self.home / ".local/share/glaeda/gh-daemon.json").exists())
+        self.assertEqual(self.states(self.invoke("--update-only", "--apply")), {"unchanged"})
+
+    def test_update_only_installs_only_the_launchd_updater(self) -> None:
+        before = self.tree()
+        planned = self.invoke("--update-only")
+        self.assertEqual(self.tree(), before, "planning must not enroll a host")
+        receipt = self.invoke("--update-only", "--apply")
+        labels = [a["label"] for a in receipt["actions"] if a["kind"] == "agent"]
+        self.assertEqual(labels, [ms.LABEL_PREFIX + "update"])
+        plist = plistlib.loads((self.home / "Library/LaunchAgents" / (labels[0] + ".plist")).read_bytes())
+        self.assertGreater(plist["StartInterval"], 0)
+        self.assertIn("--apply", plist["ProgramArguments"])
+        self.assertEqual({a["kind"] for a in planned["actions"]}, {"dir", "tool", "agent", "config"})
+
+    def test_update_only_profile_exists_before_launchd_starts_it(self) -> None:
+        ctx = self.ctx_for_steps()
+        ctx.update_only = True
+        ctx.hygiene_only = True
+        ctx.profile_flag = "--update-only"
+        ctx.skip_launchctl = False
+        with mock.patch.object(ms, "agent_loaded", return_value=False):
+            actions = ms.plan_install(ctx)
+
+        def start(context, path):
+            config = json.loads(context.update_config.read_text())
+            self.assertEqual(config["setupArgs"], ["--update-only"])
+            return 0, "loaded"
+
+        with mock.patch.object(ms, "bootstrap", side_effect=start) as bootstrap:
+            ms.apply_install(ctx, actions)
+        bootstrap.assert_called_once()
+
+    def test_update_only_does_not_narrow_an_existing_profile(self) -> None:
+        self.invoke("--gh-only", "--apply")
+        before = self.tree()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ms.main(["--update-only", "--apply"]), 2)
+        self.assertEqual(self.tree(), before)
+
+    def test_update_only_preserves_prior_ownership_when_config_is_missing(self) -> None:
+        self.invoke("--gh-only", "--apply")
+        (self.home / ".config/glaeda/update.json").unlink()
+        before = self.tree()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ms.main(["--update-only", "--apply"]), 2)
+        self.assertEqual(self.tree(), before)
+
+    def test_update_only_refuses_non_object_config_without_mutation(self) -> None:
+        path = self.home / ".config/glaeda/update.json"
+        path.parent.mkdir(parents=True)
+        for value in ([], None, "invalid", 7):
+            with self.subTest(value=value):
+                path.write_text(json.dumps(value))
+                before = self.tree()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(ms.main(["--update-only", "--apply"]), 2)
+                self.assertEqual(self.tree(), before)
 
     def test_gh_only_installs_the_watcher_its_updater_and_the_floor_pass(self) -> None:
         """A lane host whose worktree reclaim is not glaeda's (huge-blue): glaeda-gh on the release ring, and
@@ -1006,12 +1174,15 @@ class MiniSetupTest(unittest.TestCase):
                           "glaeda-update.service", "glaeda-update.timer"])
         self.assertNotIn("--idle", (units / "glaeda-disk-pressure.service").read_text())
         self.assertEqual(sorted(p.name for p in (self.home / ".local/bin").iterdir()),
-                         ["disk-pressure.sh", "glaeda-disk", "glaeda-gh", "glaeda-update"])
+                         ["cmux-disk", "cmux-gh", "disk-pressure.sh", "glaeda-disk", "glaeda-gh", "glaeda-update"])
         config = json.loads((self.home / ".config/glaeda/update.json").read_text())
         self.assertEqual((config["ring"], config["setupArgs"]), ("stable", ["--gh-only"]))
         self.assertTrue((self.home / ".claude/skills/github-ci-wait/SKILL.md").is_file())
         self.assertEqual((self.home / ".local/share/glaeda/gh-daemon.json").read_bytes(),
                          (ROOT / "config/gh-daemon.json").read_bytes())  # the daemon's share, on a gh-only host too
+        for name in ("intent.py", "intent_aliases.json"):  # the shared intent layer the CLIs in ~/.local/bin load
+            self.assertEqual((self.home / ".local/share/glaeda/intent" / name).read_bytes(),
+                             (ROOT / "scripts" / name).read_bytes(), name)
         self.assertFalse((self.home / "Projects").exists())
         kinds = {a["kind"] for a in receipt["actions"]}
         self.assertEqual(kinds - {"dir", "tool", "agent", "config"}, set())  # no git, gitpkg, python, marker
@@ -1307,6 +1478,69 @@ class MiniSetupTest(unittest.TestCase):
             with mock.patch.object(ms, "run", fake_run):
                 ms.install_service_file(ctx, destination, b"headless plist\n", 0o644)
             self.assertEqual(destination.read_bytes(), b"headless plist\n")
+
+    def test_reclaim_agent_is_left_out_where_the_hygiene_reconciler_owns_reclaim(self) -> None:
+        """A Linux agent host, 2026-11: setup reinstalled glaeda-worktree-reclaim every hour, leo-workspace's host-baseline
+        deleted it after every sync, and a run whose unit vanished mid-sweep died at the default start timeout."""
+        for platform, marker, reclaim in (
+                ("linux", ".config/systemd/user/ai.leo-workspace.hygiene-reconciler.timer",
+                 {"glaeda-worktree-reclaim.service", "glaeda-worktree-reclaim.timer"}),
+                ("macos", "Library/LaunchAgents/ai.leo-workspace.hygiene-reconciler.plist",
+                 {"com.teamleaderleo.glaeda.worktree-reclaim"})):
+            with self.subTest(platform=platform):
+                ctx = ms.Context(self.home, False, "/usr/bin/python3", True, self.reclaim, None, None,
+                                 ms.CMUX_XCODE_APP, 50, hygiene_only=True, platform_name=platform)
+                with mock.patch.object(ms, "has_glaeda_runner", lambda *_: True):
+                    self.assertTrue(reclaim <= set(ms.agent_names(ctx)))
+                    path = self.home / marker
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("")
+                    names = set(ms.agent_names(ctx))
+                    path.unlink()
+                self.assertFalse(reclaim & names)
+                self.assertTrue(names)  # the rest of the profile stays
+        unit = (ms.REPO / "ops/systemd/glaeda-worktree-reclaim.service").read_text()
+        self.assertIn("TimeoutStartSec=", unit)
+
+    def test_macos_disk_pressure_agent_is_left_to_the_hygiene_reconciler_where_it_is_installed(self) -> None:
+        """Leo's Mac, 2026-11-22/23: setup installed com.teamleaderleo.glaeda.disk-pressure, leo-workspace's
+        host-baseline (after every ws-sync) retired it as a legacy scheduler (machines/worktree-reclaim.json
+        glaeda.legacy_schedulers.Darwin, the reconciler runs glaeda-disk --pressure itself), and launchd-loaded
+        reloaded it in between: 5 NOW pages in 19 h. Setup must agree with that list on macOS, and only there: Linux's
+        glaeda-disk-pressure timer is required by host-baseline.json glaeda_ota.timers and retired by nobody."""
+        # the labels leo-workspace retires on a Mac as legacy glaeda schedulers (worktree-reclaim.json)
+        retired_on_macos = {"com.teamleaderleo.glaeda.worktree-reclaim", "com.teamleaderleo.glaeda.disk-pressure"}
+        for gh_only in (False, True):
+            for platform, marker, kept_without, left_out in (
+                    ("macos", "Library/LaunchAgents/ai.leo-workspace.hygiene-reconciler.plist",
+                     {"com.teamleaderleo.glaeda.disk-pressure"}, retired_on_macos),
+                    ("linux", ".config/systemd/user/ai.leo-workspace.hygiene-reconciler.timer",
+                     {"glaeda-disk-pressure.timer"}, {"glaeda-worktree-reclaim.service", "glaeda-worktree-reclaim.timer"})):
+                with self.subTest(platform=platform, gh_only=gh_only):
+                    ctx = ms.Context(self.home, gh_only, "/usr/bin/python3", True, self.reclaim, None, None,
+                                     ms.CMUX_XCODE_APP, 50, hygiene_only=True, platform_name=platform)
+                    with mock.patch.object(ms, "has_glaeda_runner", lambda *_: True):
+                        without = set(ms.agent_names(ctx))
+                        path = self.home / marker
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text("")
+                        try:
+                            names = set(ms.agent_names(ctx))
+                            # an earlier setup's own plist is removed, so no orphan is left for launchd-loaded
+                            owned = {label: "sha" for label in without}
+                            with mock.patch.object(ms, "sha256_file", lambda *_: "sha"), \
+                                    mock.patch.object(ms, "agent_loaded", lambda *_: True):
+                                removed = {a["label"] for a in ms.stale_agent_actions(ctx, names, owned)
+                                           if a["state"] == "remove"}
+                        finally:
+                            path.unlink()
+                    if not gh_only or platform == "macos":
+                        self.assertTrue(kept_without <= without)
+                    self.assertFalse(left_out & names)
+                    self.assertEqual(removed, without & left_out)
+                    if platform == "linux" and not gh_only:
+                        self.assertIn("glaeda-disk-pressure.timer", names)
+
     def test_git_below_2_55_is_installed_with_our_brew_or_handed_to_the_operator(self) -> None:
         ctx = ms.Context(self.home, False, "/usr/bin/python3", True, self.reclaim, None, None,
                          ms.CMUX_XCODE_APP, 50, hygiene_only=True)
