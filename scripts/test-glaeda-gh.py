@@ -37151,6 +37151,22 @@ class LandTest(Base):
         self.assertIn("--sha HEAD", doc["next"])
         self.assertIn("land_pin_null", gg.LAND_REQUEST_REFUSED)  # a forwarded request carries it back unchanged
 
+    def test_a_land_request_hands_off_only_what_the_queue_will_tell(self):
+        """acpmux drops an exit-0 background end whose last line is LAND_HANDED_OFF (cmux hub/bg_handoff.rs): on one
+        lane VM 2026-11-28, 122 of 1,374 task-end wakes were a land request ending "requested; the daemon takes it
+        next tick", with nothing to act on, the merge or stop arriving later on its own."""
+        def answer(out):
+            buf = io.StringIO()
+            with mock.patch.object(gg, "say_waiting", lambda line: None), contextlib.redirect_stdout(buf):
+                gg.land_print_answer(out, False, self.KEY, "cp")
+            return buf.getvalue().strip().splitlines()[-1]
+        self.assertEqual(answer({"ok": True, "state": "requested", "requester": "h/l", "entry": None}),
+                         gg.LAND_HANDED_OFF)
+        self.assertNotEqual(answer({"ok": True, "state": "requested", "requester": "", "entry": None}),
+                            gg.LAND_HANDED_OFF, "nobody is told: the end is the only news")
+        self.assertNotEqual(answer({"ok": True, "state": "merged", "requester": "h/l", "entry": None}),
+                            gg.LAND_HANDED_OFF, "a finished land's end is the news itself")
+
     def test_a_pin_no_head_here_could_check_says_the_check_did_not_run(self):
         """The queue still takes the pin -- it must, since the head may be newer than anything read here -- but the
         caller is told the check did not run. Before this, the same one line answered a checked pin and an unchecked
@@ -37178,6 +37194,8 @@ class LandTest(Base):
             rc = gg.cmd_land("o/r#1", [], "host/lane", 0, False, LA)
         self.assertEqual(rc, gg.EXIT_OK)
         self.assertIn("requested; the daemon takes it next tick", out.getvalue())
+        # The queue tells host/lane when it merges or stops, so the request's own end is handed off (acpmux drops it)
+        self.assertEqual(out.getvalue().strip().splitlines()[-1], gg.LAND_HANDED_OFF)
         self.assertTrue(any("was taken as given" in line for line in said), said)
         self.assertTrue(any("--sha HEAD pins whatever the head is, checked here" in line for line in said), said)
         out = io.StringIO()
