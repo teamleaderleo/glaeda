@@ -691,10 +691,11 @@ class HookTest(unittest.TestCase):
         for name in ("fleet-reconciler-now.yml", "synthetic-probes-environments-production.yml", "next-dogfood.yml",
                      "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml", "freestyle-loop.yml",
                      "freestyle-pool.yml", "freestyle-template-store.yml", "cloud-click-canary.yml",
-                     "ios-cold-launch-probe.yml", "ios-read-first-probe.yml", "screen-share-viewer-only-probe.yml"):
+                     "ios-cold-launch-probe.yml", "ios-read-first-probe.yml", "screen-share-viewer-only-probe.yml",
+                     "app-chat-fault-production.yml"):
             self.assertIsNone(hook.trusted_refusal(**{**args, "workflow_ref": wf.replace("synthetic-probes.yml", name)}))
         self.assertIsNotNone(hook.trusted_refusal(**{**args, "workflow_ref": wf.replace(
-            "synthetic-probes.yml", "app-chat-fault-production.yml")}), "its app_url input names a build to run")
+            "synthetic-probes.yml", "app-host-test-rerun.yml")}), "a workflow not on the list stays refused")
         self.assertIsNone(hook.trusted_refusal(**{**args, "trusted_repo": "Manaflow-AI/cmuxterm-hq"}))
         for event_name, event_payload in (("push", {"ref": main, "repository": hq}), ("schedule", {"repository": hq})):
             self.assertIsNone(hook.trusted_refusal(**{**args, "event_name": event_name, "event": event_payload}))
