@@ -856,6 +856,13 @@ WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds
                         # The live code variant's secret-free -interposable build (LIVE_CODE_VARIANT above):
                         # scripts/cmux-next/swap-binary.sh with its root under RUNNER_TEMP, no canonical root.
                         ("nightly.yml", "build-live-code-variant"): "isolated",
+                        # cmux ios-internal-nightly.yml `archive` (merge -> cmux INTERNAL on TestFlight): an unsigned
+                        # xcarchive into its own $HOME/cmux-mobile-builds/<date>-<sha>-testflight folder (sparse
+                        # checkout in RUNNER_TEMP), never /private/tmp/cmux-ci or the kept DerivedData. As an unknown
+                        # job it was a compile and sat in "Set up runner" for persistent-dd behind another job's loop
+                        # before a 7.5 min build: 1290 s on cmux28 (cmux run 46181608427) and 1276 s on cmux26 (run
+                        # 46175938590), 2026-11-28, so those merges reached TestFlight in 48 and 56 min, not ~25.
+                        ("ios-internal-nightly.yml", "archive"): "isolated",
                         # cmux's app FFI release build: cargo tests and scripts/cmux-next/build-app-ffi.sh, which
                         # writes only under its workspace (cmux-tui/target/cmux-app-ffi) and a mktemp dir. As an
                         # unknown job it was a compile and waited for canonical root 1 (cmux run 43952668846).
