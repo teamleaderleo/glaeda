@@ -5496,7 +5496,24 @@ def export_class_receipt(manifest: dict[str, Any], name: str, result: dict[str, 
 def cmd_upgrade(manifest: dict[str, Any], manifest_path: Path, wanted: list[str] | None, run: str, repo: str,
                 sha256: str | None, seeds: list[str], yes: bool, share_from: str | None, log_dir: Path | None,
                 heartbeat: float = HEARTBEAT_SECONDS, wait: bool = False) -> int:
-    """Roll a new candidate over the fleet: one accept-local per class on a seed, then class adoption on the rest."""
+    """Roll a new candidate over the fleet: one accept-local per class on a seed, then class adoption on the rest.
+
+    UPGRADE_DRAINS: --wait drains a busy host (a host.lock.waiters entry, as onboard and repair do) instead of
+    polling for an idle moment it never has. 2026-11-29 00:40Z: upgrade --yes --wait onto 73654e269684 (the
+    Xcode 27.2 class receipts) polled cmux13s-mac-mini, cmuxs-mac-mini-3, cmux19 and cmux-austin-mini-1 for 30+
+    min while their runners kept starting jobs, each holding the host lock shared."""
+    drains: dict[str, Any] = {}
+    try:
+        return upgrade_run(manifest, manifest_path, wanted, run, repo, sha256, seeds, yes, share_from, log_dir,
+                           heartbeat, wait, drains)
+    finally:
+        close_drains(drains)
+
+
+def upgrade_run(manifest: dict[str, Any], manifest_path: Path, wanted: list[str] | None, run: str, repo: str,
+                sha256: str | None, seeds: list[str], yes: bool, share_from: str | None, log_dir: Path | None,
+                heartbeat: float, wait: bool, drains: dict[str, Any]) -> int:
+    """cmd_upgrade's body; the caller owns drains and ends them."""
     global PINNED_CANDIDATE
     candidate = resolve_candidate_run(run, repo, sha256)
     targets, skipped = onboard_hosts(manifest, wanted)
@@ -5521,7 +5538,7 @@ def cmd_upgrade(manifest: dict[str, Any], manifest_path: Path, wanted: list[str]
         f"{candidate.get('sha256') or 'read from the run receipt at download (--yes)'}, expires {candidate.get('expires', '?')}")
 
     rows = {h: new_row(manifest, h, f"skipped: {why}") for h, why in skipped.items()}
-    held = gate_hosts(manifest, targets, wait and yes)
+    held = gate_hosts(manifest, targets, wait and yes, drains=drains)
     for name, why in held.items():
         if name in chosen.values():
             raise Failure(f"--seed-per-class {name} is held ({why}); pick another or pass --wait")
