@@ -8720,6 +8720,21 @@ class LedgerSelfHealTest(unittest.TestCase):
             self.assertFalse(hook.heal_ledger_file(self.target, PermissionError(errno.EACCES, "denied")))
         self.assertEqual(link.readlink(), self.target)
 
+    def test_an_other_account_tool_started_before_the_swap_is_seen_under_the_guard(self) -> None:
+        # Review follow-up on #2633 (F1): ps is read again under the directory guard, right before os.replace.
+        real_lstat = os.lstat
+        original = real_lstat(self.target)
+        foreign = mock.Mock(st_mode=stat.S_IFREG | 0o640, st_uid=4242, st_gid=original.st_gid)
+        checks = mock.Mock(side_effect=[None, "another account's fleet tool is running (pid 7)"])
+        with mock.patch.object(hook, "_ledger_path", return_value=(self.target, self.capacity)), \
+                mock.patch.object(hook, "_ledger_other_tool", checks), \
+                mock.patch.object(hook.os, "lstat", side_effect=[foreign]):
+            self.assertFalse(hook.heal_ledger_file(self.target, PermissionError(errno.EACCES, "denied")))
+        self.assertEqual(checks.call_count, 2)
+        self.assertEqual(real_lstat(self.target).st_ino, original.st_ino, "the locked inode stays in place")
+        self.assertEqual(sorted(p.name for p in self.capacity.iterdir() if p.name != hook.LEDGER_SELF_HEAL_GUARD),
+                         ["host.lock"], "no aside link or temporary is left")
+
 
 class MirrorBorrowTest(unittest.TestCase):
     """A cmux runner checkout borrows the mini's git mirror at job-completed and drops its local copies; at

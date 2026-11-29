@@ -576,6 +576,18 @@ def heal_ledger_file(path: Path | str, error: OSError | None = None) -> bool:
                                          timeout=3, check=False)
                 if applied.returncode != 0:
                     raise OSError(errno.EPERM, "cannot copy ACL")
+            # Review follow-up on #2633 (F1): the check above ran before this guard was taken, so a fleet tool of
+            # another account started since (during the guard wait, the link or the copy) would have the inode it
+            # locks swapped out from under it. Read ps again under the guard, right before the one atomic step.
+            reason = _ledger_other_tool()
+            if reason:
+                temporary.unlink()
+                temporary = None
+                with contextlib.suppress(OSError):
+                    aside.unlink()
+                print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: {reason} (under the guard)",
+                      file=sys.stderr)
+                return False
             os.replace(temporary, target)
             temporary = None
         except OSError as exc:
