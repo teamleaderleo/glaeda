@@ -23321,6 +23321,44 @@ class JobTelemetryTest(unittest.TestCase):
                          ("tree-sampled", 60.0, "mac-mini", 1))
         self.assertEqual(record["schema"], "glaeda-cmux-job/v1")
 
+    def test_summary_carries_per_job_disk_and_network(self) -> None:
+        # Leo, 2026-11-27: "shiet we might even wanna measure disk per job maybe bandwidth per job to keep track?"
+        mib = 1024 * 1024
+        samples = self.hook.JobSamples({}, 14, 0.0)
+        none = samples.summary(60.0)
+        self.assertNotIn("disk_write_mb", none, "nothing read: absent, never 0")
+        self.assertNotIn("net_rx_mb", none)
+        samples.add_disk({10: (5 * mib, 1 * mib), 11: (2 * mib, 0)})
+        samples.add_disk({10: (9 * mib, 3 * mib)})  # pid 11 exited: its last reading stays in the sum
+        samples.add_disk({11: (1 * mib, 0)})  # a reused pid restarts lower: the old process still counts
+        samples.add_workers(1)
+        samples.add_workers(3)
+        samples.net_start, samples.net_end = {"rx": 10 * mib, "tx": 4 * mib}, {"rx": 110 * mib, "tx": 24 * mib}
+        record = samples.summary(60.0)
+        self.assertEqual((record["disk_write_mb"], record["disk_read_mb"], record["disk_src"]), (12, 3, "tree-sampled"))
+        self.assertEqual((record["net_rx_mb"], record["net_tx_mb"], record["net_workers"]), (100, 20, 3))
+        samples.net_end = {"rx": 1, "tx": 1}  # counters reset mid-job (an interface went away): unknown
+        self.assertNotIn("net_rx_mb", samples.summary(60.0))
+
+    def test_netstat_ibn_sums_link_rows_without_loopback(self) -> None:
+        text = ("Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll\n"
+                "lo0        16384 <Link#1>                        100     0       5000      100     0       5000     0\n"
+                "en0        1500  <Link#6>      aa:bb:cc:dd:ee:ff 900     0     800000      700     0     300000     0\n"
+                "en0        1500  192.168.1     192.168.1.5       900     -     800000      700     -     300000     -\n"
+                "utun3      1380  <Link#20>                       10      0       2000       10     0       1000     0\n")
+        self.assertEqual(self.hook.parse_netstat_ibn(text), {"rx": 802000, "tx": 301000})
+        self.assertIsNone(self.hook.parse_netstat_ibn("no header here"))
+        self.assertIsNone(self.hook.parse_netstat_ibn(""))
+
+    @unittest.skipUnless(sys.platform == "darwin", "proc_pid_rusage is Darwin's")
+    def test_tree_disk_bytes_reads_this_process(self) -> None:
+        path = Path(tempfile.mkdtemp()) / "w"
+        path.write_bytes(os.urandom(2 * 1024 * 1024))
+        os.fsync(os.open(path, os.O_RDONLY))
+        got = self.hook.tree_disk_bytes([os.getpid()])
+        self.assertIn(os.getpid(), got)
+        self.assertGreaterEqual(got[os.getpid()][0], 0)
+
     def test_xcode_version_comes_from_the_developer_dir(self) -> None:
         self.assertIsNone(self.hook.xcode_version_of(None))
         self.assertEqual(self.hook.xcode_version_of("/Applications/Xcode_26.6.app/Contents/Developer"), "26.6")
