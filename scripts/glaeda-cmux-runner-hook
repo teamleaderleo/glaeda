@@ -18477,7 +18477,22 @@ def main(argv: list[str] | None = None) -> int:
         admit_class = None
         if args.gateway_runner:  # its thin client takes a gateway token, never a shared unit (GATEWAY)
             admit_class = GATEWAY_CLASS
-        if not args.dedicated_admit and not args.gateway_runner and (
+        elif (not args.dedicated_admit and not args.fast_runner and not args.sim_runner and not args.nightly_runner
+              and not is_guest(repo, args.home_repo) and gateway_job(job_workflow(), os.environ.get("GITHUB_JOB", ""))):
+            # THIN_CLIENT_ANY_RUNNER: a thin cmux-ci client (GATEWAY_JOBS, an id ending in -fleet) is booked as the
+            # gateway class on whatever runner it lands on: one gateway token, no shared unit, no persistent-dd or
+            # root token, no host.lock. It only waits on the fleet, so its class must not depend on the runner.
+            # Measured (cmuxterm-hq docs/findings/2026-11-29-mac-runner-job-inventory.md): 12,547 thin-client runs
+            # 11-22..28, none on a gateway runner, booked compile 6,710 / light 5,789 / isolated 48 for 2,629 Mac
+            # job-hours and 50 core-hours; on 11-27..28, 3,838 runs held 1,095 job-hours at 99% compile, so no real
+            # compile could take those minis' root and persistent-dd tokens while the client waited on another Mac.
+            # The fast, sim-first and nightly runners keep their own admission (each takes only its own jobs).
+            # Leo, 2026-11-29: "WHY THE FUCK ARE SINGLE FUCKING LABEL SINGLE FUCKING RUNNERS TAKING OVER ENTIRE
+            # FUCKING MACHINES FOR NO FUCKING REASON".
+            admit_class = GATEWAY_CLASS
+            print(f"{PREFIX}: a thin cmux-ci client on a standard runner: booked as the gateway class "
+                  "(THIN_CLIENT_ANY_RUNNER), no shared unit and no host.lock", flush=True)
+        if not args.dedicated_admit and admit_class != GATEWAY_CLASS and (
                 args.gui_runner or args.session_runner or job_class(
                 os.environ.get("GITHUB_JOB", ""), repo, args.home_repo, job_workflow())[0] in CONSOLE_CLASSES):
             why = console_refusal()

@@ -3128,17 +3128,22 @@ class HookTest(unittest.TestCase):
         finally:
             self.finish("s0")
 
-    def test_fleet_gateway_clients_wait_as_light_and_leave_compile_tokens_free(self) -> None:
-        """release-compile-fast and the other compile-check gateway clients only wait on the Linux pool: they take
-        light units and no persistent-dd or root, so a compile on the same mini is admitted beside them."""
+    def test_fleet_gateway_clients_wait_as_gateway_and_leave_compile_tokens_free(self) -> None:
+        """release-compile-fast and the other compile-check gateway clients only wait on the fleet: on any runner
+        they are booked as the gateway class (THIN_CLIENT_ANY_RUNNER), no shared unit, no persistent-dd or root, so a
+        compile on the same mini is admitted beside them. Before, on a standard runner they took light units (and
+        from 11-25 compile: 99% of 3,838 thin-client runs on 11-27..28, cmuxterm-hq
+        docs/findings/2026-11-29-mac-runner-job-inventory.md)."""
         self.fleet()
         next_yml = {"GITHUB_WORKFLOW_REF": "manaflow-ai/cmux/.github/workflows/cmux-next.yml@refs/heads/feat-cmux-next"}
         try:
             for n, name in enumerate(("release-compile-fast", "swift-canary-fleet", "app-compile-fleet")):
                 waiter = self.job(name, f"w{n}", 14, env=next_yml)
                 self.assertEqual(waiter.returncode, 0, waiter.stdout + waiter.stderr)
-                self.assertIn(f"2/14 units for {name} (light", waiter.stdout)
+                self.assertIn(f"0/14 units+gateway-{n} for {name} (gateway", waiter.stdout)
+                self.assertIn("THIN_CLIENT_ANY_RUNNER", waiter.stdout)
                 self.assertNotIn("persistent-dd", waiter.stdout)
+                self.assertTrue(self.lock_free(), f"{name} on a standard runner holds host.lock")
             compile_ = self.job("macos-compile-admission", "c0", 14)
             self.assertEqual(compile_.returncode, 0, compile_.stdout + compile_.stderr)
             self.assertIn("persistent-dd", compile_.stdout)
@@ -5172,11 +5177,11 @@ class HookTest(unittest.TestCase):
             for runner in ("g0", "g1", "g2"):
                 self.finish(runner)
         self.assertTrue(all(hook.probe(capacity / f"{name}.token") for name in hook.GATEWAY_TOKENS))
-        # off the gateway runner the same jobs keep their own classes (non-gateway runners are unchanged)
+        # off the gateway runner the same client is still booked as the gateway class (THIN_CLIENT_ANY_RUNNER)
         try:
             side = self.job("app-compile-fleet", "s0", 20, None, env=self.FAST_TIER)
             self.assertEqual(side.returncode, 0, side.stdout + side.stderr)
-            self.assertIn("2/20 units for app-compile-fleet (light", side.stdout)
+            self.assertIn("0/20 units+gateway-0 for app-compile-fleet (gateway", side.stdout)
         finally:
             self.finish("s0")
 
@@ -5322,9 +5327,16 @@ class HookTest(unittest.TestCase):
                 finally:
                     os.close(build)
                     self.finish("gw")
-        # the control: any other job still holds host.lock shared for its whole run
+        # a thin client on a standard runner takes no host.lock either (THIN_CLIENT_ANY_RUNNER)
         try:
             side = self.job("app-compile-fleet", "s0", 20, None, env=self.FAST_TIER)
+            self.assertEqual(side.returncode, 0, side.stdout + side.stderr)
+            self.assertTrue(self.lock_free(), "a thin client on a standard runner holds host.lock")
+        finally:
+            self.finish("s0")
+        # the control: any other job still holds host.lock shared for its whole run
+        try:
+            side = self.job("macos-compile-admission", "s0", 20, None)
             self.assertEqual(side.returncode, 0, side.stdout + side.stderr)
             self.assertTrue(self.shared_lock_blocks_exclusive(), "a side job no longer holds host.lock")
         finally:
