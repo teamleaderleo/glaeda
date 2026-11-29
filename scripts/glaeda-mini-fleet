@@ -491,12 +491,17 @@ def validate_ios_simulator(path: Path, where: str, ios: Any) -> None:
     runtimes are iOS simulator runtime builds every such host must have; exclusive means no others;
     allowed are builds a host may carry beside them under exclusive, never required and never drift (an
     opt-in iOS 27 runtime beside the 26.5 pin, 2026-11-17); devices are device types that must exist,
-    available, on each declared runtime.
+    available, on each declared runtime. images is cmuxterm-hq onboard-minis' table of master runtime images
+    (cmuxterm-hq#38031): this tool does not read it, so it only has to be an object. 2026-11-28: the manifest
+    gained it and every glaeda-mini-fleet command refused cmuxterm-hq's manifest ("ios_simulator takes runtimes,
+    allowed, exclusive and devices"), so no m4pro-48 mini could be upgraded onto its Xcode 27.2 class receipt.
     """
     if ios is None:
         return
-    if not isinstance(ios, dict) or set(ios) - {"runtimes", "allowed", "exclusive", "devices"}:
-        raise Failure(f"{path}: {where} ios_simulator takes runtimes, allowed, exclusive and devices")
+    if not isinstance(ios, dict) or set(ios) - {"runtimes", "allowed", "exclusive", "devices", "images"}:
+        raise Failure(f"{path}: {where} ios_simulator takes runtimes, allowed, exclusive, devices and images")
+    if not isinstance(ios.get("images", {}), dict):
+        raise Failure(f"{path}: {where} ios_simulator.images must be an object (cmuxterm-hq onboard-minis reads it)")
     runtimes, devices = ios.get("runtimes", []), ios.get("devices", [])
     if not isinstance(runtimes, list) or not all(isinstance(b, str) and IOS_BUILD_RE.fullmatch(b) for b in runtimes):
         raise Failure(f"{path}: {where} ios_simulator.runtimes must be runtime builds such as 23F77")
