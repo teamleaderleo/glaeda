@@ -16343,6 +16343,38 @@ class LaneVmFamiliesTest(unittest.TestCase):
             self.assertTrue(kept.exists(), kept)
         self.assertTrue((self.daemon / ".home").exists())  # the daemon's own marker is never an item
 
+    def test_a_resting_session_past_its_window_goes_unless_a_process_holds_it(self) -> None:
+        # A lane VM, 2026-11-29: 175 of 185 session folders (68 GB) were idle or ready sessions', so only
+        # `closed` going freed 0.0G and four lane VMs sat over their disk target.
+        old = gd.RESTING_SESSION_TMP_IDLE_HOURS + 1
+        idle = self.session("01a22000-0000-7000-8000-000000000001", old)
+        ready = self.session("01a22000-0000-7000-8000-000000000002", old)
+        held = self.session("01a22000-0000-7000-8000-000000000003", old)
+        running = self.session("01a22000-0000-7000-8000-000000000004", old)
+        young = self.session("01a22000-0000-7000-8000-000000000005", gd.RESTING_SESSION_TMP_IDLE_HOURS - 2)
+        self.rows = [
+            {"sessionId": idle.name, "status": "idle", "name": "hibernated", "cwd": "/home/x"},
+            {"sessionId": ready.name, "status": "ready", "name": "turn-ended", "cwd": "/home/x"},
+            {"sessionId": held.name, "status": "ready", "name": "agent-alive", "cwd": "/home/x"},
+            {"sessionId": running.name, "status": "running", "name": "mid-turn", "cwd": "/home/x"},
+            {"sessionId": young.name, "status": "idle", "name": "napping", "cwd": "/home/x"},
+        ]
+        self.env_ids = (frozenset({held.name}), frozenset())  # a ready session whose agent process still runs
+        fam = self.acpmux_family()
+        items = self.survey([fam])
+        for gone in (idle, ready):
+            self.assertEqual(items[gone.name].verdict, "reclaimable", items[gone.name].reasons)
+        for kept, why in ((held, "a running process belongs to the session"),
+                          (running, "acpmux session mid-turn is running"),
+                          (young, "acpmux session napping is idle and its TMPDIR changed within")):
+            self.assertEqual(items[kept.name].verdict, "in-use", items[kept.name].reasons)
+            self.assertTrue(any(why in r for r in items[kept.name].reasons), items[kept.name].reasons)
+        self.apply([fam], list(items.values()))
+        self.assertFalse(idle.exists())
+        self.assertFalse(ready.exists())
+        for kept in (held, running, young):
+            self.assertTrue(kept.exists(), kept)
+
     def test_a_dry_run_lists_the_plan_with_sizes_and_deletes_nothing(self) -> None:
         dead = self.session("01a1d212-4250-7272-94b4-33a324d4aed3")
         self.rows = [{"sessionId": dead.name, "status": "closed", "cwd": "/home/x"}]

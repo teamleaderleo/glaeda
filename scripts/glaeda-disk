@@ -8528,6 +8528,15 @@ def git_cache_floor_bytes(total: int) -> int:
 
 GIT_CACHE_OWNER = "cmux host git-cache (leo-workspace tools/lane_vm_git_cache.py)"
 ACPMUX_DEAD_STATUSES = frozenset({"closed"})  # acpmux's own: a closed session's folder goes at its purge
+# A session no turn runs in (acpmux's `idle`: hibernated, no agent process; `ready`: its turn ended) keeps its TMPDIR
+# only while something below it changed in RESTING_SESSION_TMP_IDLE_HOURS: acpmux makes the folder again when the session
+# resumes (session_tmp.rs), so it is scratch by contract either way. Only `closed` went before, and acpmux closes few:
+# A lane VM, 2026-11-29: 175 of 185 session folders (68 GB) were idle or ready sessions'
+# (105 idle, 54 ready, 16 running of 610 listed), so the pressure pass freed 0.0G of the family and four lane VMs sat
+# over their disk target or below their floor for up to 20 h. A running process whose
+# ACPMUX_SESSION_ID or TMPDIR names the folder still holds it (session_env, below): a `ready` session's live agent.
+ACPMUX_RESTING_STATUSES = frozenset({"idle", "ready"})
+RESTING_SESSION_TMP_IDLE_HOURS = 12.0
 SESSION_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 SESSION_ENV_KEYS = ("ACPMUX_SESSION_ID",)
 SESSION_TMP_ENV_KEYS = ("TMPDIR", "ACPMUX_SESSION_TMPDIR")
@@ -8715,8 +8724,13 @@ def session_hold(fam: Family, path: Path, cmds: str, fresh: bool = False) -> str
         row = next((r for r in rows if r.get("sessionId") == name), None)
         if row is None:
             return "a session acpmux does not list: liveness unknown"
-        if row.get("status") not in ACPMUX_DEAD_STATUSES:
-            return f"acpmux session {row.get('name') or name} is {row.get('status') or 'in an unknown state'}"
+        status = row.get("status")
+        if status not in ACPMUX_DEAD_STATUSES and not (
+                status in ACPMUX_RESTING_STATUSES
+                and time.time() - deep_newest_mtime(path) >= RESTING_SESSION_TMP_IDLE_HOURS * 3600):
+            why = f"acpmux session {row.get('name') or name} is {status or 'in an unknown state'}"
+            return why + (f" and its TMPDIR changed within {RESTING_SESSION_TMP_IDLE_HOURS:g} h"
+                          if status in ACPMUX_RESTING_STATUSES else "")
     if fam.id == "claude-scratchpad":
         for r in rows:
             if r.get("agentSessionId") == name and r.get("status") not in ACPMUX_DEAD_STATUSES:
