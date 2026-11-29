@@ -16596,6 +16596,20 @@ LAND_FORWARDED = "forwarded"
 LAND_SERVE_RELAYED = frozenset({"land", "withdraw", "status", "outcomes"})
 LAND_SERVE_RELAY_KEY = "relayedBy"
 LAND_REQUESTER_SHAPE = re.compile(r"[^\s\x00-\x1f]{1,200}")  # acpmux send takes it as one argv word
+# A re-request of an open row: what it keeps waiting for. cmux-cp-1, 2026-11-29: manaflow-ai/cmux#66283, handed off at
+# 07:17Z by a lane VM held for draining (handoff_held) at a new head, met cp-1's open row for the PR (created 03:11Z)
+# in "waiting"; apply requeued only a checks wait at a new pin and woke only a pr or run wait at the same one, so the
+# row kept its old wait and answered "waiting, not yet judged there" for an hour, until the forwarder took it back
+# (forward_bound 08:18Z) and a manual full-ci pulse at 08:11Z gave the far feed an event. #64687 (a row from 11-28
+# 21:44Z, handed off 08:55Z) sat the same way. Now a hand-off (LAND_HANDOFF_REQUEST_PREFIX, or a forward's "handoff")
+# or a request at a new pin requeues a waiting row whatever its wait, but a quota park (nothing may be read for it
+# until its window) and, for a same-pin hand-off, a head_change wait (a step of its own may have pushed).
+# Detector: test-glaeda-gh.py LandForwardTest.test_a_hand_off_onto_a_waiting_row_is_judged_now.
+LAND_REREQUEST_KEEPS = frozenset({"quota"})
+LAND_HANDOFF_REQUEST_PREFIX = "lane-handoff:"  # the broker's land_handoff request id (lane-handoff:OWNER.REPO.N:SHA)
+# A forwarded row whose far queue still answers "not yet judged" this long after its hand-off is red in `land status`
+# (forwardUnjudged): the far row is not being judged, whatever its state says. Two LAND_FORWARD_STALLED.
+LAND_FORWARD_UNJUDGED = 1800.0
 LAND_FORWARD_FILE = "forward.json"  # the last forward's outcome, for `land status`
 LAND_REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,160}")
 
@@ -21345,7 +21359,16 @@ class LandQueue:
             # when it was given: an override answers a checks_stuck verdict reached before it (land_override_carries)
             if fresh or previous_override != e["override"]:
                 e["overrideAt"] = self.now if e["override"] else None
-        if e.get("state") == "waiting" and not fresh and not pin_changed and e.get("override") == previous_override \
+        handoff = bool(req.get("handoff")) or str(rid or "").startswith(LAND_HANDOFF_REQUEST_PREFIX)
+        wait_kind = str((e.get("wait") or {}).get("kind") or "")
+        if e.get("state") == "waiting" and not fresh and wait_kind not in LAND_REREQUEST_KEEPS \
+                and (pin_changed or handoff and wait_kind != "head_change"):
+            # LAND_REREQUEST_KEEPS' comment: a hand-off, or a request at a new pin, is judged now, whatever the
+            # open row was waiting for; its earlier wait was about another head or another ask.
+            e.update(state="queued", wait=None, wakeAt=None, dueAt=self.now)
+            self.history(e, "rerequest_requeued", kind=wait_kind or None, pin=pin[:12] or None,
+                         handoff=True if handoff else None)
+        elif e.get("state") == "waiting" and not fresh and not pin_changed and e.get("override") == previous_override \
                 and (e.get("wait") or {}).get("kind") in ("pr", "run"):
             # A plain re-request of a row waiting on the PR or a run is news to its wait: it wakes now and is judged
             # again, not left to the wait's timer (glaeda#2744: two same-pin re-requests left a green PR waiting out
@@ -31588,7 +31611,25 @@ def land_status_doc(target: str | None) -> dict:
             "refused": refused if isinstance(refused, dict)
             else None, "queueParked": land_queue_parked(time.time()), "stale": stale if land_stale_fresh(stale, time.time()) else None,
             "stoppedByCause": land_stopped_by_cause(entries),
+            "forwardUnjudged": land_forward_unjudged(entries, time.time()),
             "greenWait": land_green_waits(entries, read_cache, time.time())}
+
+
+def land_forward_unjudged(entries: list[dict], now: float) -> list[dict]:
+    """Forwarded rows whose far queue's last answer says it has not judged them, LAND_FORWARD_UNJUDGED or more after
+    their hand-off at that head (LAND_FORWARD_UNJUDGED's comment): {key, to, state, waited}, oldest first."""
+    out = []
+    for e in entries:
+        held = e.get("forwardHeld") if isinstance(e.get("forwardHeld"), dict) else {}
+        if e.get("state") != LAND_FORWARDED or held.get("judged") is not False:
+            continue
+        at = (e.get("handedOff") or {}).get("at") if isinstance(e.get("handedOff"), dict) else None
+        at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else e.get("forwardFirst")
+        if not isinstance(at, (int, float)) or isinstance(at, bool) or now - at < LAND_FORWARD_UNJUDGED:
+            continue
+        out.append({"key": str(e.get("key") or ""), "to": str(e.get("forwardedTo") or ""),
+                    "state": str(held.get("state") or ""), "waited": round(now - at)})
+    return sorted(out, key=lambda r: -r["waited"])
 
 
 def land_stale_fresh(stale: Any, now: float) -> bool:
@@ -31813,6 +31854,7 @@ def cmd_land_status(target: str | None, as_json: bool) -> int:
     entries, counts, refused = doc["entries"], doc.get("steps") or {}, doc.get("refused")
     pending = [r for r in doc.get("pending") or [] if isinstance(r, dict) and r.get("key")]
     doc["stoppedByCause"] = land_stopped_by_cause(entries)
+    doc["forwardUnjudged"] = land_forward_unjudged(entries, time.time())
     if as_json:
         print(json.dumps(doc, sort_keys=True))
         return EXIT_OK if entries or pending or not target else EXIT_FAIL
@@ -31884,6 +31926,13 @@ def cmd_land_status(target: str | None, as_json: bool) -> int:
               f"{split['redundant']} on a change the verdict does not depend on"
               + (f" ({why}): that share alone is skippable" if why else ": none skippable"))
     print(f"stopped by cause: {fmt(doc['stoppedByCause'])}")
+    unjudged = doc["forwardUnjudged"]
+    if unjudged:
+        # LAND_FORWARD_UNJUDGED: red, the far queue holds these without judging them
+        print(f"RED forwarded, not judged there {LAND_FORWARD_UNJUDGED / 60:.0f}+ min: "
+              + ", ".join(f"{r['key'].removeprefix('pr:')} at {r['to'] or '?'} ({r['state'] or '?'}, "
+                          f"{r['waited'] // 60} min)" for r in unjudged[:10])
+              + (f" and {len(unjudged) - 10} more" if len(unjudged) > 10 else ""))
     if target and not entries and not pending:
         return EXIT_FAIL
     return EXIT_OK
