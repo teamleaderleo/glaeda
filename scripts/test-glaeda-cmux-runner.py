@@ -20593,6 +20593,92 @@ print(json.dumps({{"actions": [{{"kind": "register", "labels": {labels!r}}}]}}))
         self.assertEqual(cr.script_source(gen / "glaeda/scripts")["tag"], "r-20260925-0123456789ab")
         self.assertIsNone(cr.script_source(base / "nowhere"))
 
+    def staged_copy(self, labels: list[str], source: str = "f" * 40, date: str = "2026-11-29") -> Path:
+        """The fleet's staged copy on this fake HOME (~/glaeda-runner/scripts, stamped) whose plan registers `labels`."""
+        scripts = self.home / cr.STAGED_DIR
+        scripts.mkdir(parents=True)
+        (scripts / cr.SOURCE_STAMP).write_text(json.dumps({"by": "fleet runner relabel", "date": date + "T04:00:00Z",
+                                                           "source": source}))
+        seen = self.state / "staged-plan.jsonl"
+        make_executable(scripts / "glaeda-cmux-runner", f"""#!/usr/bin/env python3
+import json, os, sys
+with open({os.fspath(seen)!r}, "a") as f:
+    f.write(json.dumps({{"argv": sys.argv[1:], "guard": os.environ.get("{cr.NO_RELEASE_CHECK}")}}) + "\\n")
+print(json.dumps({{"actions": [{{"kind": "register", "labels": {labels!r}}}]}}))
+""")
+        return seen
+
+    def sources(self, own: dict | None):
+        """script_source for this copy is `own`; every other directory reads its real stamp."""
+        real = cr.script_source
+        return mock.patch.object(cr, "script_source", side_effect=lambda d: own if Path(d) == cr.SCRIPT_DIR else real(d))
+
+    def test_a_checkout_older_than_the_staged_copy_blocks_and_shows_its_labels(self) -> None:
+        # Xcode 27.2, 2026-11-29: a host-side plan from ~/glaeda detached at an older commit said `register unchanged`
+        # while the fleet's staged copy (main) would relabel.
+        seen = self.staged_copy(["self-hosted", "macOS", "ARM64", "glaeda-mini", "xcode-27.2"])
+        old = {"date": "2026-11-20", "source": "a" * 40, "tag": None, "via": "git"}
+        with self.sources(old):
+            plan = self.invoke("--token-stdin", expect=0)
+            self.assertFalse(plan["ready"])
+            self.assertIn("scriptCopy", plan["preflight"]["blocking"])
+            self.assertEqual(plan["scriptCopy"]["against"], "staged")
+            self.assertEqual(plan["scriptCopy"]["labelDrift"]["against"], "staged")
+            self.assertIn("xcode-27.2", plan["scriptCopy"]["labelDrift"]["added"])
+            note = plan["preflight"]["checks"]["scriptCopy"]["note"]
+            self.assertIn("glaeda-runner/scripts/glaeda-cmux-runner", note)
+            self.assertIn("older than staged ffffffffffff 2026-11-29", json.dumps(plan["preflight"]["checks"]["scriptCopy"]))
+            text = self.human("--token-stdin")
+            self.assertIn("the staged copy would register", text)
+            self.assertIn("+xcode-27.2", text)
+            calls = [json.loads(line) for line in seen.read_text().splitlines()]
+            self.assertTrue(calls and all("--apply" not in c["argv"] and c["guard"] == "1" for c in calls), calls)
+            blocked = self.invoke("--apply", "--token-stdin", stdin=REG_TOKEN + "\n", expect=1)
+            self.assertEqual(self.by_kind(blocked)["register"]["state"], "blocked")
+            self.assertFalse([e for e in self.log() if e["tool"] == "config.sh"], "a stale checkout registered")
+
+    def test_a_checkout_at_or_past_the_staged_commit_is_not_stale(self) -> None:
+        self.staged_copy(["self-hosted"], source="f" * 40)
+        with self.sources({"date": "2026-11-30", "source": "b" * 40, "tag": None, "via": "git"}):
+            self.assertNotEqual(self.invoke().get("scriptCopy", {}).get("state"), "stale")
+        with self.sources({"date": "2026-11-29", "source": "f" * 40, "tag": None, "via": "git"}):
+            self.assertNotIn("scriptCopy", self.invoke())
+        # the same day: only a checkout whose history holds the staged commit is current
+        same_day = {"date": "2026-11-29", "source": "b" * 40, "tag": None, "via": "git"}
+        with self.sources(same_day), mock.patch.object(cr, "has_commit", return_value=True):
+            self.assertNotIn("scriptCopy", self.invoke())
+        with self.sources(same_day), mock.patch.object(cr, "has_commit", return_value=False):
+            self.assertEqual(self.invoke()["scriptCopy"]["state"], "stale")
+        with self.sources(None):
+            self.assertEqual(self.invoke()["scriptCopy"]["against"], "staged")
+
+    def test_the_staged_copy_itself_or_an_unstamped_one_is_never_checked(self) -> None:
+        scripts = self.home / cr.STAGED_DIR
+        scripts.mkdir(parents=True)
+        for name in cr.RUNNER_FILES:
+            shutil.copy2(cr.SCRIPT_DIR / name, scripts / name)
+        (scripts / cr.SOURCE_STAMP).write_text(json.dumps({"by": "fleet", "date": "2026-12-31T00:00:00Z", "source": "f" * 40}))
+        with self.sources(None):
+            self.assertNotIn("scriptCopy", self.invoke())
+        (scripts / "glaeda-cmux-runner").write_text("#!/bin/sh\n")
+        (scripts / cr.SOURCE_STAMP).unlink()
+        with self.sources(None):
+            self.assertNotIn("scriptCopy", self.invoke())
+
+    def test_has_commit_reads_the_checkouts_history(self) -> None:
+        repo = Path(self.tmp.name) / "repo"
+        repo.mkdir()
+        git = ["git", "-C", os.fspath(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "a"], check=True)
+        first = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "b"], check=True)
+        second = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        self.assertTrue(cr.has_commit(repo, first, second))
+        self.assertFalse(cr.has_commit(repo, second, first))
+        self.assertFalse(cr.has_commit(repo, "9" * 40, second))  # never fetched
+        self.assertIsNone(cr.has_commit(repo, "nope", second))
+
     def test_relabel_starts_a_stopped_agent_exactly_once(self) -> None:
         fake_pw = mock.Mock(pw_dir=os.fspath(self.home))
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw):
@@ -22456,6 +22542,18 @@ class RoleDaemonTest(unittest.TestCase):
         bootouts = [e["argv"] for e in self.log() if e["tool"] == "launchctl" and e["argv"][0] == "bootout"]
         self.assertIn(["bootout", f"gui/{os.getuid()}/{self.label(2)}"], bootouts)
         self.assertTrue(receipt["ready"], receipt["blocking"])
+        # every sudo is -n: a host whose sudo asks for a password refuses at once, never prompts on an operator's tty
+        sudos = [e["argv"] for e in self.log() if e["tool"] == "sudo"]
+        self.assertTrue(sudos)
+        self.assertEqual([a for a in sudos if a[:1] != ["-n"]], [])
+
+    def test_a_sudo_that_wants_a_password_names_the_fleet_sudo_root_step(self) -> None:
+        ctx = mock.Mock(uid=os.getuid(), instance=2, host_name="mini-std", state=self.home, show=str)
+        note = cr.sudo_refusal(ctx, "sudo: a password is required", "installing /x as root (sudo install exited 1)")
+        self.assertTrue(note.startswith("ROOT STEP NEEDED: installing /x as root"), note)
+        self.assertTrue(note.endswith("| fleet-sudo mini-std -f -"), note)
+        self.assertEqual(cr.sudo_refusal(ctx, "install: /x: No such file", "w"), "install: /x: No such file")
+        self.assertEqual(cr.sudo_refusal(ctx, "", "w"), "w")
 
     def test_the_move_goes_before_a_relabel_when_the_daemon_is_loaded_and_defers_it_otherwise(self) -> None:
         ctx = types.SimpleNamespace(skip_launchctl=False, label="L", uid=501, pool_user=None, dedicated=None,
