@@ -4783,6 +4783,13 @@ def renew_one(manifest: dict[str, Any], name: str, result: dict[str, Any], candi
         step("drain: stop the runners once their current job ends")
         code = routed_fix_call(name, user, "runner_hold", [str(RUNNER_DRAIN_SECONDS)], log, RUNNER_DRAIN_SECONDS + 600, route)
         if code:
+            # runner_hold stops the runners one at a time and refuses at the first one still in a job past the
+            # bound, so a failed drain has already stopped and held every runner before it. Nothing renewed, so they
+            # start again (if the node still serves), as every later failure here does. Before 2026-11-29 this path
+            # left them held: each retried renewal of a busy host held one more, in glob order, and cmux25 (M5 Pro,
+            # 24 runners) sat with 17 held and 9 runner jobs in 3 h against its peers' 46-92; cmux22, cmux23 and
+            # cmux9s-mac-mini held one each. Test: test_a_drain_that_times_out_starts_the_runners_it_stopped_again.
+            routed_fix_call(name, user, "runner_release", ["if-eligible"], log, 300, route)
             return False, "drain", held_or(code, log_path, "could not stop the runners")
         if force_class_relink:
             step("relink: quarantine the current enrollment before class adoption")
