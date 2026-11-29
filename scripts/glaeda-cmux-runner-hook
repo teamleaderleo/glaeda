@@ -615,6 +615,14 @@ WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds
                         # cmux11s-mac-mini-glaeda-5/6, cancelling three feat-cmux-next runs in a row (cmux runs
                         # 46163879438, 46170277921, 46176651336, 2026-11-28).
                         ("swift-linux-packages.yml", "mac-fallback"): "isolated",
+                        # cmux auto-journey.yml (Auto mode journey, staging): `journey` builds cmux-tui with cargo
+                        # into its workspace's target and drives staging from $RUNNER_TEMP: no canonical root, no
+                        # kept DerivedData. As an unknown job it was a compile and sat its whole 90-min timeout in
+                        # "Set up runner" for persistent-dd, held by a readback that only waited on a fleet step
+                        # (cmux run 46196857253 on cmux11s-mac-mini-glaeda-6, behind run 46194451188, 2026-11-28).
+                        # `nightly-journal-recovery` reads a published NIGHTLY's journal: no build.
+                        ("auto-journey.yml", "journey"): "isolated",
+                        ("auto-journey.yml", "nightly-journal-recovery"): "light",
                         # `ios-fast` (the iOS fast verdict: xcodebuild build-for-testing of the changed kit and app
                         # targets, then their tests in one booted simulator) under both its callers. As an unknown
                         # job it was a compile (5 units, persistent-dd and a canonical root), so a busy mini turned
