@@ -2822,6 +2822,24 @@ class GlaedaDiskTest(unittest.TestCase):
         self.assertLess(gd.value(item(next_build), fam), gd.value(item(slot), runner_build))
         self.assertLess(gd.value(item(next_build), fam), gd.value(item(slot), spm))
 
+    def test_the_third_seed_root_is_its_own_family_only_where_marked(self) -> None:
+        """2026-11-29: ultra2 refused 118 fast-tier jobs in 7 d with both seed roots held, so cmux takes a third,
+        /Users/runner/_work/cmux-3, where provisioning marked it. Its builds are their own family, under the bound."""
+        first, second, third = (self.root / "runner/_work" / n for n in ("cmux", "cmux-2", "cmux-3"))
+        for seed in (first, second, third):
+            make(seed / "cmux/Packages/macOS/CmuxNext/.build", mib=4, age_hours=50)
+            (seed / gd.SEED_ROOT_MARKER).touch()
+        ci = self.root / "ci"
+        make(ci / "seeds/p-a", age_hours=1)
+        with mock.patch.object(gd, "CMUX_SEED_ROOT", first), mock.patch.object(gd, "CMUX_SECOND_SEED_ROOT", second), \
+                mock.patch.object(gd, "CMUX_THIRD_SEED_ROOT", third):
+            fams = [f for f in gd.fleet_families(ci) if f.id in gd.SEED_ROOT_FAMILIES]
+            self.assertEqual([f.id for f in fams], list(gd.SEED_ROOT_FAMILIES))
+            self.assertEqual(fams[-1].root, third / "cmux/Packages")
+            (third / gd.SEED_ROOT_MARKER).unlink()
+            self.assertNotIn(gd.THIRD_SEED_ROOT_FAMILY, [f.id for f in gd.fleet_families(ci)])
+        self.assertEqual(len(set(gd.SEED_ROOT_FAMILIES)), 3)
+
     def test_the_second_seed_root_is_its_own_family_under_its_own_lock(self) -> None:
         """2026-11-23: 7 of 15 cold 60-min fast-tier timeouts in 6 h had the one seed root held, so cmux's
         owned_spm_scratch.py takes a second root, /Users/runner/_work/cmux-2, seeded at its own path. Its builds are
@@ -17766,6 +17784,34 @@ class PressureHeldBytesTest(unittest.TestCase):
             rec = [json.loads(line) for line in self.receipt().read_text().splitlines()]
             self.assertEqual([r["outcome"] for r in rec], ["reclaimed"])
             self.assertIn(gd.WORKER_BUILD_OUTPUT_REASON, rec[0]["reasons"])
+
+    def test_the_workers_cargo_target_has_no_age_window_on_a_fleet_mini_under_pressure(self) -> None:
+        # cmux19-22 (2026-11-29) sat at 7-26 GiB free, under the 50 GiB a lent build needs, while cmux-tui-target
+        # (4-14 GiB, idle 0.1-0.8 h) read "recent: inside its 1h window" and every pressure pass freed 0 bytes
+        cache = self.root / "cache"
+        target = self.cargo_target(cache / "cmux-tui-target", hours=0.2)
+        (cache / "other").mkdir()  # not build output: its family's window still holds it
+        self.age(cache / "other", 0.2)
+        hq = gd.hq_cache_family(cache)
+        artifacts = gd.Family("fleet-artifacts", cache, True, "rebuild", depth=1, files=True,
+                              reference_root=self.root, platform="macos")
+        with mock.patch.object(gd, "owner_retired", return_value=False), \
+                mock.patch.object(gd, "family_git_state", return_value="unchecked"), \
+                mock.patch.object(gd, "PRESSURE_WORKER_BUILD_OUTPUT", True):
+            held = self.verdicts([hq, artifacts])
+            self.assertEqual(held[("fleet-artifacts", "cmux-tui-target")].verdict, "recent",
+                             "off a fleet mini its window still holds it")
+            with mock.patch.object(gd, "BUILD_CACHES_UNWINDOWED", True):
+                on = self.verdicts([hq, artifacts])
+                for fid in (hq.id, "fleet-artifacts"):
+                    item = on[(fid, "cmux-tui-target")]
+                    self.assertEqual(item.verdict, "reclaimable", (fid, item.reasons))
+                    self.assertIn(gd.WORKER_BUILD_OUTPUT_REASON, item.reasons)
+                self.assertNotEqual(on[("fleet-artifacts", "other")].verdict, "reclaimable")
+                with mock.patch.object(gd, "process_evidence",
+                                       return_value=([], f"cargo build --target-dir {target}\n")):
+                    self.assertEqual(self.verdicts([hq])[(hq.id, "cmux-tui-target")].verdict, "in-use",
+                                     "a live build still keeps it")
 
     def test_the_workers_per_source_targets_dir_is_build_output_under_pressure(self) -> None:
         # the hq worker's layout: cache/cmux-tui-target/src-<hash> is the CARGO_TARGET_DIR, with .rustc_info.json and

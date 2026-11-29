@@ -1452,6 +1452,9 @@ CMUX_NEXT_DRAIN_HOOK_SHA256 = frozenset({
     "12a23a2c7b759de8cffbe936891abf1fb5bc4b0e0d049b61dbb6ee421ae436b6",
     "bf361c5ef5b951037ba6ae3fd95d4e761b038aadf0f095b303600e7bb9221f04",
     "069922c2080aef99e2471230fe1996eff0af2b2abf80181eb39ba23b73756de4",
+    "488278e77d478392abdd187401e31d174178e9357cc2f1512c9ce72890a0ecf4",
+    "6d34fa432eb27903b1ab8063528fbc9f97d97bec5862e29bff30ac354cfbc656",
+    "2f14ba574414be1148b0f0f3bd04cab787cda5afd902f540aafd5f94fe6c4b82",
 })
 CMUX_NEXT_CI_PRESERVED_NAMES = frozenset({
     "SourcePackages", "ModuleCache.noindex", "SDKStatCaches.noindex",
@@ -1541,7 +1544,8 @@ def fleet_families(ci: Path | None = None) -> list[Family]:
                            platform="macos"))
     if fams:  # root 1's store is the mini's, and the only one that holds SwiftPM scratch (cmux mini_store)
         fams.append(spm_scratch_family(fleet_stores(ci)[0]))
-    for seed_root, fid in ((CMUX_SEED_ROOT, SEED_ROOT_FAMILY), (CMUX_SECOND_SEED_ROOT, SECOND_SEED_ROOT_FAMILY)):
+    for seed_root, fid in ((CMUX_SEED_ROOT, SEED_ROOT_FAMILY), (CMUX_SECOND_SEED_ROOT, SECOND_SEED_ROOT_FAMILY),
+                           (CMUX_THIRD_SEED_ROOT, THIRD_SEED_ROOT_FAMILY)):
         packages = seed_root / "cmux/Packages"
         if (packages.is_dir() and not seed_root.is_symlink()  # a fast-tier job used the seed root here
                 and (seed_root / SEED_ROOT_MARKER).is_file()):
@@ -1824,7 +1828,12 @@ SEED_ROOT_FAMILY = "cmux-fast-tier-seed-root"
 # timeouts in 6 h (2026-11-23) had the one root held. Its own id, so apply's family-by-id map keeps each root's lock.
 CMUX_SECOND_SEED_ROOT = Path("/Users/runner/_work/cmux-2")
 SECOND_SEED_ROOT_FAMILY = "cmux-fast-tier-seed-root-2"
-SEED_ROOT_FAMILIES = (SEED_ROOT_FAMILY, SECOND_SEED_ROOT_FAMILY)
+# The third seed root (cmux owned_spm_scratch.THIRD_SEED_WORKSPACE), taken while the first two are held, only on a
+# mini whose provisioning marked it (hq build-fleet/mini-fleet.json seedRoots: ultra2). ultra2 refused 118 fast-tier
+# jobs in 7 d to 2026-11-29 with every seed root held (ci-dash jobs.csv). Its own family, under the same bound.
+CMUX_THIRD_SEED_ROOT = Path("/Users/runner/_work/cmux-3")
+THIRD_SEED_ROOT_FAMILY = "cmux-fast-tier-seed-root-3"
+SEED_ROOT_FAMILIES = (SEED_ROOT_FAMILY, SECOND_SEED_ROOT_FAMILY, THIRD_SEED_ROOT_FAMILY)
 SEED_ROOT_LOCK = ".cmux-seed-root.lock"  # owned_spm_scratch.SEED_LOCK
 # owned_spm_scratch.SEED_MARKER: provisioning marks the seed root. The nightly-next builder's runner also works in
 # /Users/runner/_work/cmux/cmux; without the marker those builds are its runner checkout's, not this family's.
@@ -2144,8 +2153,11 @@ def media_tour_stray(fam: Family, path: Path) -> bool:
 
 def item_window(fam: Family, path: Path, idle_hours: float, archived: frozenset[str] = frozenset()) -> float:
     """The idle window for one candidate: none for a build cache on a fleet mini (build_cache_unwindowed), else
-    family_item_window's."""
-    if build_cache_unwindowed(fam, path):
+    family_item_window's. A Cargo target in the live hq worker's cache on a fleet-mini pressure pass
+    (worker_build_output) is a build cache too: before this its family's 1 h window held
+    cmux-tui-target (4-14 GiB, idle 0.1-0.8 h) on cmux19-22 at 7-26 GiB free, under the 50 GiB a lent build needs,
+    while the ci_mini_reclaim pressure pass freed 0 bytes every five minutes (2026-11-29)."""
+    if build_cache_unwindowed(fam, path) or (BUILD_CACHES_UNWINDOWED and worker_build_output(fam, path)):
         return 0.0
     return family_item_window(fam, path, idle_hours, archived)
 
@@ -2890,7 +2902,9 @@ def item_due(fam: "Family", idle_hours: float, window: float) -> tuple[bool, int
     jobs = jobs_since_use(fam, idle_hours)
     if fam.id in BUILD_STATE_FAMILY_IDS:  # stale only by hours untouched: a busy host's job count never shortens it
         return idle_hours >= window, None
-    if window <= 0 and build_cache_unwindowed(fam):
+    if window <= 0 and (build_cache_unwindowed(fam)
+                        or (BUILD_CACHES_UNWINDOWED and PRESSURE_WORKER_BUILD_OUTPUT
+                            and fam.id in WORKER_CACHE_FAMILY_IDS)):
         return True, jobs
     if ACTIVITY_MODE == "pressure" and fam.id in FLEET_FAMILY_IDS:
         # Pressure spends disposable hot state until the free target, even on a quiet host.

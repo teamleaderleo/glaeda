@@ -327,7 +327,7 @@ runner_thaw() {  # DIR
 }
 
 runner_hold() {  # WAIT_SECONDS
-  local r dir plist label domain deadline disabled
+  local r dir plist label domain deadline disabled stop_deadline
   mkdir -p "$(held_dir)"
   for r in "$HOME"/actions-runner*/.runner; do
     [ -f "$r" ] || continue
@@ -358,7 +358,14 @@ runner_hold() {  # WAIT_SECONDS
     case "$plist" in
       /Library/LaunchDaemons/*) say "held $label; the headless listener gate remains active"; continue ;;
     esac
-    ! runner_launchctl "$plist" print "$domain/$label" >/dev/null 2>&1 || refuse "could not stop $label"
+    # bootout returns before launchd has removed a job that is still exiting: give it a bounded 30 s to go.
+    # 2026-11-29 cmux12s: the print right after found cmux-runner.1 still loaded, repair refused "could not stop",
+    # and a minute later the job was gone.
+    stop_deadline=$(( $(date +%s) + 30 ))
+    while runner_launchctl "$plist" print "$domain/$label" >/dev/null 2>&1; do
+      [ "$(date +%s)" -lt "$stop_deadline" ] || refuse "could not stop $label"
+      sleep 1
+    done
     say "stopped $label; it starts again once the node is eligible"
   done
 }
