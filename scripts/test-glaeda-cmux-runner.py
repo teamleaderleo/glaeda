@@ -25510,7 +25510,19 @@ class MirrorKickTest(unittest.TestCase):
         self.assertIn("last pass fetch-failed", note)
         self.assertIn("via github", note)
         self.assertIn("Failed to connect to the proxy", note)
+        # the GitHub fallback's own error shows too, not only the proxy's
+        self.assertIn("github error: try 3: exit 128: The requested URL returned error: 403", note)
+        self.assertIn("proxy error: try 1", note)
         self.assertIn("started a mirror pass now", note)
+
+    def test_the_kick_tool_is_the_launchagent_install_before_the_staged_copy(self) -> None:
+        home = self.dir / "home"
+        installed = home / ".local/bin/glaeda-git-mirror"
+        self.assertNotEqual(hook.mirror_kick_tool({}, home), installed)  # absent: the staged copy's path
+        installed.parent.mkdir(parents=True)
+        installed.write_text("")
+        self.assertEqual(hook.mirror_kick_tool({}, home), installed)
+        self.assertEqual(hook.mirror_kick_tool({hook.MIRROR_KICK_ENV: "/x/y"}, home), Path("/x/y"))
 
     def test_no_kick_when_the_mirror_has_it_or_the_job_is_not_a_kept_branch_push(self) -> None:
         for sha, ref, event in ((self.main_sha, "refs/heads/nightly-next", "push"),

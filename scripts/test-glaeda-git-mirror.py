@@ -848,6 +848,36 @@ class Proxy(unittest.TestCase):
                                     "https://github.com/manaflow-ai/cmux.git"])
             self.assertIn("Failed to connect", result["proxy_errors"][0])
 
+    def test_an_unreachable_proxy_is_skipped_without_a_git_try(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            mirror = Path(temp)
+            (mirror / "objects/pack").mkdir(parents=True)
+            urls = []
+
+            def runner(command, timeout):
+                urls.append(command[command.index("--prune") + 1])
+                return 0, ""
+            result = gm.fetch_via_proxy(mirror, "https://github.com/manaflow-ai/cmux.git",
+                                        proxy="http://c:1/v1/git/manaflow-ai/cmux.git", runner=runner,
+                                        probe=lambda proxy: "proxy unreachable: no TCP connect", sleep=lambda _: None)
+            self.assertEqual((result["ok"], result["via"]), (True, "github"))
+            self.assertEqual(urls, ["https://github.com/manaflow-ai/cmux.git"])
+            self.assertIn("proxy unreachable", result["proxy_errors"][0])
+
+    def test_proxy_unreachable_answers_in_its_bound(self) -> None:
+        import socket as sk
+        server = sk.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        try:
+            self.assertIsNone(gm.proxy_unreachable(f"http://127.0.0.1:{port}/v1/git/x.git", timeout=2))
+        finally:
+            server.close()
+        started = time.monotonic()
+        self.assertIn("proxy unreachable", gm.proxy_unreachable(f"http://127.0.0.1:{port}", timeout=2))
+        self.assertLess(time.monotonic() - started, 3)
+
     def test_a_fresh_mirror_holds_the_github_fallback(self) -> None:
         """A failed proxy fetch on a mirror fetched under PROXY_HOLD_S ago asks GitHub nothing: the next pass asks the
         proxy again. A mirror past it, or one whose age is unknown, still falls back."""
