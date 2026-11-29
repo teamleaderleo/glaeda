@@ -1219,11 +1219,25 @@ class IosSimulatorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             for bad in ({"runtimes": ["26.5"]}, {"runtimes": ["23F77"], "devices": ["iPhone|x"]},
                         {"exclusive": True}, {"runtimes": ["23F77"], "extra": 1},
-                        {"runtimes": ["23F77"], "allowed": ["27.0"]}, {"runtimes": ["23F77"], "allowed": "24A5390f"}):
+                        {"runtimes": ["23F77"], "allowed": ["27.0"]}, {"runtimes": ["23F77"], "allowed": "24A5390f"},
+                        {"runtimes": ["23F77"], "images": ["23F77"]}):
                 data = json.loads(EXAMPLE.read_text())
                 data["defaults"]["ios_simulator"] = bad
                 with self.assertRaises(mf.Failure, msg=bad):
                     mf.load_manifest(write_manifest(tmp, data))
+
+    def test_hq_onboard_minis_images_table_loads(self) -> None:
+        """cmuxterm-hq#38031 added defaults.ios_simulator.images (master runtime dmgs, read by onboard-minis);
+        glaeda-mini-fleet refused the whole manifest over it on 2026-11-28."""
+        with tempfile.TemporaryDirectory() as tmp:
+            data = json.loads(EXAMPLE.read_text())
+            data["defaults"]["ios_simulator"] = {
+                "runtimes": ["23F77"], "exclusive": True, "devices": ["iPhone 17 Pro Max"],
+                "images": {"_note": "master copies", "23F77": {"version": "26.5", "host": "cmux-lawrence",
+                                                               "path": "/Volumes/x/23F77.dmg", "sha256": "a" * 64,
+                                                               "bytes": 8494282293}}}
+            manifest = mf.load_manifest(write_manifest(tmp, data))
+            self.assertIn("images", manifest["defaults"]["ios_simulator"])
 
     def test_probe_emits_runtimes_and_devices(self) -> None:
         text = mf.PROBE.read_text()
