@@ -38757,8 +38757,9 @@ class LandTest(Base):
                          ("waiting", 2), e.get("stop"))
 
     def test_a_retryable_update_branch_refusal_still_backs_off_and_stops_at_the_streak(self):
-        # Unchanged by the conflict stop: a refusal GitHub can answer differently next time keeps its backoff and its
-        # LAND_STEP_STOP-th-refusal stop ("Base branch was modified" clears when the base settles).
+        # Unchanged by the conflict stop: a refusal GitHub can answer differently next time keeps its backoff and a
+        # bounded stop. "Base branch was modified" clears when the base settles: it is transient (LAND_STEP_TRANSIENT's
+        # comment), so it backs off on stepTransient and stops update_branch_transient at LAND_RETRY_STREAK_STOP.
         said = "gh: GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest) (HTTP 405)"
         self.assertIsNone(gg.LAND_STEP_CONFLICT.search(said))
         self.pr(LA)
@@ -38768,11 +38769,12 @@ class LandTest(Base):
         answer = lambda: refusal("stale_green", LA, {"kind": "update_branch", "expected_head_sha": LA})  # noqa: E731
         self.w.answers.append(answer())
         e = self.tick()
-        self.assertEqual((e["state"], e["stepFail"]["count"], e["stepFail"]["kind"]),
+        self.assertEqual((e["state"], e["stepTransient"]["count"], e["stepTransient"]["kind"]),
                          ("waiting", 1, "update_branch"), e.get("stop"))
+        self.assertNotIn("stepFail", e)
         e = self.run_hour(answer, seconds=4 * 3600)
-        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "update_branch_refused"), e.get("stop"))
-        self.assertEqual(e["stepFail"]["count"], gg.LAND_STEP_STOP)
+        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "update_branch_transient"), e.get("stop"))
+        self.assertEqual(e["stepTransient"]["count"], gg.LAND_RETRY_STREAK_STOP)
 
     def test_a_requester_on_another_host_is_not_named_to_the_broker(self):
         # The broker takes only a session on the calling VM; with none named it tells the VM's lane.
