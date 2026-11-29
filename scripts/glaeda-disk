@@ -1430,6 +1430,8 @@ CMUX_NEXT_DRAIN_HOOK_SHA256 = frozenset({
     "acd2bd5a2d49b0e4850f3eaa1ba59fad0317be655e741e848b0422fcbfd9c90c",
     "1649c8911fa4f44f99b4c2a722005413a8ad0553adca4607ff2f0997e2169351",
     "bfd91a1f5e31dbe42411344e5232b8b7ad941fb49e452a5b7844a113ecc8b8ae",
+    "db9d21092e6057d114cc1f9296bb051628576b2d25d117869448c0aa632f8829",
+    "aa904ea303b749730c8914ff4e83f0ff284ea67f89c02a90e517f3c869cd80fd",
 })
 CMUX_NEXT_CI_PRESERVED_NAMES = frozenset({
     "SourcePackages", "ModuleCache.noindex", "SDKStatCaches.noindex",
@@ -11705,6 +11707,40 @@ def _gone_record_is_empty(gitdir: Path, tree: Path) -> bool:
     return False
 
 
+def _orphaned_inside(dotgit: Path, inside: str) -> bool:
+    """A .git file whose gitdir is missing and named a path inside the item (inside: its real path plus /)."""
+    if not dotgit.is_file():
+        return False
+    try:
+        text = dotgit.read_text(errors="replace").strip()
+    except OSError:
+        return False
+    if not text.startswith("gitdir:"):
+        return False
+    named = text.split(":", 1)[1].strip()
+    if not os.path.isabs(named):
+        named = os.path.join(os.fspath(dotgit.parent), named)
+    named = moved_git_path(os.path.normpath(named))
+    if os.path.lexists(named):
+        return False
+    return (os.path.realpath(named) + "/").startswith(inside)  # moved_git_path: at the renamed-aside path
+
+
+def _checkouts_below(root: Path) -> list[Path] | None:
+    """Every checkout below root's own directories (root holds a .git, so checkouts(root) stops at it)."""
+    found: list[Path] = []
+    try:
+        with os.scandir(root) as it:
+            subdirs = [Path(e.path) for e in it if e.name != ".git" and e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return None
+    for d in subdirs:
+        if (inner := checkouts(d, NESTED_DEPTH, NESTED_BUDGET, strict=True)) is None:
+            return None
+        found += inner
+    return found
+
+
 def mirror_repos(path: Path, external: dict[str, tuple[Path, list[str]]] | None = None
                  ) -> tuple[str, dict[str, Path], list[Path]]:
     """Every repository a mirror item takes along, found as _nested_loss finds them (checkouts, bare
@@ -11733,6 +11769,16 @@ def mirror_repos(path: Path, external: dict[str, tuple[Path, list[str]]] | None 
             continue
         if dotgit.is_symlink():
             return f"{where}: .git is a symlink", {}, []
+        if _orphaned_inside(dotgit, inside):
+            # Its .git file names a git dir inside this item that is gone: the item's own repository was deleted,
+            # and git holds nothing of this tree any more, so it is plain files. A real checkout below it is still
+            # judged. cmux21 kept /Users/Shared/cmux-build-fleet/cache/hot-verify (2.8 GiB) as blocked:bundle-failed
+            # on every pass: daemon-src's .git named hot-verify/cmux/.git/worktrees/daemon-src, and hot-verify/cmux
+            # was gone, so `git status` there failed (2026-11-29).
+            if (inner := _checkouts_below(root)) is None:
+                return f"{where}: too deep or large to find every checkout below its orphaned worktree", {}, []
+            queue += inner
+            continue
         trees.append(root)  # its uncommitted work is archive_mirror's (archive_work_tree)
         if (inner := _ignored_checkouts(root)) is None:
             return f"{where}: too deep or large to find every checkout in its ignored files", {}, []
