@@ -3725,9 +3725,17 @@ HQ_DISPATCH_REPO = "manaflow-ai/cmuxterm-hq"
 HQ_DISPATCH_REF = "refs/heads/main"
 # The two probes take no inputs, and their dispatch on main routes here (runs-on: fleet_route_lan / hq-fleet-route when
 # vars.HQ_OWNED_DISPATCH is 'live'); left out, every dispatch was refused at setup (hq run 45270411254, 2026-11-23).
+# 2026-11-29: freestyle-loop.yml's `again` job (cmuxterm-hq#39728) dispatches the next loop at once after a failed one;
+# left out, that dispatch was refused at setup (hq run 46235855696, 06:58Z), so Freestyle had no runner maker until the
+# next cron and the freestyle_linux runner canary went unstarted (goal linux-pool-canary). The others below also route
+# here on a main dispatch (their runs-on reads vars.HQ_OWNED_DISPATCH) and take no input that names code to run: no
+# inputs, or freestyle-pool.yml's target count and dry_run. app-chat-fault-production.yml stays out: its app_url input
+# names a build to run.
 HQ_DISPATCH_WORKFLOWS = ("fleet-reconciler-*", "fleet-selfheal.yml", "freestyle-runners.yml", "next-dogfood.yml",
                          "synthetic-probes.yml", "synthetic-probes-environments-production.yml",
-                         "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml")
+                         "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml",
+                         "freestyle-loop.yml", "freestyle-pool.yml", "freestyle-template-store.yml",
+                         "cloud-click-canary.yml", "ios-cold-launch-probe.yml", "ios-read-first-probe.yml")
 
 
 def hq_dispatch_workflow(workflow_path: str) -> bool:
@@ -6834,6 +6842,10 @@ if [ "$sub" = submodule ]; then
   # whose pin the mirror pass holds is cloned from file://<its mirror> (-c reaches git's own submodule clone and
   # fetch, which never run this shim); a pin it lacks goes to github.com and is counted.
   case " $* " in *" update "*) ;; *) exec "$real" "${orig[@]}" ;; esac
+  # `update --no-fetch` (or https forbidden, as scripts/ci/nightly-source's local-only first try) can reach no network:
+  # git, not the shim, answers it, so a pin it lacks is the caller's miss, never a counted github.com fetch (cmux run
+  # 46231823568 nightly-next-one: one such try counted 1 while every byte came from the mirror).
+  case " ${orig[*]} " in *" --no-fetch "*|*" -N "*|*" protocol.https.allow=never "*) exec "$real" "${orig[@]}" ;; esac
   top=$("$real" "${globals[@]}" rev-parse --show-toplevel 2>/dev/null) || exec "$real" "${orig[@]}"
   gd=$("$real" "${globals[@]}" rev-parse --absolute-git-dir 2>/dev/null) || exec "$real" "${orig[@]}"
   targets=(); dd=; skip=; seen=
