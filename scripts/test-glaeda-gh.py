@@ -4858,6 +4858,21 @@ class BalanceTest(Base):
         self.assertEqual(data["checkState"], "PENDING")
         self.assertIsNone(gg.verdict("pr", data))
 
+    def test_a_head_past_the_default_rest_pages_reads_incomplete_never_green(self) -> None:
+        """manaflow-ai/cmux heads carry 700 to 1400 check runs, past REST_CHECK_PAGES (5) pages of 100. At the default
+        pages, with every check read green, the REST read gives no verdict (incomplete), never green."""
+        self.assertLess(gg.REST_CHECK_PAGES * 100, 700)
+        checks = [workflow_check(f"job-{i}", 5) for i in range(700)]
+        self.gh.prs[("o", "r", 3)] = pr_node(3, checks=checks)
+        self.budgets(rest=(4000, 1800), graphql=(300, 3000))
+        gg.register("pr:o/r#3")
+        self.daemon.tick(NOW)
+        data = gg.read_cache("pr:o/r#3")["data"]
+        self.assertLess(len(data["checks"]), 700)
+        self.assertTrue(data["checksTruncated"])
+        self.assertEqual(data["checkState"], "PENDING")
+        self.assertIsNone(gg.verdict("pr", data))
+
     def test_status_pr_follows_graphql_rollup_pages_for_required_checks(self) -> None:
         """The cached PR read must not strand a required check after GraphQL's first 100 contexts."""
         checks = [workflow_check(f"job-{i}", 5) for i in range(150)]
