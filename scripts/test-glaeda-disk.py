@@ -11679,6 +11679,14 @@ class LinuxLayoutTest(unittest.TestCase):
         self.assertEqual(out.split(), [blob, "missing"])  # the readers here count it as not held locally
         self.assertEqual(sorted(p.name for p in (clone / ".git/objects/pack").iterdir()), packs)  # nothing written
 
+    def test_PROBE_orphan_worktree(self) -> None:
+        unit, clone, env = self.mirror_unit()
+        self.git(clone, "worktree", "add", "-q", str(unit / "daemon-src"), env=env)
+        shutil.rmtree(clone)
+        print("\nDOTGIT", (unit / "daemon-src/.git").read_text())
+        rec, err = self.apply_mirror(unit)
+        print("REC", rec.get("outcome"), rec.get("reasons"), "ERR", err[-400:])
+
     def test_a_mirror_with_nothing_unpushed_goes_without_a_bundle(self) -> None:
         unit, _, _ = self.mirror_unit()
         rec, _ = self.apply_mirror(unit)
