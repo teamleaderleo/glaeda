@@ -11432,6 +11432,14 @@ class LinuxLayoutTest(unittest.TestCase):
         gd.remember_bundle_failure(path, mtime, "unreadable refs", 5)
         self.assertIsNotNone(gd.recent_bundle_failure(path, mtime, now=time.time() + 3700))
 
+    def test_a_bundle_whose_pack_objects_died_is_retried_after_an_hour(self) -> None:
+        """cmux21, 2026-11-28: "error: pack-objects died" (a kill or a full disk mid-write, not the tree) held a 3.0 GiB
+        tree 12 h while the host sat under its gui runner's listen floor; the same bundle passed by hand later."""
+        path, mtime = os.fspath(self.home / "tree"), 100.0
+        gd.remember_bundle_failure(path, mtime, f"git bundle create failed for {path}/.git: error: pack-objects died", 5)
+        self.assertIsNotNone(gd.recent_bundle_failure(path, mtime, now=time.time() + 1800))
+        self.assertIsNone(gd.recent_bundle_failure(path, mtime, now=time.time() + 3700))
+
     def test_a_remembered_failure_is_retried_by_a_new_glaeda_disk_or_once_free_space_has_grown(self) -> None:
         """cmux17, 2026-11-21: ~/m2l-viewer's bundle failed "no room" at 5.1G free and stayed kept at 16G free, and the
         hot-verify mirror stayed kept on a judgement #2277 had fixed: 9.8G reclaimable, 0 reclaimed every pass."""
