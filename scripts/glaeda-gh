@@ -19002,6 +19002,11 @@ LAND_UNRELATED_KEEP = 20  # (head, run) reruns an entry remembers
 LAND_UNEXCUSED_KINDS = (
     ("infra", re.compile(r"^is infra, not a verdict|^: the test process crashed \(signal 15\)")),
     ("setup_refused", re.compile(r"was refused at setup")),
+    # The base's newest verdict, a pass, is older than the PR's merge-base: a stale base read, re-checked later
+    # (base_red_excuse.py's "has no BASE verdict at or after this PR's merge-base yet" and ws-check's base_stale).
+    ("base_behind", re.compile(r"^has no \S+ verdict at or after this PR's merge-base"
+                               r"|^(?:(?:test|step) '[^'\n]*'(?: \(no test names\))?: )?the newest \S+ verdict, "
+                               r"a pass at \S+, is before the merge-base")),
     ("unmapped_step", re.compile(r"does not map one to one|names no failing test|more failed tests than it names"
                                  r"|no verdict line|names no step that reports|no test names")),
     ("no_base_red", re.compile(r"^is not red on |^:? ?no \S+ run of its work|^is green on |not red on "

@@ -34456,6 +34456,24 @@ class LandTest(Base):
         many = "; ".join(f"not excused: 'j{i}': no main run of its workflow has a verdict" for i in range(11))
         self.assertEqual(gg.land_unexcused_fields({"reason": many})["unexcusedMore"], 11 - gg.LAND_UNEXCUSED_MAX)
 
+    def test_an_unexcused_check_whose_base_verdict_is_older_than_the_merge_base_is_base_behind(self):
+        # 2026-11-29 05:17Z, a cmux PR's 'CI fast guards' was refused on a base pass older than its merge-base (a stale
+        # base read, re-checked later) and logged kind "other". base_red_excuse.py's wording, and ws-check's
+        # base_stale lines (one per test, and a step with no test names), are base_behind.
+        why = ("land-judge: refused: base_red_excuse.py exit 1: not excused: 'CI fast guards' has no main verdict at "
+               "or after this PR's merge-base yet: the newest, a pass in run 46224902168, tested c489de87018b, which "
+               "is behind the merge-base 1d0029e1dca; re-check once a main run at or after the merge-base has a "
+               "verdict for it\nnot excused 'ws-check' test 'pytest :: test_a': the newest main verdict, a pass at "
+               "0123456789ab, is before the merge-base 1d0029e1dca0; re-check once a main commit at or after it has "
+               "a ws-check verdict\nnot excused 'ws-step' step 'lint' (no test names): the newest main verdict, a "
+               "pass at 0123456789ab, is before the merge-base 1d0029e1dca0; re-check later\n"
+               "not excused: 'tests' is not red on main run 45841773842 (success)")
+        rows, more = gg.land_unexcused(why)
+        self.assertEqual([(r["name"], r["kind"]) for r in rows],
+                         [("CI fast guards", "base_behind"), ("ws-check", "base_behind"), ("ws-step", "base_behind"),
+                          ("tests", "no_base_red")], rows)
+        self.assertEqual(more, 0)
+
     def test_a_judgment_logs_the_wait_it_ended(self):
         # "woke" alone did not say which wait's timer ran (queue host, 2026-11-22: 42 checks_running rows why=woke).
         self.pr(LA)
