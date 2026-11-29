@@ -18876,6 +18876,13 @@ LAND_FORWARD_QUIET = LAND_DUE_LATE
 # One value, set once: it was set here to 300.0 and again below to 900.0, so 900.0 ruled both uses and this line's
 # 300 was never in force.
 LAND_FORWARD_READ_WAIT = 900.0
+# LAND_FORWARD_LAST_HOLD: a no-verdict fyi sent once the far host's hold lapses names that host's last answer and its
+# age (forward_last_hold), so the requester reads why the row sat. 24 h to 2026-11-29 03:00Z on fs-agent-lane-10: 28
+# forward_quiet events on 24 PRs (median 1630 s); 17 had a forward_quiet_held on record first (8 checks_running, 2
+# cancelled_rerun, 1 red_not_excused with the merge train boarded). manaflow-ai/cmux#66085: cmux-cp-1 held it
+# red_not_excused at 2225 s on a red its base also had, then stopped answering, and the fyi at 3605 s said only "no
+# verdict has come back". Detector: test-glaeda-gh.py
+# test_a_no_verdict_fyi_after_a_lapsed_hold_names_the_far_hosts_last_answer.
 LAND_FORWARD_READS = 8  # one-off reads a pass asks for these rows at most (a deploy over 73 old forwards: 10 passes)
 # A cached read that never lands was the end of it: forward_quiet read=False told=False, and the row sat until the
 # give-up. 2026-11-27, two lands: manaflow-ai/cmux#60557 (53 min) and one in a private repo (~45 min) ended
@@ -22130,6 +22137,15 @@ class LandQueue:
         return held > 0 and held >= self.forwarded_since(e) and not self.forward_over(e) \
             and self.now - held <= 2 * LAND_FORWARD_ASK_EVERY + LAND_FORWARD_LOOK_EVERY
 
+    def forward_last_hold(self, e: dict, since: float, to: str) -> str:
+        """Under the lock. ", its last answer (N min ago): held at HOST: CODE (...)" when the far host answered forwarded
+        E held open since its newest hand-off and has stopped answering (LAND_FORWARD_LAST_HOLD), else ""."""
+        held = e.get("forwardHeld") if isinstance(e.get("forwardHeld"), dict) else {}
+        at = float(held.get("at") or 0)
+        if not held or at < since:
+            return ""
+        return f", its last answer ({round((self.now - at) / 60)} min ago): {land_far_hold_words(held, to)}"
+
     def forward_pin(self, e: dict) -> str:
         """The head E was handed off at (its pin), lowercased."""
         return str((e.get("handedOff") or {}).get("head") or e.get("pinSha") or e.get("head") or "").lower()
@@ -22345,7 +22361,8 @@ class LandQueue:
                     f"come back: {why}: {nxt}")
         else:
             text = (f"glaeda land: {self.url(e)} was handed to {to} {mins} min ago"
-                    + (f" at {head[:12]}" if head else "") + f" and no verdict has come back ({seen}); "
+                    + (f" at {head[:12]}" if head else "") + f" and no verdict has come back ({seen})"
+                    + self.forward_last_hold(e, since, to) + "; "
                     f"`glaeda-gh land status` on {to} says where it is, or queue it again: {nxt}")
         self.notify(e, e.get("requester") or "", text,
                     cls=LAND_FORWARD_FYI_CLASS)  # an inbox fyi, never a blocker (notice-flood.md rule 1)
