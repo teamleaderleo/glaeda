@@ -16241,6 +16241,79 @@ class GateTest(unittest.TestCase):
             self.assertEqual(gate.host_claim(), held, "a hold that lasts does stop it")
         fcntl.flock(fd, fcntl.LOCK_UN)
 
+    def test_the_signing_listener_stays_up_through_a_catch_up_slot_that_yields_to_signing(self) -> None:
+        """SIGNING_PREEMPTS_THE_SLOT, replaying cmux15's gate log of 2026-11-29: "02:57:40Z stopping the idle
+        listener: a fleet build holds the host lock", again 03:06:48Z, then "03:17:22Z the host is free", while the
+        catch-up fill's slot (hq#16890) held host.lock with no .yield for its SLOT_MAX_HOLD and NOW read
+        "glaeda-trusted-next-signing 1 of 2". A slot that writes .yield-signing leaves the signer listening past
+        SIGNER_LOCK_SETTLE_S (its job preempts the slot); an ordinary runner still stops, and with no marker, or a
+        stale one, the signer stands down as before."""
+        script = self.runner / hook.RUNNER_HOOK_SCRIPT
+        script.parent.mkdir(parents=True, exist_ok=True)
+        base = "#!/bin/bash\nexec /usr/bin/python3 /hook job-started --allowed-repo manaflow-ai/cmux --capacity-units 30"
+        capacity = self.units(0)
+        held = "a fleet build holds the host lock"
+        self.addCleanup(hook._gate_yield_verdict.clear)
+        self.hold(fcntl.LOCK_EX)  # this process is the slot: it holds the lock and names itself in the marker
+        marker = self.tmp / ("host.lock" + hook.SIGNING_YIELD_SUFFIX)
+        marker.write_text(f"{os.getpid()}\n")
+        script.write_text(base + " --instance 0\n")
+        self.assertEqual(self.full_gate(capacity).host_claim(), held, "an ordinary runner stops at once")
+        self.assertEqual(self.held(), held, ".yield-signing is not .yield: seed jobs still wait")
+        script.write_text(base + " --instance 0 --trusted-next-signing\n")
+        gate = self.full_gate(capacity)
+        clock = [1000.0]
+        with mock.patch.object(hook.time, "monotonic", side_effect=lambda: clock[0]):
+            for step in (0.0, hook.SIGNER_LOCK_SETTLE_S, 600.0, 1200.0):  # the whole 20-min slot
+                clock[0] = 1000.0 + step
+                self.assertIsNone(gate.host_claim(), f"{step} s into the slot")
+            marker.write_text("999999\n")  # a stale marker: no such process
+            hook._gate_yield_verdict.clear()
+            clock[0] = 3000.0
+            self.assertIsNone(gate.host_claim(), "the settle clock starts again")
+            clock[0] = 3000.0 + hook.SIGNER_LOCK_SETTLE_S
+            self.assertEqual(gate.host_claim(), held, "before: the slot keeps the signer off")
+
+    def test_the_signing_gate_does_not_yield_to_a_slot_that_yields_to_signing(self) -> None:
+        """The slot registers in host.lock.waiters; the signing gate leaves it out of blocking_waiters, as its job
+        preempts it. Every other gate still yields to it."""
+        script = self.runner / hook.RUNNER_HOOK_SCRIPT
+        script.parent.mkdir(parents=True, exist_ok=True)
+        base = "#!/bin/bash\nexec /usr/bin/python3 /hook job-started --allowed-repo manaflow-ai/cmux --capacity-units 30"
+        capacity = self.units(0)
+        with mock.patch.object(hook, "host_waiters", return_value={4242}), \
+                mock.patch.object(hook, "yielding_family",
+                                  side_effect=lambda lock, suffix=hook.YIELD_SUFFIX:
+                                  {4242} if suffix == hook.SIGNING_YIELD_SUFFIX else set()):
+            script.write_text(base + " --instance 0\n")
+            self.assertEqual(self.full_gate(capacity).blocking_waiters(), {4242})
+            script.write_text(base + " --instance 0 --trusted-next-signing\n")
+            self.assertEqual(self.full_gate(capacity).blocking_waiters(), set())
+
+    def test_only_a_signing_job_preempts_a_slot_that_yields_to_signing(self) -> None:
+        """SIGNING_PREEMPTS_THE_SLOT: preempt_yielding SIGTERMs a holder named in .yield-signing only for a signing
+        job; any other job leaves it alone, as before."""
+        holder = subprocess.Popen([sys.executable, "-c",
+                                   "import fcntl,os,signal,sys,time\n"
+                                   f"fd=os.open({os.fspath(self.lock)!r},os.O_RDWR)\n"
+                                   "fcntl.flock(fd,fcntl.LOCK_EX)\n"
+                                   "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+                                   "print('held',flush=True)\ntime.sleep(60)\n"],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.addCleanup(hook._gate_yield_verdict.clear)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        Path(os.fspath(self.lock) + hook.SIGNING_YIELD_SUFFIX).write_text(f"{holder.pid}\n")
+        self.assertIsNone(hook.preempt_yielding(os.fspath(self.lock), "cli-product-tests", set()))
+        self.assertIsNone(holder.poll())
+        self.assertEqual(hook.preempt_yielding(os.fspath(self.lock), "sign", set(), signing=True),
+                         f"preempted the yielding fleet build (pid {holder.pid})")
+        self.assertEqual(holder.wait(timeout=10), 0)
+        note = json.loads(Path(os.fspath(self.lock) + hook.PREEMPTED_SUFFIX).read_text())
+        self.assertEqual((note["by"], note["pid"]), ("sign", holder.pid))
+
     def test_runner_scope_reads_the_sim_runner_flag(self) -> None:
         scope = hook.runner_scope(self.sim_gate(self.units(0)).runner_dir)
         self.assertTrue(scope.sim)
