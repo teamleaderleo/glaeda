@@ -4858,6 +4858,34 @@ class BalanceTest(Base):
         self.assertEqual(data["checkState"], "PENDING")
         self.assertIsNone(gg.verdict("pr", data))
 
+    def test_a_cancel_whose_newer_run_is_past_the_rest_pages_is_superseded(self) -> None:
+        """manaflow-ai/cmux#65652 at 209ff05d (CANCELS_BY_NAME): the concurrency group's cancel sat on the page read and
+        the newer green run of its workflow past it, so a truncated REST read failed the head on a cancel. A shown cancel
+        is read by name: its newer run supersedes it, and the head reads pending (truncated), never failed."""
+        cancelled = {**workflow_check("check", 10, workflow="Lint", conclusion="CANCELLED"), "databaseId": 1}
+        checks = ([cancelled] + [workflow_check(f"job-{i}", 5) for i in range(149)]
+                  + [{**workflow_check("check", 11, workflow="Lint"), "databaseId": 10_000}])
+        self.gh.prs[("o", "r", 3)] = pr_node(3, checks=checks)
+        self.budgets(rest=(4000, 1800), graphql=(300, 3000))
+        gg.register("pr:o/r#3")
+        with mock.patch.object(gg, "REST_CHECK_PAGES", 1):
+            self.daemon.tick(NOW)
+        data = gg.read_cache("pr:o/r#3")["data"]
+        self.assertEqual(self.gh.named_calls, ["check"])
+        self.assertTrue(data["checksTruncated"])
+        shown = {c["name"]: c["conclusion"] for c in data["checks"]}
+        self.assertEqual(shown["check"], "SUCCESS")
+        self.assertIn("check", [c["name"] for c in data["superseded"]])
+        self.assertEqual(gg.classify(data)["failed"], [])
+        self.assertIsNone(gg.verdict("pr", data))
+        # a real failure on the page read still fails the head: only a cancel or stale run is read by name
+        checks[1] = workflow_check("job-0", 5, conclusion="FAILURE")
+        self.gh.named_calls.clear()
+        with mock.patch.object(gg, "REST_CHECK_PAGES", 1):
+            self.daemon.tick(NOW + gg.CYCLE + gg.PR_REST_FULL_EVERY)
+        data = gg.read_cache("pr:o/r#3")["data"]
+        self.assertEqual([c["name"] for c in gg.classify(data)["failed"]], ["job-0"])
+
     def test_status_pr_follows_graphql_rollup_pages_for_required_checks(self) -> None:
         """The cached PR read must not strand a required check after GraphQL's first 100 contexts."""
         checks = [workflow_check(f"job-{i}", 5) for i in range(150)]
