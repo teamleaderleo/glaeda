@@ -12218,6 +12218,22 @@ LISTENER_DONE = ("Skipping message Job.", "Caught exception from acquiring job m
                  # every other dispatcher exit (cancelled before or while the Worker starts, a lost first renew)
                  "JobDispatcher] Stop renew job request for job", "JobDispatcher] Unable to renew job request for job",
                  "Runner execution has finished")
+# ACK_BEFORE_DONE: GitHub hands a queued job to a runner the moment its last job completes, before that job's Worker
+# exits, so the listener acknowledges the next request before it logs the last job's end. cmux27 glaeda-1,
+# 2026-11-28 22:05:56Z (cmux job 141133057128, label cmux-mac): "Acknowledging runner request '3e3531b2-...'", then
+# "Finished process ... exit code 100", "Worker finished for job b2476520-...". A done line naming another job closed
+# the new request, the gate read the listener as idle and stopped it ("Best-effort acknowledge failed"), and every
+# attempt GitHub made met another job end's stop the same way (cmux30 22:07:11Z, cmux25 22:07:41Z): "not acquired by
+# Runner of type self-hosted even after multiple attempts". A done line that names a job ends only that job's span.
+LISTENER_DONE_JOB = re.compile(r"JobDispatcher\] (?:Worker finished for job|finish job request for job|"
+                               r"Stop renew job request for job|Unable to renew job request for job) ([0-9A-Fa-f-]+)")
+# LOST_ACK: the listener's own trace of a request it acknowledged as it was stopped. Logged by the gate once per
+# request, so a stop that still loses a job is named in the gate log, not found minutes later as a cancelled job.
+LISTENER_ACK_FAILED = re.compile(r"Best-effort acknowledge failed for request '([^']+)'")
+# JOB_END_SETTLE: a stop at a job's end waits until the listener has logged that job's end (LISTENER_DONE_JOB), since a
+# request handed at the job's completion is acknowledged before that line (ACK_BEFORE_DONE); a listener that logs no
+# end within this many seconds of the first look is stopped as before.
+GATE_JOB_END_SETTLE_S = float(os.environ.get("GLAEDA_RUNNER_GATE_JOB_END_SETTLE_S") or 10.0)
 
 
 def runner_worker(runner_dir: Path, command: str, program: str = "Worker") -> bool:
@@ -12335,8 +12351,38 @@ def listener_request_at(runner_dir: Path) -> tuple[str | None, float | None]:
                             tzinfo=datetime.timezone.utc).timestamp()
             request = taken.group(1) or taken.group(2)
         elif request is not None and any(done in line for done in LISTENER_DONE):
+            named = LISTENER_DONE_JOB.search(line)
+            if named is not None and named.group(1) != request:
+                continue  # ACK_BEFORE_DONE: the last job's end, logged after the next request's acknowledge
             request, at = None, None
     return request, at
+
+
+def listener_job_ended(runner_dir: Path, request: str) -> bool:
+    """JOB_END_SETTLE: the listener's trace has logged the end of REQUEST's job (a done line naming it, or the
+    listener's own exit). An unreadable or missing diag is True: nothing is left to wait for."""
+    try:
+        text = runner_diag_tail(runner_dir)
+    except OSError:
+        return True
+    if text is None:
+        return True
+    for line in text.splitlines():
+        if "Runner execution has finished" in line:
+            return True
+        named = LISTENER_DONE_JOB.search(line)
+        if named is not None and named.group(1) == request:
+            return True
+    return False
+
+
+def listener_lost_acks(runner_dir: Path) -> list[str]:
+    """LOST_ACK: the requests the newest listener trace acknowledged and then failed to (it was stopped)."""
+    try:
+        text = runner_diag_tail(runner_dir)
+    except OSError:
+        return []
+    return LISTENER_ACK_FAILED.findall(text or "")
 
 
 # POST_JOB_POLL: a listener's job status events (BrokerMessageListener). Busy while its job runs; Online once the job
@@ -12552,6 +12598,8 @@ class Gate:
         self.waiter_seen = waiter_seen_stamp(state_dir)  # the last job-started waiter refusal this gate acted on
         self.worker_noted = False
         self.defer_noted = False  # stop() said once that it kept a listener taking a job
+        self.settle_since: float | None = None  # JOB_END_SETTLE: first look at a job end not yet in the trace
+        self.lost_noted: set[str] = set()  # LOST_ACK requests already logged
         # stuck_acquire(): a request the listener acknowledged and never ran (GATE_ACQUIRE_STUCK_S) is given up, so
         # busy() and stop() no longer keep the listener for it; first_taken is when this gate first saw the request
         # without a Worker (time.monotonic), the bound when its _diag line has no stamp
@@ -14553,8 +14601,18 @@ class Gate:
                     frozen.append(pid)
             if listeners:
                 request, worker = self.taking(), self.worker()
+                if request is not None and request == finished and not worker and not self.terminating \
+                        and not listener_job_ended(self.runner_dir, request):
+                    # JOB_END_SETTLE: the listener has not logged this job's end, and a request handed at the job's
+                    # completion is acknowledged before that line (ACK_BEFORE_DONE): look again once it has
+                    now = time.monotonic()
+                    self.settle_since = self.settle_since if self.settle_since is not None else now
+                    if now - self.settle_since < GATE_JOB_END_SETTLE_S:
+                        self.streak = 0
+                        return False
                 if request is not None and request in (finished, self.lost_request) and not worker:
                     request = None
+                self.settle_since = None
                 if (worker and not self.terminating) or (request is not None and not worker):
                     if not self.defer_noted:
                         gate_log(f"not stopping the listener ({why}): it is taking job request {request}"
@@ -14693,6 +14751,12 @@ class Gate:
                 if self.stop_deadline is None or self.terminating:
                     return code  # the runner exited on its own: launchd's KeepAlive decides, as before
                 self.stop_deadline, self.stopped_one = None, True
+                for lost in listener_lost_acks(self.runner_dir):
+                    if lost not in self.lost_noted:
+                        self.lost_noted.add(lost)
+                        gate_log(f"LOST_ACK: the stop ({self.held}) cancelled job request {lost} as the listener "
+                                 "acknowledged it; GitHub offers it again, and fails it 'not acquired' if every "
+                                 "attempt meets a stop")
                 gate_log(f"holding the listener off: {self.held}")
                 return None
             self.registration_ok()
