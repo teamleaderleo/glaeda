@@ -15957,6 +15957,138 @@ def tree_disk_bytes(pids: list[int]) -> dict[int, tuple[int, int]]:
     return out
 
 
+# Workspace and cache space per job (the same ask): runner_job_meter.py's workspace_peak_mb (the largest du of
+# GITHUB_WORKSPACE + RUNNER_TEMP seen) and cache_grow_mb / cache_grow_peak_mb (the shared caches at the last du and at
+# their largest, minus at job start). ci-io-weekly read both on 0 of 9,498 rows on 2026-11-29: every row there is a
+# Mac's, and this sampler, which writes the Macs' lines, never measured them. Each du runs as its own niced child
+# polled from the sample loop, so a slow DerivedData never stalls a CPU sample; one past JOB_SPACE_DU_TIMEOUT_S is
+# killed and reads as none (the field stays absent, never 0). du -sk counts an APFS clone whole, like work_gib; the
+# caches are the runner user's, so a neighbour job's growth on the same user counts too (net_workers says how many).
+JOB_SPACE_WS_EVERY_S = 60.0
+JOB_SPACE_CACHE_EVERY_S = 3 * JOB_WRITTEN_EVERY_S
+JOB_SPACE_DU_TIMEOUT_S = 120.0
+JOB_SPACE_FINAL_WAIT_S = 30.0  # the sampler is detached: this delays its record, never the job
+
+
+def job_space_dirs(env: Mapping[str, str] | None = None) -> list[str]:
+    env = os.environ if env is None else env
+    return [d for d in dict.fromkeys((env.get("GITHUB_WORKSPACE"), env.get("RUNNER_TEMP"))) if d and os.path.isdir(d)]
+
+
+def job_cache_dirs(env: Mapping[str, str] | None = None, home: str | None = None) -> list[str]:
+    env = os.environ if env is None else env
+    home = home or os.path.expanduser("~")
+    dirs = [env.get("RUNNER_TOOL_CACHE"), os.path.join(home, ".cache"),
+            os.path.join(home, "Library/Developer/Xcode/DerivedData"), os.path.join(home, "Library/Caches")]
+    return [d for d in dict.fromkeys(dirs) if d and os.path.isdir(d)]
+
+
+def du_kib_total(text: str) -> int | None:
+    total, seen = 0, False
+    for line in text.splitlines():
+        first = (line.split() or [""])[0]
+        if first.isdigit():
+            total, seen = total + int(first), True
+    return total * 1024 if seen else None
+
+
+class SpaceDu:
+    """One background `du -skx` over dirs at a time: start() when due, poll() each sample for its bytes."""
+
+    def __init__(self, timeout: float = JOB_SPACE_DU_TIMEOUT_S, du: str = "/usr/bin/du") -> None:
+        self.timeout, self.du = timeout, du if os.path.exists(du) else "du"
+        self.proc: subprocess.Popen | None = None
+        self.started = 0.0
+        self.took: float | None = None
+
+    def start(self, dirs: list[str]) -> bool:
+        if self.proc is not None or not dirs:
+            return False
+        try:
+            self.proc = subprocess.Popen(["nice", "-n", "19", self.du, "-skx", *dirs], stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True)
+        except OSError:
+            return False
+        self.started = time.monotonic()
+        return True
+
+    def poll(self, wait: float = 0.0) -> int | None:
+        """The finished du's bytes (once), else None; past timeout the du is killed."""
+        if self.proc is None:
+            return None
+        try:
+            out, _ = self.proc.communicate(timeout=max(0.0, min(wait, self.timeout - (time.monotonic() - self.started))) or 0.001)
+        except subprocess.TimeoutExpired:
+            if time.monotonic() - self.started >= self.timeout:
+                self.stop()
+            return None
+        self.took, self.proc = round(time.monotonic() - self.started, 2), None
+        return du_kib_total(out or "")
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            with contextlib.suppress(OSError):
+                self.proc.kill()
+            with contextlib.suppress(Exception):
+                self.proc.communicate(timeout=5)
+            self.proc = None
+
+
+class JobSpace:
+    """The job's workspace peak and its caches' growth, from SpaceDu readings on their own schedules."""
+
+    def __init__(self, ws_every: float = JOB_SPACE_WS_EVERY_S, cache_every: float = JOB_SPACE_CACHE_EVERY_S,
+                 timeout: float = JOB_SPACE_DU_TIMEOUT_S, clock: Callable[[], float] = time.monotonic) -> None:
+        self.ws, self.cache = SpaceDu(timeout), SpaceDu(timeout)
+        self.ws_every, self.cache_every, self.clock = ws_every, cache_every, clock
+        self.next_ws = self.next_cache = 0.0
+        self.ws_peak: int | None = None
+        self.cache0: int | None = None
+        self.cache_last: int | None = None
+        self.cache_peak: int | None = None
+
+    def add_ws(self, size: int | None) -> None:
+        if size is not None:
+            self.ws_peak = size if self.ws_peak is None else max(self.ws_peak, size)
+
+    def add_cache(self, size: int | None) -> None:
+        if size is not None:
+            if self.cache0 is None:
+                self.cache0 = size
+            self.cache_last = size
+            self.cache_peak = size if self.cache_peak is None else max(self.cache_peak, size)
+
+    def tick(self, final: bool = False) -> None:
+        """Collect finished dus and start the due ones. final: one last workspace and cache reading, waited for."""
+        self.add_ws(self.ws.poll(JOB_SPACE_FINAL_WAIT_S if final else 0.0))
+        self.add_cache(self.cache.poll(JOB_SPACE_FINAL_WAIT_S if final else 0.0))
+        now = self.clock()
+        if final:
+            if self.cache0 is not None and self.cache.start(job_cache_dirs()):  # a baseline makes a last reading count
+                self.add_cache(self.cache.poll(JOB_SPACE_FINAL_WAIT_S))
+            self.ws.stop()
+            self.cache.stop()
+            return
+        # the dirs are read again each time: RUNNER_TEMP or the checkout may appear after the job's first sample
+        if now >= self.next_ws and self.ws.start(job_space_dirs()):
+            self.next_ws = now + self.ws_every
+        if now >= self.next_cache and self.cache.start(job_cache_dirs()):
+            self.next_cache = now + self.cache_every
+
+    def fields(self) -> dict[str, Any]:
+        mib = 1024 * 1024
+        out: dict[str, Any] = {}
+        if self.ws_peak is not None:
+            out["workspace_peak_mb"] = self.ws_peak // mib
+        if self.cache0 is not None and self.cache_last is not None and self.cache_peak is not None:
+            out["cache_grow_mb"] = (self.cache_last - self.cache0) // mib
+            out["cache_grow_peak_mb"] = (self.cache_peak - self.cache0) // mib
+        for key, du in (("du_ws_s", self.ws), ("du_cache_s", self.cache)):
+            if du.took is not None:
+                out[key] = du.took
+        return out
+
+
 def parse_netstat_ibn(text: str) -> dict[str, int] | None:
     """{rx, tx} bytes over every non-loopback interface in `netstat -ibn` output (one <Link#N> row per interface
     carries its totals; address rows repeat them); None when the header has no byte columns."""
@@ -16398,6 +16530,7 @@ class JobSamples:
         self.net_start: dict[str, int] | None = None
         self.net_end: dict[str, int] | None = None
         self.workers_max: int | None = None
+        self.space: JobSpace | None = None  # start_sampler sets it: workspace peak and cache growth
 
     def add_disk(self, readings: dict[int, tuple[int, int]]) -> None:
         for pid, (written, read) in readings.items():
@@ -16420,6 +16553,8 @@ class JobSamples:
         if a and b and b["rx"] >= a["rx"] and b["tx"] >= a["tx"]:  # a counter reset (an interface gone) reads as none
             out["net_rx_mb"], out["net_tx_mb"] = (b["rx"] - a["rx"]) // (1024 * 1024), (b["tx"] - a["tx"]) // (1024 * 1024)
             out["net_workers"] = self.workers_max
+        if self.space is not None:
+            out.update(self.space.fields())
         return out
 
     def add_cpu(self, readings: dict[int, tuple[float, float]]) -> None:
@@ -16753,6 +16888,7 @@ def start_sampler(watch_pid: int, state_dir: Path, meta: dict[str, Any], log: Pa
         started_mono = time.monotonic()
         samples = JobSamples(meta, os.cpu_count() or 1, started, interval)
         samples.net_start = host_net_bytes()
+        samples.space = JobSpace()
         if disk_path:
             samples.disk_free_start = free_or_none(disk_path)
         written = None  # RUNNER_JOB_WRITTEN: (the runner's name, the job's JobWritten, its nonce)
@@ -16787,6 +16923,8 @@ def start_sampler(watch_pid: int, state_dir: Path, meta: dict[str, Any], log: Pa
                 samples.add_cpu(tree_cpu_seconds(tree))
                 samples.add_disk(tree_disk_bytes(tree))
                 samples.add_workers(sum(1 for row in rows if os.path.basename(row[4]) == WORKER_NAME))
+                with contextlib.suppress(Exception):
+                    samples.space.tick()
                 samples.add(load_average(), split, interval, queue, *disk_busy,
                             free=free_or_none(disk_path) if disk_path else None,
                             rss_kib=tree_kib(tree, rss), footprint_kib=tree_kib(tree, phys_footprints_kib(tree)))
@@ -16858,7 +16996,10 @@ def start_sampler(watch_pid: int, state_dir: Path, meta: dict[str, Any], log: Pa
         if disk_path:
             samples.disk_free_end = free_or_none(disk_path)
         samples.net_end = host_net_bytes()
-        record = samples.summary(time.time())
+        ended = time.time()  # the job's end, before the last du readings below
+        with contextlib.suppress(Exception):
+            samples.space.tick(final=True)
+        record = samples.summary(ended)
         with contextlib.suppress(Exception):
             labels = runner_labels(state_dir, meta.get("runner"))
             record["runner_labels"] = sorted(labels) if labels else None
