@@ -691,7 +691,8 @@ class HookTest(unittest.TestCase):
         for name in ("fleet-reconciler-now.yml", "synthetic-probes-environments-production.yml", "next-dogfood.yml",
                      "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml", "freestyle-loop.yml",
                      "freestyle-pool.yml", "freestyle-template-store.yml", "cloud-click-canary.yml",
-                     "ios-cold-launch-probe.yml", "ios-read-first-probe.yml"):
+                     "ios-cold-launch-probe.yml", "ios-read-first-probe.yml",
+                     "screen-share-viewer-only-probe.yml"):
             self.assertIsNone(hook.trusted_refusal(**{**args, "workflow_ref": wf.replace("synthetic-probes.yml", name)}))
         self.assertIsNotNone(hook.trusted_refusal(**{**args, "workflow_ref": wf.replace(
             "synthetic-probes.yml", "app-chat-fault-production.yml")}), "its app_url input names a build to run")
