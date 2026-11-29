@@ -18337,6 +18337,75 @@ class RunnerTest(unittest.TestCase):
                 cr._SIGN_HOLD_MEMO.clear()
                 (self.home / ".local/state/glaeda/cmux-runner" / cr.SIGN_HOLD_STATE).unlink()
 
+    def rate_limit(self, remaining: int, reset: float) -> None:
+        """Answer GitHub's /rate_limit (which costs no quota) on top of self.github's fake."""
+        inner = cr.sign_hold_fetch
+
+        def fetch(url: str, **kw) -> str | None:
+            if url == cr.SIGN_HOLD_RATE_URL:
+                inner(url, **kw)  # recorded with the other reads
+                return json.dumps({"resources": {"core": {"limit": 60, "remaining": remaining, "reset": int(reset)}}})
+            return inner(url, **kw)
+
+        patch = mock.patch.object(cr, "sign_hold_fetch", fetch)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_sign_hold_waits_out_a_spent_anonymous_quota_without_listing_runs(self) -> None:
+        """SIGN_HOLD_QUOTA_WAITS: 2026-11-29 the signing mini read 0 of 60 anonymous reads left and every OTA attempt
+        spent a pass and its retry into it. A spent quota now skips the retry and lists no runs until its reset, and
+        the hook is still held."""
+        hooks = self.signing_install()
+        reads = self.github([(7, "queued", self.OLD_SHA)], {self.OLD_SHA: f"{self.older_digest()} old\n"},
+                            fail="/actions/workflows/")
+        reset = time.time() + 1800
+        self.rate_limit(0, reset)
+        lists = lambda: [u for u in reads if "/actions/workflows/" in u]
+        with contextlib.redirect_stderr(io.StringIO()):
+            doc = self.invoke("--refresh-hooks", "--apply")
+        done = doc["runners"][0]
+        self.assertEqual(done["state"], "deferred")
+        self.assertIn("anonymous GitHub quota is spent until", done["note"])
+        self.assertEqual((hooks / cr.HOOK_NAME).read_text(), self.OLDER_HOOK)
+        first = len(lists())
+        self.assertLessEqual(first, cr.sign_hold_pass_reads(), "the failed pass is not retried into a spent quota")
+        self.assertEqual(reads.count(cr.SIGN_HOLD_RATE_URL), 1)
+        cr._SIGN_HOLD_MEMO.clear()
+        with contextlib.redirect_stderr(io.StringIO()):
+            again = self.invoke("--refresh-hooks", "--apply")["runners"][0]
+        self.assertEqual(again["state"], "deferred")
+        self.assertEqual((hooks / cr.HOOK_NAME).read_text(), self.OLDER_HOOK)
+        self.assertEqual(len(lists()), first, "no anonymous runs list until the quota resets")
+
+    def test_sign_hold_lists_runs_again_once_the_quota_resets(self) -> None:
+        self.signing_install()
+        reads = self.github([(7, "queued", self.OLD_SHA)], {self.OLD_SHA: f"{self.older_digest()} old\n"})
+        path = cr.sign_hold_quota_path(self.home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"resetAt": int(time.time()) - 1, "remaining": 0}))
+        done = self.invoke("--refresh-hooks", "--apply")["runners"][0]
+        self.assertEqual(done["state"], "deferred")
+        self.assertIn("run 7 at aaaaaaaaaaaa", done["note"], "a passed reset lists runs and finds the blocker")
+        self.assertTrue(any("/actions/workflows/" in u for u in reads))
+
+    def test_sign_hold_retries_as_before_when_the_quota_is_left_or_unreadable(self) -> None:
+        for remaining in (60, None):
+            with self.subTest(remaining=remaining):
+                hooks = self.signing_install()
+                reads = self.github([(7, "queued", self.OLD_SHA)], {self.OLD_SHA: f"{self.older_digest()} old\n"},
+                                    fail="/actions/workflows/")
+                if remaining is not None:
+                    self.rate_limit(remaining, time.time() + 1800)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    done = self.invoke("--refresh-hooks", "--apply")["runners"][0]
+                self.assertEqual(done["state"], "deferred")
+                self.assertIn("could not read", done["note"])
+                self.assertEqual((hooks / cr.HOOK_NAME).read_text(), self.OLDER_HOOK)
+                self.assertEqual(sum("/actions/workflows/" in u for u in reads), 2, "one pass and its one retry")
+                self.assertFalse(cr.sign_hold_quota_path(self.home).exists())
+                cr._SIGN_HOLD_MEMO.clear()
+                (self.home / ".local/state/glaeda/cmux-runner" / cr.SIGN_HOLD_STATE).unlink()
+
     def test_sign_hold_never_holds_a_runner_that_does_not_sign(self) -> None:
         hooks = self.signing_install(signing=False)
         reads = self.github([(7, "queued", self.OLD_SHA)], {self.OLD_SHA: f"{self.older_digest()} old\n"})
@@ -18567,7 +18636,8 @@ class RunnerTest(unittest.TestCase):
             doc = self.invoke("--refresh-hooks", "--apply")
         self.assertEqual(doc["runners"][0]["state"], "deferred")
         self.assertEqual((hooks / cr.HOOK_NAME).read_text(), self.OLDER_HOOK)
-        self.assertEqual(reads[0], failed[0], "the failed read is the one retried")
+        self.assertEqual(reads[0], cr.SIGN_HOLD_RATE_URL, "the quota is asked (free) before the retry")
+        self.assertEqual(reads[1], failed[0], "the failed read is the one retried")
         self.assertEqual(len(doc["signHold"]), 1)
         self.assertIn("run 42004172890 at aaaaaaaaaaaa", doc["signHold"][0])
 

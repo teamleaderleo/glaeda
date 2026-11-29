@@ -2853,6 +2853,16 @@ SIGN_HOLD_CONTROLLER_CONFIG = Path(".local/share/cmux-fleet-client/client.json")
 SIGN_HOLD_FLAG = "--trusted-next-signing"
 _SIGN_HOLD_MEMO: dict[tuple[str, str | None], tuple[float, Any, list[str]]] = {}
 SIGN_HOLD_RETRY_S = 3.0  # one retry of a failed read before the hold fails open
+# SIGN_HOLD_QUOTA_WAITS: a spent anonymous quota is waited out, not read into. GitHub's /rate_limit answer costs no
+# quota, so after a failed runs list the hold asks it once: with fewer than SIGN_HOLD_PASS_READS reads left (one
+# discovery pass) the retry is skipped and the reset time is kept in SIGN_HOLD_QUOTA_STATE, and until then no pass
+# lists runs anonymously (known blockers are still rechecked through the controller, which costs no GitHub quota).
+# The hold holds through the wait exactly as on any unreadable answer, inside the same cap. Before this, each
+# 10-minute OTA attempt spent a pass and its retry (20 reads) into the office minis' shared 60/h, so a spent quota
+# stayed spent: on 2026-11-29 the signing mini read 0 of 60 left and deferred every attempt from 04:36Z, keeping
+# the old hook on its signing runners for the whole 3 h cap.
+SIGN_HOLD_RATE_URL = "https://api.github.com/rate_limit"
+SIGN_HOLD_QUOTA_STATE = "sign-hold-quota.json"
 # What the hold did in this refresh (a deferral, or an install at its cap), for --refresh-hooks' "signHold":
 # glaeda-update writes it to its jsonl and converge.json. Its stderr lines are not kept (2026-11-05 10:16Z: a signing
 # runner took hook bcdd1aac over an active run that lacked it, and nothing on the host said why).
@@ -2973,6 +2983,49 @@ def sign_hold_recheck(home: Path, known: list[tuple[int, str]]) -> list[tuple[in
     return still
 
 
+def sign_hold_pass_reads() -> int:
+    """The anonymous reads one discovery pass makes at least: one runs list per source per active status."""
+    return len(SIGN_HOLD_SOURCES) * len(SIGN_HOLD_ACTIVE)
+
+
+def sign_hold_quota_path(home: Path) -> Path:
+    return home / ".local/state/glaeda/cmux-runner" / SIGN_HOLD_QUOTA_STATE
+
+
+def sign_hold_quota_wait(home: Path | None, now: Callable[[], float] = time.time) -> float | None:
+    """The reset time (epoch seconds) of a spent anonymous quota this host recorded and has not reached, else None."""
+    if home is None:
+        return None
+    try:
+        until = json.loads(sign_hold_quota_path(home).read_text()).get("resetAt")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(until, (int, float)) or isinstance(until, bool) or until <= now():
+        return None
+    return float(until)
+
+
+def sign_hold_quota_spent(home: Path | None) -> float | None:
+    """Ask GitHub's /rate_limit (no quota) whether a discovery pass would fit; when it would not, record and return
+    the reset time. None: it would fit, or the answer could not be read (then the retry runs as before)."""
+    body = sign_hold_fetch(SIGN_HOLD_RATE_URL)
+    try:
+        core = json.loads(body)["resources"]["core"] if body is not None else None
+        remaining, reset = core["remaining"], core["reset"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (remaining, reset)):
+        return None
+    if remaining >= sign_hold_pass_reads():
+        return None
+    if home is not None:
+        with contextlib.suppress(OSError):
+            path = sign_hold_quota_path(home)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(path, (json.dumps({"resetAt": reset, "remaining": remaining}) + "\n").encode(), 0o644)
+    return float(reset)
+
+
 def sign_hold_blockers(digest: str, cache: dict[str, bool], home: Path | None = None,
                        known: list[tuple[int, str]] | None = None,
                        installed: str | None = None) -> list[tuple[int, str]] | None:
@@ -2990,6 +3043,8 @@ def sign_hold_blockers(digest: str, cache: dict[str, bool], home: Path | None = 
             still = sign_hold_recheck(home, known)
         if still:
             return still
+    if sign_hold_quota_wait(home) is not None:
+        return None  # SIGN_HOLD_QUOTA_WAITS: no anonymous list until the spent quota resets
     runs = sign_hold_runs()
     if runs is None:
         return None
@@ -3083,8 +3138,11 @@ def sign_hold(home: Path, digest: str, installed: str | None = None,
         if isinstance(state.get("blockers"), list) and all(isinstance(b, list) and len(b) == 2
                                                           for b in state["blockers"]) else []
     blockers = sign_hold_blockers(digest, cache, home, known, installed)
-    if blockers is None:  # any unreadable answer (a failed read, malformed data, too many pages): one more pass
-        time.sleep(SIGN_HOLD_RETRY_S)
+    quota_until = sign_hold_quota_wait(home, now)
+    if blockers is None and quota_until is None:
+        quota_until = sign_hold_quota_spent(home)  # SIGN_HOLD_QUOTA_WAITS: a retry into a spent quota only spends
+    if blockers is None and quota_until is None:  # any unreadable answer (a failed read, malformed data, too many
+        time.sleep(SIGN_HOLD_RETRY_S)               # pages): one more pass
         blockers = sign_hold_blockers(digest, cache, home, known, installed)
     note: str | None = None
     events_before = len(_SIGN_HOLD_EVENTS)
@@ -3095,7 +3153,11 @@ def sign_hold(home: Path, digest: str, installed: str | None = None,
         # longer costs nothing, and installing over a run that lacks the new one strands its sign job (10:16Z)
         since = since if since is not None else now()
         held_since = f"{datetime.datetime.fromtimestamp(since, datetime.timezone.utc):%H:%M:%SZ}"
-        why = ("could not read the active runs of a signing workflow or their signing-hook lists (after one retry)"
+        why = (("the anonymous GitHub quota is spent until "
+                f"{datetime.datetime.fromtimestamp(quota_until, datetime.timezone.utc):%H:%M:%SZ}"
+                ", so the active runs of the signing workflows are not listed until then")
+               if blockers is None and quota_until is not None else
+               "could not read the active runs of a signing workflow or their signing-hook lists (after one retry)"
                if blockers is None else
                "an active signing run's commit does not list hook " + digest[:12] + " ("
                + ", ".join(f"run {rid} at {sha[:12]}" for rid, sha in blockers) + ")")
