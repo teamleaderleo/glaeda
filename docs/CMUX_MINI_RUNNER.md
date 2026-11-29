@@ -1094,6 +1094,17 @@ The plan names every label drift on the register step: `label drift (receipt)` o
 register: +added -removed". A re-run without `--manifest` still reports GitHub drift,
 and says to pass `--manifest` and `--member` to re-register.
 
+**The root step runs itself through fleet-sudo.** On a host whose sudo asks for a
+password, a gateway or small runner's `--apply` stages its daemon plist and fails with a
+`ROOT STEP NEEDED` note (every sudo in the installer is `-n`; none needs a terminal).
+`glaeda-cmux-runner-fleet --apply` then runs that step itself: one
+`{ echo 'set -- USER K...'; cat scripts/glaeda-runner-daemon-root; } | fleet-sudo HOST -f -`
+per member, naming every instance that asked (the root script rewrites one sudoers
+drop-in, so two at once would race), from its own checkout. If that works, it re-applies
+those instances. If it fails, or no fleet-sudo is on PATH, the instance keeps its failure
+and the reason. `$GLAEDA_FLEET_SUDO` names the tool; `$GLAEDA_FLEET_NO_ROOT_STEP=1` leaves
+the step to the operator.
+
 **Never relabel from a stale copy.** A copy's labels come from its own code: the Sep 24
 copy in cmux15's `~/glaeda-runner/scripts` planned "unchanged" because it predated the
 `glaeda-runner-<name>` label. On a mini with an OTA release installed (`glaeda-update`),

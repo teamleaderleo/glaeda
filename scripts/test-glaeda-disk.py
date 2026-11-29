@@ -18712,5 +18712,35 @@ class DockerStoreTest(unittest.TestCase):
         self.assertEqual(gd.census_kind("/var/lib/docker/overlay2", "unreadable"), "unreadable")
 
 
+class PassDeadlineTest(unittest.TestCase):
+    """a loaded lane VM, 2026-11-29: glaeda-disk-pressure.service ran cmux-disk with no HYGIENE_RUN_DEADLINE, so three
+    passes in a row walked to their measure budget at 25 min and systemd killed them at TimeoutStartSec (30 min)
+    before any deletion. The unit now sets GLAEDA_DISK_PASS_S and the run takes now + it as its deadline."""
+
+    def test_a_pass_length_becomes_the_run_deadline_only_when_none_is_set(self) -> None:
+        env = {gd.PASS_S_ENV: "1500"}
+        self.assertTrue(gd.adopt_pass_deadline(env, now=1000.0))
+        self.assertEqual(env[gd.RUN_DEADLINE_ENV], "2500")
+        env = {gd.PASS_S_ENV: "1500", gd.RUN_DEADLINE_ENV: "1234"}
+        self.assertFalse(gd.adopt_pass_deadline(env, now=1000.0))
+        self.assertEqual(env[gd.RUN_DEADLINE_ENV], "1234")
+        for bad in ("", "x", "0", "-5", "inf", "nan"):
+            env = {gd.PASS_S_ENV: bad}
+            self.assertFalse(gd.adopt_pass_deadline(env, now=1000.0), bad)
+            self.assertNotIn(gd.RUN_DEADLINE_ENV, env)
+
+    def test_every_systemd_pressure_unit_ends_its_pass_before_its_timeout(self) -> None:
+        units = [u for u in sorted((ROOT / "ops" / "systemd").glob("*.service"))
+                 if re.search(r"cmux-disk\b.*--pressure", u.read_text())]
+        self.assertTrue(units)
+        for unit in units:
+            text = unit.read_text()
+            timeout = re.search(r"^TimeoutStartSec=(\d+)min$", text, re.M)
+            pass_s = re.search(rf"^Environment={gd.PASS_S_ENV}=(\d+)$", text, re.M)
+            self.assertIsNotNone(timeout, unit.name)
+            self.assertIsNotNone(pass_s, f"{unit.name} sets no {gd.PASS_S_ENV}: systemd kills a slow pass mid-walk")
+            self.assertLess(int(pass_s.group(1)), int(timeout.group(1)) * 60, unit.name)
+
+
 if __name__ == "__main__":
     unittest.main()
