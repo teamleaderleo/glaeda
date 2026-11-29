@@ -108,6 +108,8 @@ gg.CONTENT_PAUSE_NAMES = ()
 os.environ.pop(gg.CONTENT_PAUSE_ENV, None)
 # Nor is a test run on a lane VM a lane VM's daemon (lane_vm_poster): only a test that names a chain has one.
 os.environ.setdefault("GLAEDA_GH_LANE_CHAIN", os.fspath(Path(tempfile.gettempdir()) / f"glaeda-gh-test-no-chain-{os.getpid()}"))
+# Nor does a test's script swap (ScriptWake's precompile child) write code objects into this host's own code cache.
+os.environ[gg.CODE_CACHE_ENV] = os.fspath(Path(tempfile.gettempdir()) / f"glaeda-gh-test-code-{os.getpid()}")
 # Nor may this host's own login (or its lack of one: a lane VM's gh has no token) decide whether a test's post is
 # accepted: every test host has a write route unless the test says otherwise. PostRouteTest asks the real one.
 POST_ROUTE_MISSING = gg.post_route_missing
@@ -26530,6 +26532,7 @@ class ReexecDrainTest(Base):
         later.write_bytes(b"two")
         later.replace(path)
         wake.check()
+        wake.compiled()  # the new bytes' code object cached first (ReexecCodeCacheTest)
         self.assertTrue(wake.leap())
         self.assertFalse(wake.leap(), "once")
         self.assertEqual(jumps, [1])
@@ -26576,7 +26579,8 @@ class ReexecDrainTest(Base):
         self.assertEqual(self.serve_over(b"# the daemon's code\n"), [], "same bytes, new mtime and inode")
         execs = self.serve_over(b"# new code\n")
         self.assertTrue(execs, "new content re-execs")
-        self.assertEqual(execs[0][1][1:], [os.fspath(Path(self.tmp.name) / "bin" / "glaeda-gh"), "serve"])
+        self.assertEqual(execs[0][1][1:], ["-I", "-c", gg.CODE_LOADER, os.fspath(Path(self.tmp.name) / "bin" / "glaeda-gh"),
+                                           "serve"], "through the code cache, not compiled from source")
 
     def test_a_waiting_reexec_starts_no_land_step(self) -> None:
         queue = mock.Mock()
@@ -26586,6 +26590,121 @@ class ReexecDrainTest(Base):
         self.daemon.reexec_waiting = 50.0
         self.daemon.land_tick()
         self.assertEqual(queue.tick.call_count, 1, "a land pass ran while an update waited to re-execute")
+
+
+class ReexecCodeCacheTest(unittest.TestCase):
+    """A swap's re-exec compiled the 3 MB script from source: 5.6 s on a lane VM, the last part of glaeda's
+    merge-to-live above 10 s there (glaeda#3230). It loads a code object cached by content hash instead, compiled by a
+    child the moment ScriptWake sees the new bytes, while the old image keeps serving."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cache = Path(self.tmp.name) / "code"
+        patcher = mock.patch.dict(os.environ, {gg.CODE_CACHE_ENV: os.fspath(self.cache)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def script(self, body: str, name: str = "glaeda-gh") -> Path:
+        path = Path(self.tmp.name) / name
+        new = path.with_name(name + ".new")
+        new.write_text(body, encoding="utf-8")
+        new.replace(path)
+        return path
+
+    def run_loader(self, path: Path, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-I", "-c", gg.CODE_LOADER, os.fspath(path), *args],
+                              capture_output=True, text=True, timeout=60, env=os.environ.copy())
+
+    def test_the_loader_runs_the_script_as_main_and_caches_its_code_by_content(self) -> None:
+        body = ("import sys\nprint(__name__, __file__ == sys.argv[0], sys.argv[1:])\n"
+                "def f():\n    raise SystemExit(7)\nf()\n")
+        path = self.script(body)
+        target = gg.code_cache_file(body.encode())
+        self.assertFalse(target.exists())
+        done = self.run_loader(path, "serve", "--foreground-ok")
+        self.assertEqual(done.returncode, 7, done.stderr)
+        self.assertEqual(done.stdout.split("\n")[0], f"__main__ True ['serve', '--foreground-ok']")
+        self.assertTrue(target.is_file(), "a miss compiles and writes the cache, keyed as code_cache_file says")
+        self.assertIn(importlib.util.MAGIC_NUMBER.hex(), target.name, "another Python never loads it")
+        # The cached object is what runs: prove it by planting a different one under the same key.
+        target.write_bytes(gg.marshal.dumps(compile("print('from cache')", os.fspath(path), "exec")))
+        self.assertEqual(self.run_loader(path).stdout, "from cache\n")
+        target.write_bytes(b"torn")
+        self.assertEqual(self.run_loader(path).returncode, 7, "a corrupt cache file compiles from source")
+
+    def test_new_bytes_miss_and_a_rollback_hits(self) -> None:
+        one = self.script("print('one')\n")
+        self.assertEqual(gg.precompile(one)[1], True)
+        self.assertEqual(gg.precompile(one)[1], False, "the same bytes: cached")
+        two = self.script("print('two')\n")
+        self.assertEqual(self.run_loader(two).stdout, "two\n", "new bytes never run the old code object")
+        self.assertEqual(gg.precompile(self.script("print('one')\n"))[1], False, "a rollback's bytes: cached")
+
+    def test_the_precompile_child_writes_what_the_loader_reads(self) -> None:
+        path = self.script("print('child')\n")
+        done = subprocess.run(gg.precompile_argv(path), capture_output=True, text=True, timeout=60, env=os.environ.copy())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "", "compiles only: the script does not run")
+        self.assertTrue(gg.code_cache_file(path.read_bytes()).is_file())
+
+    def test_the_cache_keeps_the_newest_few(self) -> None:
+        for i in range(gg.CODE_CACHE_KEEP + 3):
+            target, _ = gg.precompile(self.script(f"x = {i}\n"))
+            os.utime(target, (time.time() - 1000 + i, time.time() - 1000 + i))
+        kept = sorted(self.cache.glob("*.code"))
+        self.assertEqual(len(kept), gg.CODE_CACHE_KEEP)
+        self.assertIn(target, kept, "the newest stays")
+
+    def test_script_wake_compiles_the_new_bytes_before_it_leaps(self) -> None:
+        path = self.script("print('one')\n")
+        jumps: list = []
+        daemon = types.SimpleNamespace(tick_deadline=float("inf"), script_cut=False,
+                                       reexec_now=lambda run: (run(), True)[1])
+        wake = gg.ScriptWake(path, gg.hashlib.sha256(b"print('one')\n").hexdigest(), daemon,
+                             jump=lambda: jumps.append(gg.code_cache_file(path.read_bytes()).is_file()))
+        real = gg.precompile_argv
+        with mock.patch.object(gg, "precompile_argv",
+                               side_effect=lambda p: [sys.executable, "-c", "import sys,time\n"
+                                                      "while not __import__('os').path.exists(sys.argv[1]): time.sleep(0.01)\n"
+                                                      "import subprocess; raise SystemExit(subprocess.call(sys.argv[2:]))",
+                                                      os.fspath(Path(self.tmp.name) / "gate"), *real(p)]):
+            self.script("print('two')\n")
+            self.assertTrue(wake.check())
+            self.assertFalse(wake.leap(), "the compile still runs: this image keeps serving")
+            self.assertEqual(jumps, [])
+            (Path(self.tmp.name) / "gate").touch()
+            got = wake.compiled()
+        self.assertTrue(got["precompiled"])
+        self.assertTrue(wake.leap())
+        self.assertEqual(jumps, [True], "the re-exec found the new bytes' code object cached")
+
+    def test_a_stuck_compile_holds_the_leap_only_to_its_bound(self) -> None:
+        path = self.script("print('one')\n")
+        daemon = types.SimpleNamespace(tick_deadline=float("inf"), script_cut=False,
+                                       reexec_now=lambda run: (run(), True)[1])
+        wake = gg.ScriptWake(path, gg.hashlib.sha256(b"print('one')\n").hexdigest(), daemon, jump=lambda: None)
+        with mock.patch.object(gg, "precompile_argv", side_effect=lambda p: [sys.executable, "-c",
+                                                                             "import time; time.sleep(60)"]):
+            self.script("print('two')\n")
+            self.assertTrue(wake.check())
+        try:
+            self.assertTrue(wake.compiling_now())
+            wake.compile_started -= gg.PRECOMPILE_WAIT
+            self.assertFalse(wake.compiling_now(), "past PRECOMPILE_WAIT the re-exec goes ahead")
+            self.assertEqual(wake.compiled()["precompiled"], False)
+            self.assertTrue(wake.leap())
+        finally:
+            wake.compiling.kill()
+            wake.compiling.wait()
+
+    def test_the_precompile_command(self) -> None:
+        path = self.script("print('cli')\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(gg.main(["precompile", os.fspath(path)]), 0)
+        self.assertIn("compiled", out.getvalue())
+        self.assertTrue(gg.code_cache_file(path.read_bytes()).is_file())
 
 
 class UpstreamDirectAfterTest(unittest.TestCase):

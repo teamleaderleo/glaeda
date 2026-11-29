@@ -47,6 +47,7 @@ glaeda-gh: one shared GitHub CI watcher for every agent session on this machine.
                                                         version and each PR's state/CI/review; with --since V, the
                                                         events after V (blocks on the local file, no GitHub read)
     glaeda-gh restart [--force]                         restart a down or hung daemon, once for every session
+    glaeda-gh precompile [FILE...]                      cache FILE's code object as a swap's re-exec loads it
     glaeda-gh gh ARG...                                 one `gh` call, brokered: served from the cache when it
                                                         can be, refused when it reads local source through the
                                                         API, otherwise passed to the real gh; an identical
@@ -363,6 +364,7 @@ import http.client as http_client
 import io
 import ipaddress
 import json
+import marshal
 import math
 import os
 import plistlib
@@ -33050,6 +33052,8 @@ class ScriptWake:
         self.event = threading.Event()
         self.woken: tuple | None = None  # the stat it last woke serve for
         self.woken_at: float | None = None  # time.monotonic() of that wake: the re-exec logs how long it waited
+        self.compiling: Any = None  # the precompile child for the bytes it last woke serve for (precompile_argv)
+        self.compile_started: float | None = None
 
     def check(self) -> bool:
         """One stat; True when it woke serve."""
@@ -33063,7 +33067,45 @@ class ScriptWake:
         self.daemon.tick_deadline = time.monotonic()  # the tick running now: its next deadline check stops it
         self.event.set()
         log({"event": "script-wake"})
+        self.precompile()
         return True
+
+    def precompile(self) -> None:
+        """Compile the new bytes into CODE_CACHE in a child (its own core and GIL: this image keeps serving) while
+        the re-exec waits for a read phase; a child still running for older bytes is left to finish."""
+        with contextlib.suppress(OSError, ValueError):
+            self.compiling = subprocess.Popen(precompile_argv(self.path), stdin=subprocess.DEVNULL,
+                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.compile_started = time.monotonic()
+            with DETACHED_LOCK:
+                DETACHED.append(self.compiling)  # reap_children polls it if the re-exec never comes
+
+    def compiling_now(self, bound: float | None = None) -> bool:
+        """Whether the precompile child still runs inside BOUND seconds of its start."""
+        proc, since = self.compiling, self.compile_started
+        bound = PRECOMPILE_WAIT if bound is None else bound  # (defined further down this file)
+        if proc is None or since is None:
+            return False
+        try:
+            return proc.poll() is None and time.monotonic() - since < bound
+        except Exception:  # noqa: BLE001  a poll the OS refused: not waited for
+            return False
+
+    def compiled(self, bound: float | None = None) -> dict:
+        """Wait for the precompile child (until BOUND seconds from its start): the new image then loads its code
+        object instead of compiling 3 MB from source. The fields the re-exec logs."""
+        proc, since = self.compiling, self.compile_started
+        bound = PRECOMPILE_WAIT if bound is None else bound  # (defined further down this file)
+        if proc is None or since is None:
+            return {}
+        left = bound - (time.monotonic() - since)
+        try:
+            code = proc.wait(timeout=max(0.0, left)) if left > 0 else proc.poll()
+        except subprocess.TimeoutExpired:
+            code = None
+        except Exception:  # noqa: BLE001
+            return {}
+        return {"precompileS": round(time.monotonic() - since, 2), "precompiled": code == 0}
 
     def run(self) -> None:
         while True:
@@ -33078,6 +33120,8 @@ class ScriptWake:
         claimed land step runs (Daemon.reexec_now): serve's own decision waits for the tick to return."""
         if self.jump is None or "changedStat" not in self.seen:
             return False
+        if self.compiling_now():
+            return False  # this image keeps reading until the new bytes' code object is cached (compiled)
         if not self.daemon.reexec_now(self.jump):
             return False
         self.jump = None  # once (an execv does not return; a test's does)
@@ -33370,8 +33414,9 @@ def serve_daemon(foreground_ok: bool, cleanup: contextlib.ExitStack) -> int:
         log({"event": "reexec", **({"why": due} if due != "reexec" else {}),
              **({"from": where} if where else {}),
              **({"handedJudgments": handed} if handed else {}),
-             **({"sinceWakeS": round(time.monotonic() - woke, 2)} if woke is not None else {})})
-        exec_serve([sys.executable, os.fspath(me), "serve"] + (["--foreground-ok"] if foreground_ok else []))
+             **({"sinceWakeS": round(time.monotonic() - woke, 2)} if woke is not None else {}),
+             **wake.compiled(PRECOMPILE_WAIT)})
+        exec_serve(serve_argv(me, foreground_ok))
 
     stop_forwards = threading.Event()
     forwarder = threading.Thread(target=land_forward_loop, args=(daemon, stop_forwards),
@@ -33409,7 +33454,7 @@ def serve_daemon(foreground_ok: bool, cleanup: contextlib.ExitStack) -> int:
             if daemon.valve_due is not None:
                 # the stale valve (Daemon.stale_valve): a fresh daemon, the way an update starts one
                 daemon.restart_self()
-                exec_serve([sys.executable, os.fspath(me), "serve"] + (["--foreground-ok"] if foreground_ok else []))
+                exec_serve(serve_argv(me, foreground_ok))
             changed = script_changed(me, seen)
             if changed:
                 daemon.script_cut = False  # serve has seen it: the ticks a held or deferred re-exec runs are whole
@@ -33445,7 +33490,7 @@ def serve_daemon(foreground_ok: bool, cleanup: contextlib.ExitStack) -> int:
                 # this daemon still polls, but its lock is on a file nobody can see, so every client reads
                 # "not running" and restart's start is a no-op on the active unit. Start over on the new path.
                 log({"event": "reexec", "why": "daemon.lock was removed or replaced"})
-                exec_serve([sys.executable, os.fspath(me), "serve"] + (["--foreground-ok"] if foreground_ok else []))
+                exec_serve(serve_argv(me, foreground_ok))
         except OSError:
             pass
 
@@ -46615,6 +46660,8 @@ def parser() -> argparse.ArgumentParser:
     sv = sub.add_parser("serve", help="run the daemon (the only process that polls GitHub); launchd or systemd runs it")
     sv.add_argument("--foreground-ok", action="store_true",
                     help="start even though the LaunchAgent or systemd unit is loaded (debugging only)")
+    pc = sub.add_parser("precompile", help="cache FILE's code object (default: this file), as a swap's re-exec loads it")
+    pc.add_argument("files", nargs="*", metavar="FILE")
     for name in ("status", "wait"):
         s = sub.add_parser(name)
         s.add_argument("kind", choices=WAIT_KINDS if name == "wait" else STATUS_KINDS)
@@ -47867,6 +47914,8 @@ def main(argv: list[str] | None = None) -> int:
             if not args.foreground_ok and not under_service() and service_loaded():
                 raise WatchError(serve_refusal())
             return serve(args.foreground_ok)
+        if args.command == "precompile":
+            return cmd_precompile(args.files)
         if args.command == "budget":
             return cmd_budget(args.json, fleet=not args.local)
         if args.command == "read":
@@ -48105,6 +48154,100 @@ def exec_from_bytecode() -> None:
             os.execve(again[0], again, {**os.environ, PYC_ENV: "1"})
         except OSError:
             pass  # runs on from source, as before
+
+
+# A swap's re-exec (serve's exec_serve) ran `python3 glaeda-gh serve`, which compiles this 3 MB file from source:
+# 5.6 s timed on a lane VM (3.3 s on a 32-core host, against 0.02 s to load the same code object), between the old
+# image's last tick and the new one's first, and the last part of glaeda's merge-to-live above 10 s there (glaeda#3230).
+# Python never caches a __main__ script's bytecode, and SELF_LOADER's cache beside the file is keyed by mtime and size
+# (a swap changes both). So the re-exec runs CODE_LOADER: the code object cached under CODE_CACHE, keyed by the
+# file's sha256 and the interpreter's magic number, compiled (and written) only on a miss. The compile itself moves
+# ahead of the re-exec: ScriptWake starts a child compiling the new bytes the moment it sees them (precompile_argv),
+# while the old image keeps serving, and the re-exec waits for that child (up to PRECOMPILE_WAIT; past it, the new
+# image compiles on a miss as before). A swapper runs `glaeda-gh precompile FILE` on the bytes before it swaps them.
+# A rollback to bytes run before, and every re-exec onto the same bytes (the stale valve, a replaced lock), load too.
+CODE_CACHE_ENV = "GLAEDA_GH_CODE_CACHE"
+CODE_CACHE_KEEP = 4  # code objects kept (~3.4 MB each): the running bytes, a rollback's, one being swapped in
+PRECOMPILE_WAIT = 60.0  # seconds a re-exec waits for ScriptWake's compile of the new bytes (it takes 3-6 s)
+_CODE_FETCH = (
+    '_b=open(_p,"rb").read()\n'
+    '_f=os.path.join(os.environ.get("GLAEDA_GH_CODE_CACHE") or os.path.expanduser("~/.cache/gh-quota/code"),'
+    'hashlib.sha256(_b).hexdigest()+"-"+_u.MAGIC_NUMBER.hex()+".code")\n'
+    'try:\n'
+    ' with open(_f,"rb") as _h:_c=_ma.loads(_h.read())\n'
+    'except Exception:\n'
+    ' _c=compile(_b,_p,"exec",dont_inherit=True)\n'
+    ' try:\n'
+    '  os.makedirs(os.path.dirname(_f),exist_ok=True);_t="%s.%d.tmp"%(_f,os.getpid())\n'
+    '  with open(_t,"wb") as _h:_h.write(_ma.dumps(_c))\n'
+    '  os.replace(_t,_f)\n'
+    ' except OSError:pass\n')
+_CODE_IMPORTS = 'import sys,os,hashlib,marshal as _ma,importlib.util as _u\n'
+CODE_LOADER = _CODE_IMPORTS + '_p=__file__=sys.argv[0]=sys.argv.pop(1)\n' + _CODE_FETCH + 'exec(_c)\n'
+PRECOMPILE_LOADER = _CODE_IMPORTS + '_p=sys.argv[1]\n' + _CODE_FETCH
+
+
+def code_cache_dir(env=None) -> Path:
+    env = os.environ if env is None else env
+    return Path(env.get(CODE_CACHE_ENV) or os.path.join(env.get("HOME") or os.path.expanduser("~"),
+                                                          ".cache/gh-quota/code"))
+
+
+def code_cache_file(data: bytes, env=None) -> Path:
+    """Where CODE_LOADER finds the code object of a script whose bytes are DATA."""
+    return code_cache_dir(env) / f"{hashlib.sha256(data).hexdigest()}-{importlib.util.MAGIC_NUMBER.hex()}.code"
+
+
+def serve_argv(me: Path, foreground_ok: bool) -> list[str]:
+    """serve's re-exec: ME run again through CODE_LOADER, from its cached code object when there is one."""
+    return [sys.executable, "-I", "-c", CODE_LOADER, os.fspath(me), "serve"] + (["--foreground-ok"] if foreground_ok
+                                                                                else [])
+
+
+def precompile_argv(path: Path) -> list[str]:
+    """A child that compiles PATH into CODE_CACHE (nothing on a hit) without loading this program first."""
+    return [sys.executable, "-I", "-c", PRECOMPILE_LOADER, os.fspath(path)]
+
+
+def prune_code_cache(keep: int = CODE_CACHE_KEEP, env=None) -> int:
+    """Drop all but the KEEP newest code objects, and temp files a killed compile left; the count removed."""
+    here = code_cache_dir(env)
+    try:
+        found = sorted(here.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return 0
+    codes = [p for p in found if p.name.endswith(".code")]
+    stale = [p for p in found if p.name.endswith(".tmp") and time.time() - p.stat().st_mtime > 600]
+    removed = 0
+    for path in codes[keep:] + stale:
+        with contextlib.suppress(OSError):
+            path.unlink()
+            removed += 1
+    return removed
+
+
+def precompile(path: Path, env=None) -> tuple[Path, bool]:
+    """PATH's code object in CODE_CACHE: (its file, whether this call compiled it)."""
+    data = Path(path).read_bytes()
+    target = code_cache_file(data, env)
+    if target.is_file():
+        os.utime(target)  # the newest stays past prune_code_cache
+        return target, False
+    code = compile(data, os.fspath(Path(path).resolve()), "exec", dont_inherit=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    temp.write_bytes(marshal.dumps(code))
+    os.replace(temp, target)
+    prune_code_cache(env=env)
+    return target, True
+
+
+def cmd_precompile(files: list[str]) -> int:
+    for name in files or [__file__]:
+        started = time.monotonic()
+        target, compiled = precompile(Path(name))
+        print(f"{name}: {'compiled' if compiled else 'cached'} in {time.monotonic() - started:.2f} s -> {target}")
+    return 0
 
 
 if __name__ == "__main__":
