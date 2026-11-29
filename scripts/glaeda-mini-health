@@ -68,7 +68,8 @@ Each run checks, as the runner user and without sudo:
                                      maxfiles`), or a runner LaunchAgent's SoftResourceLimits NumberOfFiles, is under
                                      MAXFILES_FLOOR (10240, glaeda-cmux-runner RUNNER_NOFILE): macOS's stock 256.
                                      Every process launchd starts without its own limit inherits it, the shutdown
-                                     monitor included: cmux24, 2026-11-29 04:56Z, logged "Unable to spawn heap: 24
+                                     monitor included (/usr/sbin/spindump, the system LaunchDaemon com.apple.spindump,
+                                     whose plist sets none): cmux24, 2026-11-29 04:56Z, logged "Unable to spawn heap: 24
                                      (Too many open files)" for every process it tried to sample, so the shutdown
                                      that killed a job mid-step left no diagnosis. launchd's is root's (the fleet op
                                      maxfiles-floor raises it each boot); a runner's, glaeda-cmux-runner --apply
@@ -1996,7 +1997,7 @@ def check_maxfiles(mini: Mini) -> list[dict[str, Any]]:
     if got is not None and got[0] < MAXFILES_FLOOR:
         out.append(finding("maxfiles_low:launchd", "error",
                            f"launchd's soft open-files limit is {got[0]} (hard {got[1]}), under {MAXFILES_FLOOR}: "
-                           "every job it starts without its own limit, the shutdown monitor included, runs out "
+                           "every job it starts without its own limit, spindump (the shutdown monitor) included, runs out "
                            "of descriptors (EMFILE)", "impossible",
                            "root: the fleet op maxfiles-floor (glaeda-daemon-heal installs it) runs "
                            f"`launchctl limit maxfiles {MAXFILES_FLOOR} {got[1]}` at boot"))

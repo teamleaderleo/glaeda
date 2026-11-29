@@ -182,8 +182,9 @@ ONLINE_WAIT_S = 90
 WORKLOAD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 # The open files a runner and every job under it may hold (its LaunchAgent's or LaunchDaemon's SoftResourceLimits). A
 # launchd job without one gets launchd's stock soft limit, 256 on macOS, which a build or test that opens many files
-# or spawns many tools (xcodebuild, a simulator, a sampler) runs out of: cmux24, 2026-11-29, logged
-# "Unable to spawn heap: 24 (Too many open files)" for every process it tried to sample. 10240 is OPEN_MAX, under
+# or spawns many tools (xcodebuild, a simulator) runs out of. The same 256 is what made the shutdown monitor
+# (spindump, com.apple.spindump, a system LaunchDaemon outside this plist) log "Unable to spawn heap: 24 (Too many
+# open files)" on cmux24, 2026-11-29; that one is the fleet op maxfiles-floor's to raise. 10240 is OPEN_MAX, under
 # every Mac's kern.maxfilesperproc, so setrlimit never refuses it; the hard limit stays launchd's (unlimited).
 # glaeda-mini-health's maxfiles_low reads it back from each runner LaunchAgent and from launchd's own limit.
 RUNNER_NOFILE = 10240
