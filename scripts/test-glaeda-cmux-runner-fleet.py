@@ -62,6 +62,9 @@ if remote.startswith("/usr/bin/python3 - ") and "pool-node" in remote:  # POOL_U
     if host in os.environ.get("FAKE_PUBLISH_FAILS", "").split(","):
         sys.stderr.write("refusing: not a link this step made\\n"); sys.exit(1)
     print("published /Users/Shared/cmux-build-fleet/pool-node.d/1-2 generation abcdef012345"); sys.exit(0)
+if remote.startswith("/usr/bin/python3 - ") and "class-acceptance" in data:  # RECEIPT_POOL_XCODE
+    builds = json.loads(os.environ.get("FAKE_RECEIPT_BUILD", "{{}}"))
+    print(json.dumps(builds.get(host))); sys.exit(0)
 if " disk-shape " in remote:
     shapes = json.loads(os.environ.get("FAKE_DISK_SHAPE", "{{}}"))
     if host in shapes:
@@ -638,7 +641,8 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         row = json.loads(result.stdout)["members"][0]
         calls = [c for c in self.calls() if c["tool"] == "ssh"]
-        publish = [i for i, c in enumerate(calls) if c["remote"].startswith("/usr/bin/python3 - ")]
+        publish = [i for i, c in enumerate(calls) if c["remote"].startswith("/usr/bin/python3 - ")
+                   and "pool-node" in c["remote"]]
         self.assertEqual(len(publish), 1)
         self.assertIsNone(calls[publish[0]]["user"], "published as the member user")
         self.assertIn("m4pro-48 cmux-pr-runner /Users/Shared/cmux-build-fleet/pool-node", calls[publish[0]]["remote"])
@@ -746,6 +750,28 @@ class FleetTest(unittest.TestCase):
                 self.assertIn(f"glaeda-std-xcode-{pool}", summary["labels"])
                 self.assertTrue({"xcode-27.2", "xcode-26.6"} <= set(summary["labels"]))
                 self.assertEqual(summary["xcodeApps"][0], f"/Applications/Xcode_{pool}.app")
+
+    def test_the_plan_follows_the_members_own_class_receipt_xcode(self) -> None:
+        """RECEIPT_POOL_XCODE (glaeda#3212's gap): the member's own class receipt names the pool Xcode, not the
+        manifest's class acceptance. 2026-11-29: m4pro-48 re-accepted on 27B52 while the manifest said 17F113; the
+        fleet asked the gate with Xcode_26.6 (refused: drifted) and planned glaeda-std-xcode-26.6. A member with no
+        receipt read keeps the manifest's view."""
+        manifest = json.loads(json.dumps(MANIFEST))
+        manifest["defaults"]["xcode"]["apps"] = [
+            {"path": "/Applications/Xcode_27.2.app", "version": "27.2", "build": "27B52"},
+            {"path": "/Applications/Xcode_26.6.app", "version": "26.6", "build": "17F113"}]
+        manifest.setdefault("hardware", {}).setdefault("m4pro-48", {})["acceptance"] = {"xcode_build": "17F113"}
+        self.manifest.write_text(json.dumps(manifest))
+        result = self.fleet("--hosts", "mini-a,mini-b", FAKE_ELIGIBLE="mini-a,mini-b",
+                            FAKE_RECEIPT_BUILD=json.dumps({"mini-a": "27B52"}))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rows = {r["member"]: r for r in json.loads(result.stdout)["members"]}
+        self.assertEqual(rows["mini-a"]["receiptXcodeBuild"], "27B52")
+        self.assertEqual(rows["mini-a"]["pools"], ["glaeda-std-xcode-27.2"])
+        self.assertNotIn("receiptXcodeBuild", rows["mini-b"], "no receipt read: the manifest's acceptance stands")
+        checks = {c["host"]: c["remote"] for c in self.calls() if " check " in c["remote"]}
+        self.assertIn("--toolchain-xcode /Applications/Xcode_27.2.app", checks["mini-a"])
+        self.assertIn("--toolchain-xcode /Applications/Xcode_26.6.app", checks["mini-b"])
 
     def test_a_repo_dedicated_only_member_needs_no_org_group_but_every_other_member_does(self) -> None:
         """REPO_DEDICATED_ONLY: a dedicatedOnly member whose only runners are repository-scoped dedicated ones

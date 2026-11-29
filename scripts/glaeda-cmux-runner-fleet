@@ -307,6 +307,56 @@ def check(member: str, summary: dict[str, Any]) -> tuple[bool | None, str]:
     return code == 0, line.removeprefix("glaeda-cmux-runner-hook: ")
 
 
+# RECEIPT_POOL_XCODE (glaeda#3212's gap): pool labels and the gate's --toolchain-xcode follow the class receipt's
+# Xcode build, and the receipt that counts is the one on the member (glaeda-cmux-runner TOOLCHAIN_PIN_ORDER), not the
+# manifest's hardware.<class>.acceptance. A fleet plan from the manifest alone named the class's old pool Xcode for a
+# member whose receipt was re-accepted on another build (Xcode 27.2, 2026-11-29: m4pro-48 on 27B52 while the
+# manifest's class acceptance said 17F113), so check() asked its gate with the wrong app (refused: toolchain drifted)
+# and the plan's pool labels disagreed with what the member's own installer registers. Run by the member user's Apple
+# python3 (stdin; argv: hardware class): prints the receipt's toolchain.xcodeBuild as JSON, or null.
+RECEIPT_BUILD_READ = r"""
+import json, os, sys
+config = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"),
+                      "glaeda", "cmux-fleet", "class-acceptance", sys.argv[1] + ".json")
+try:
+    doc = json.load(open(config))
+except (OSError, ValueError):
+    doc = None
+tool = doc.get("toolchain") if isinstance(doc, dict) else None
+build = tool.get("xcodeBuild") if isinstance(tool, dict) else None
+print(json.dumps(build if isinstance(build, str) and build.strip() and build != "unknown" else None))
+"""
+
+
+def host_receipt_build(member: str, summary: dict[str, Any]) -> str | None:
+    """The xcodeBuild the member's own class receipt records (read over SSH as the member user), or None when it has
+    none or could not be asked (then the manifest's acceptance stands, as on the member)."""
+    hardware = summary.get("hardware")
+    if not isinstance(hardware, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", hardware):
+        return None
+    code, out, _ = run([*ssh_argv(member), f"/usr/bin/python3 - {_quote(hardware)}"], CHECK_TIMEOUT_S,
+                       stdin=RECEIPT_BUILD_READ)
+    try:
+        build = json.loads((out.strip().splitlines() or ["null"])[-1]) if code == 0 else None
+    except ValueError:
+        return None
+    return build if isinstance(build, str) and re.fullmatch(r"[0-9A-Za-z]+", build) else None
+
+
+def receipt_summary(member: str, summary: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
+    """The member's summary planned on its own class receipt's Xcode build (RECEIPT_POOL_XCODE): unchanged when the
+    receipt is unread or names the manifest's build, else member_labels again with accepted_build."""
+    build = host_receipt_build(member, summary)
+    rule = load_labels()
+    if not build or build == rule.accepted_xcode_build(manifest, summary.get("hardware")):
+        return summary
+    replanned, _ = rule.member_labels(manifest, member, lambda app: True, accepted_build=build)
+    if replanned is None:
+        return summary
+    replanned["receiptXcodeBuild"] = build
+    return replanned
+
+
 def disk_shape(member: str, summary: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     """LISTENER_DISK: the member's `glaeda-cmux-runner-hook disk-shape`, read-only over SSH like check(): (the JSON
     answer, "") or (None, why)."""
@@ -1335,6 +1385,7 @@ def member_instance_count(row: dict[str, Any]) -> int:
 def one_member(member: str, summary: dict[str, Any], args: argparse.Namespace, manifest: dict[str, Any],
                scratch: Path) -> dict[str, Any]:
     started = time.monotonic()
+    summary = receipt_summary(member, summary, manifest)
     pool_user = summary.get("poolUser") or None
     set_pool_user(member, pool_user)
     # POOL_USER: the node view the pool account's gate reads is published before that gate is asked (apply only)
@@ -1348,6 +1399,8 @@ def one_member(member: str, summary: dict[str, Any], args: argparse.Namespace, m
                            "capacityUnits": summary.get("capacityUnits"), "eligible": eligible, "gate": why}
     if pool_user:
         row["poolUser"] = pool_user
+    if summary.get("receiptXcodeBuild"):  # RECEIPT_POOL_XCODE: planned on the member's own receipt, not the manifest's
+        row["receiptXcodeBuild"], row["pools"] = summary["receiptXcodeBuild"], summary.get("pools") or []
     if unpublished:
         row["eligible"], row["action"] = False, f"node view failed: {unpublished}"
         return row
