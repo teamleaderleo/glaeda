@@ -40,14 +40,17 @@ FAKE_SSH = """#!{python}
 import json, os, sys, time
 log = os.environ["FAKE_LOG"]
 args = sys.argv[1:]
-user = None
-while args and args[0] in ("-o", "-l"):
+user = config = None
+while args and args[0] in ("-o", "-l", "-F"):
     if args[0] == "-l":
         user = args[1]
+    if args[0] == "-F":
+        config = args[1]
     args = args[2:]
 host, remote = args[0], " ".join(args[1:])
 data = sys.stdin.read()
-open(log, "a").write(json.dumps({{"tool": "ssh", "host": host, "user": user, "remote": remote, "stdin": data[:40]}}) + "\\n")
+open(log, "a").write(json.dumps({{"tool": "ssh", "host": host, "user": user, "remote": remote, "stdin": data[:40],
+                                  "config": config}}) + "\\n")
 if user and user in os.environ.get("FAKE_USER_DENIED", "").split(","):
     sys.stderr.write(user + "@" + host + ": Permission denied (publickey).\\n"); sys.exit(255)
 if host in os.environ.get("FAKE_DOWN", "").split(","):
@@ -257,6 +260,24 @@ class FleetTest(unittest.TestCase):
 
     def calls(self) -> list[dict]:
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def test_ssh_config_override_reaches_every_ssh_and_scp(self) -> None:
+        """$MINI_OPS_SSH_CONFIG (cmuxterm-hq mini-ops ssh_base's name): every ssh and scp takes it with -F, for a
+        host whose ~/.ssh cannot hold the ControlPath socket (huge-blue). Unset: no -F, as before."""
+        result = self.fleet("--apply")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.calls())
+        self.assertFalse([c for c in self.calls() if c["tool"] == "ssh" and c["config"]])
+        self.assertFalse([c for c in self.calls() if c["tool"] == "scp" and "-F" in c["argv"]])
+        self.log.unlink()
+        config = os.fspath(self.dir / "heal-ssh.conf")
+        result = self.fleet("--apply", MINI_OPS_SSH_CONFIG=config)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        ssh = [c for c in self.calls() if c["tool"] == "ssh"]
+        scp = [c for c in self.calls() if c["tool"] == "scp"]
+        self.assertTrue(ssh and scp)
+        self.assertEqual({c["config"] for c in ssh}, {config})
+        self.assertTrue(all(c["argv"][c["argv"].index("-F") + 1] == config for c in scp), scp)
 
     def test_plan_is_read_only_and_skips_ineligible(self) -> None:
         result = self.fleet()

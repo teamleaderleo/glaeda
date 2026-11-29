@@ -296,8 +296,9 @@ def remote(host: str, program: str, args: dict) -> dict:
     # -I: no user site-packages, no PYTHON* variables, and no ~/json.py shadowing the standard library.
     command = "/usr/bin/python3 -I - " + shlex.quote(json.dumps(args))
     try:
-        proc = subprocess.run([SSH, *SSH_OPTIONS, host, command], input=program, capture_output=True, text=True,
-                              timeout=REMOTE_TIMEOUT)
+        config = os.environ.get("MINI_OPS_SSH_CONFIG")  # as glaeda-mini-fleet ssh_argv: -F in place of ~/.ssh/config
+        proc = subprocess.run([SSH, *(["-F", config] if config else []), *SSH_OPTIONS, host, command], input=program,
+                              capture_output=True, text=True, timeout=REMOTE_TIMEOUT)
     except (OSError, subprocess.SubprocessError) as error:
         raise Failure(f"{host}: ssh {type(error).__name__}") from error
     if proc.returncode != 0:

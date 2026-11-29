@@ -4909,6 +4909,20 @@ class BalanceTest(Base):
         self.assertEqual(data["checkState"], "PENDING")
         self.assertIsNone(gg.verdict("pr", data))
 
+    def test_a_head_past_the_default_rest_pages_reads_incomplete_never_green(self) -> None:
+        """manaflow-ai/cmux heads carry 700 to 1400 check runs, past REST_CHECK_PAGES (5) pages of 100. At the default
+        pages, with every check read green, the REST read gives no verdict (incomplete), never green."""
+        self.assertLess(gg.REST_CHECK_PAGES * 100, 700)
+        checks = [workflow_check(f"job-{i}", 5) for i in range(700)]
+        self.gh.prs[("o", "r", 3)] = pr_node(3, checks=checks)
+        self.budgets(rest=(4000, 1800), graphql=(300, 3000))
+        gg.register("pr:o/r#3")
+        self.daemon.tick(NOW)
+        data = gg.read_cache("pr:o/r#3")["data"]
+        self.assertLess(len(data["checks"]), 700)
+        self.assertTrue(data["checksTruncated"])
+        self.assertEqual(data["checkState"], "PENDING")
+        self.assertIsNone(gg.verdict("pr", data))
     def test_a_cancel_whose_newer_run_is_past_the_rest_pages_is_superseded(self) -> None:
         """manaflow-ai/cmux#65652 at 209ff05d (CANCELS_BY_NAME): the concurrency group's cancel sat on the page read and
         the newer green run of its workflow past it, so a truncated REST read failed the head on a cancel. A shown cancel
@@ -40103,6 +40117,35 @@ class LandTest(Base):
 
     def test_a_stop_whose_pr_state_is_unread_still_tells_its_requester(self):
         self.stop_read_tells("HTTP 502: Bad Gateway")  # an unread state never swallows a stop
+
+    def test_a_stop_of_another_hosts_requester_whose_pr_state_is_unread_is_an_fyi(self):
+        # LAND_FAR_UNREAD_STOP_FYI: manaflow-ai/cmux#65427, 2026-11-28, taken back home and merged there; the far
+        # host's orphaned row kept stopping on old heads with the PR's state unread, 4 wakes after its merge notice.
+        # Still sent (an unread state never swallows a stop), as an inbox fyi; a requester here is woken as before.
+        def classes(requester: str) -> list[str]:
+            self.w.calls.clear()
+            self.w.view_err = None
+            self.pr(LA, checks=[("ci", "IN_PROGRESS", None)])
+            self.land(requester=requester)
+            e = self.tick()
+            self.w.cache[self.KEY]["dataAt"] = self.t - gg.LAND_STOP_STATE_FRESH - 1
+            self.w.view_err = "HTTP 502: Bad Gateway"
+            with self.q.lock:
+                self.q.stop(e, "own_red", "ci failed", "fix it")
+            e = self.tick()  # its held notice, sent unread
+            with self.q.lock:  # a second stop inside the unread pass's stopReadAt: told at once, still unread
+                e.update(state="waiting", stop=None)
+                self.q.stop(e, "checks_failed", "ci failed again", "fix it")
+            said = [c for c in self.w.sent() if c[3] == requester and "stopped" in c[-1]]
+            self.assertEqual(len(said), 2, said)
+            out = [c[c.index("--class") + 1] for c in said]
+            with self.q.lock:
+                self.q.entries.pop(self.KEY, None)
+            return out
+
+        with mock.patch.object(gg, "policy_host", return_value="host"):
+            self.assertEqual(classes("other/lane"), [gg.LAND_FORWARD_FYI_CLASS] * 2)
+            self.assertEqual(classes("host/lane"), [gg.LAND_NOTICE_CLASS] * 2)
 
     def test_a_stop_a_fresh_copy_reads_open_tells_at_once_and_reads_nothing(self):
         e = self.stale_open_row()

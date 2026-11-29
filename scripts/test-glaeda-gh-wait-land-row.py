@@ -212,6 +212,43 @@ class WaitPrSkipsOwnLandRow(unittest.TestCase):
                 self.assertEqual(len(ticks), 1)
                 self.assertEqual(json.loads(out.getvalue())["state"], end)
 
+    def test_a_wait_right_after_its_land_request_waits_on_the_row_it_becomes(self) -> None:
+        # LAND_REQUEST_ROW_WAIT: `land R#N; wait R#N` -- the request is not a row yet when the wait starts.
+        key = f"pr:{REPO}#44"
+        reqs = Path(HOME) / "land" / "requests"
+        reqs.mkdir(parents=True, exist_ok=True)
+        req = reqs / "1-detector.json"
+        req.write_text(json.dumps({"id": "1-detector", "op": "land", "target": f"{REPO}#44", "key": key}))
+        try:
+            ticks = []
+
+            def apply(_: float) -> None:  # the daemon's next tick: the request becomes a row
+                ticks.append(1)
+                req.unlink(missing_ok=True)
+                write_row(44, "queued")
+
+            with mock.patch.object(gg, "daemon_running", return_value=True):
+                row = gg.land_row_after_request(key, None, gg.Leash(60), sleep=apply)
+            self.assertIsNotNone(row)
+            self.assertEqual(row["key"], key)
+            self.assertEqual(len(ticks), 1)
+            # no request, or no daemon: the ordinary wait, at once
+            with mock.patch.object(gg, "daemon_running", return_value=True):
+                self.assertIsNone(gg.land_row_after_request(f"pr:{REPO}#45", None, gg.Leash(60),
+                                                            sleep=lambda _: self.fail("slept")))
+            req.write_text(json.dumps({"id": "2-detector", "op": "land", "target": f"{REPO}#46",
+                                       "key": f"pr:{REPO}#46"}))
+            with mock.patch.object(gg, "daemon_running", return_value=False):
+                self.assertIsNone(gg.land_row_after_request(f"pr:{REPO}#46", None, gg.Leash(60),
+                                                            sleep=lambda _: self.fail("slept")))
+            # a request the daemon never applies ends at the bound
+            with mock.patch.object(gg, "daemon_running", return_value=True), \
+                    mock.patch.object(gg, "LAND_REQUEST_ROW_WAIT", 0.0):
+                self.assertIsNone(gg.land_row_after_request(f"pr:{REPO}#46", None, gg.Leash(60),
+                                                            sleep=lambda _: None))
+        finally:
+            req.unlink(missing_ok=True)
+
     def test_the_row_wait_hands_a_forwarded_or_gone_row_back_to_the_ordinary_wait(self) -> None:
         row = write_row(43, "waiting")
         write_row(43, gg.LAND_FORWARDED)

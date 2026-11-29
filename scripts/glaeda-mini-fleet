@@ -278,10 +278,19 @@ SSH = "/usr/bin/ssh"
 # (lan_fallback). Every ssh this tool runs from here starts with it; a command run on a fleet host
 # (the share pipe's source -> peer hop) uses plain SSH, as that host has its own routes.
 SSH_LAN: list[str] = []  # ["-F", config] once lan_fallback finds a silent name
+# $MINI_OPS_SSH_CONFIG (the name cmuxterm-hq build-fleet/mini-ops runner.py ssh_base() reads): the ssh config this
+# Mac's ssh takes with -F instead of ~/.ssh/config, for a host whose ~/.ssh cannot hold the ControlPath socket
+# (huge-blue's read-only ~/.ssh mount). The LAN fallback's config includes it in place of ~/.ssh/config. Unset: as before.
+SSH_CONFIG_ENV = "MINI_OPS_SSH_CONFIG"
+
+
+def ssh_config() -> str | None:
+    return os.environ.get(SSH_CONFIG_ENV) or None
 
 
 def ssh_argv() -> list[str]:
-    return [SSH, *SSH_LAN]
+    config = ssh_config()
+    return [SSH, *(SSH_LAN or (["-F", config] if config else []))]
 
 
 LAN_PROBE_S = 3
@@ -823,7 +832,7 @@ def lan_fallback(manifest: dict[str, Any], names: list[str]) -> tuple[str | None
     if os.path.isfile(identity):
         text = text.replace("  StrictHostKeyChecking accept-new\n",
                             f"  StrictHostKeyChecking accept-new\n  IdentityFile {identity}\n")
-    text += "Host *\nInclude ~/.ssh/config\nInclude /etc/ssh/ssh_config\n"
+    text += f"Host *\nInclude {ssh_config() or '~/.ssh/config'}\nInclude /etc/ssh/ssh_config\n"
     fd, path = tempfile.mkstemp(prefix="glaeda-mini-fleet-lan.", suffix=".conf")
     with os.fdopen(fd, "w") as f:
         f.write(text)
