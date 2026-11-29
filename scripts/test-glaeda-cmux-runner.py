@@ -13683,6 +13683,7 @@ class GateTest(unittest.TestCase):
                 why = self.short(small_gate)
                 self.assertIn("RUNNER_JOBS_DISK", why or "", "10 GiB + 5.3 GiB for its own job is not free at 12")
                 free["gib"] = 7.5
+                self.enterContext(mock.patch.object(hook, "disk_run_log", return_value=self.tmp / "no-runs.jsonl"))
                 # under its own 8 GiB peak and the hard floor no small job fits: a full disk, held (DISK_FULL_NO_LISTEN)
                 self.assertEqual(small_gate.low_disk(),
                                  "disk full: under 8 GiB, where no job of this runner fits; reclaiming "
@@ -14211,6 +14212,22 @@ class GateTest(unittest.TestCase):
             self.assertEqual((stops, gate.watching), ([], (4343,)), "its Worker's exit freezes the listener too")
             gate.step()  # the job ended
         self.assertEqual(stops, [reserved])
+
+    def test_a_full_disk_names_what_holds_it(self) -> None:
+        """DISK_FULL_HOLDERS: the hold's reason names the biggest families the newest pressure pass that ran could not
+        reclaim; a skipped pass or another mode's line never stands in, and no line adds nothing."""
+        log = self.tmp / "disk-runs.jsonl"
+        self.assertEqual(hook.disk_holders(log), "", "no run log: nothing to name")
+        rows = [{"mode": "pressure", "blocked": {"old": 9.0}},
+                {"mode": "pressure", "blocked": {"hot-verify-cache": 2.8, "ios-sim-runtimes": 15.5, "nightly": 0.0,
+                                                 "ui-preview": 9.4, "seeds": 1.0}},
+                {"mode": "pressure", "skipped": "lock held", "blocked": {}},
+                {"mode": "report", "blocked": {"other": 50.0}}]
+        log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
+        self.assertEqual(hook.disk_holders(log),
+                         "; held by: ios-sim-runtimes 15.5 GiB, ui-preview 9.4 GiB, hot-verify-cache 2.8 GiB")
+        log.write_text(json.dumps({"mode": "pressure", "blocked": {}}) + "\n")
+        self.assertEqual(hook.disk_holders(log), "", "a pass that found nothing held names nothing")
 
     def test_a_full_disk_seen_during_a_job_stops_the_listener_as_the_job_ends(self) -> None:
         """DISK_FULL_NO_LISTEN at a job's end (review of glaeda#2188): a disk floor never watches or freezes a Worker,
@@ -15317,6 +15334,7 @@ class GateTest(unittest.TestCase):
                 mock.patch.object(gate, "evict_in_background") as cleanup, \
                 mock.patch.dict(os.environ, {hook.DISK_JOB_PEAK_ENV: "20", hook.RUNNER_JOB_DISK_ENV: os.fspath(disk)}):
             self.assertEqual(hook.full_disk_gib(), 15.3)
+            self.enterContext(mock.patch.object(hook, "disk_run_log", return_value=self.tmp / "no-runs.jsonl"))
             full = "disk full: under 15.3 GiB, where no job of this runner fits; reclaiming (DISK_FULL_NO_LISTEN)"
             self.assertEqual(gate.low_disk(), full, "above the hard floor, under the fleet's pause line: held")
             self.assertEqual(cleanup.call_args.args[1], 30.0, "reclaim aims at the runner's floor")
@@ -21967,6 +21985,85 @@ class DedicatedHookTest(unittest.TestCase):
         hook.write_want(marker, time.time(), ["units"], hook.TIER_NIGHTLY, klass=hook.EXCLUSIVE_CLASS)
         with mock.patch.object(hook.Gate, "low_disk", return_value="disk: 10 GiB free"):
             self.assertEqual(yielding.claimed(), "disk: 10 GiB free")
+
+    def nightly_mac(self) -> dict[str, Path]:
+        """A Mac with a dedicated nightly builder, two pool runners, a nightly slot and a trusted signing runner."""
+        flags = {"actions-runner-glaeda-nightly-only-xl-2": "--allowed-repo manaflow-ai/cmux --dedicated-admit /x/a.sh",
+                 "actions-runner-glaeda-3": "--allowed-owner manaflow-ai --capacity-units 30 --instance 3",
+                 "actions-runner-glaeda-4": "--allowed-owner manaflow-ai --capacity-units 30 --gateway-runner",
+                 "actions-runner-glaeda-5": "--capacity-units 30 --nightly-runner",
+                 "actions-runner-glaeda": "--capacity-units 30 --trusted-next-signing",
+                 "actions-runner-glaeda-6": "--capacity-units 30 --trusted-next-nightly"}
+        runners = {}
+        for name, flag in flags.items():
+            runner = self.dir / name
+            (runner / cr.HOOK_DIR).mkdir(parents=True)
+            (runner / cr.HOOK_DIR / "job-started.sh").write_text(f"#!/bin/bash\nexec python3 hook job-started {flag}\n")
+            runners[name] = runner
+        return runners
+
+    def test_nothing_else_starts_on_a_mac_while_its_nightly_builder_runs_a_job(self) -> None:
+        # Leo, 2026-11-12: "Nothing else on it: no light jobs on that machine during a nightly." ultra2, 2026-11-13
+        # 06:57Z: build-nightly-app ran on its nightly-only-xl runner beside four pool runners' PR jobs, load 53.
+        runners = self.nightly_mac()
+        builder, pool = runners["actions-runner-glaeda-nightly-only-xl-2"], runners["actions-runner-glaeda-3"]
+        self.assertTrue(hook.runner_scope(builder).dedicated)
+        worker = f"{builder}/bin/Runner.Worker spawnclient 160 163"
+        pool_worker = f"{pool}/bin.2.330.0/Runner.Worker spawnclient 159 162"
+        self.assertIsNone(hook.nightly_running(self.dir, commands=["/bin/zsh", pool_worker]), "a PR job is no nightly")
+        self.assertIn("nightly-only-xl-2 runs a job", hook.nightly_running(self.dir, commands=[worker]))
+        self.assertIsNone(hook.nightly_running(self.dir, skip=builder, commands=[worker]), "the builder itself")
+        self.assertIsNone(hook.nightly_running(self.dir / "elsewhere", commands=[worker]), "no builder: no read")
+
+        def gate(runner: Path) -> Any:
+            return hook.Gate(runner, os.fspath(self.dir / "host.lock"), os.fspath(self.dir / "reservation.json"),
+                             self.dir / "state", waiters=False)
+
+        why = "the nightly builder actions-runner-glaeda-nightly-only-xl-2 runs a job on this Mac"
+        with mock.patch.object(hook, "nightly_running", return_value=why) as running:
+            for name in ("actions-runner-glaeda-3", "actions-runner-glaeda-4"):  # a PR runner and a gateway runner
+                self.assertEqual(gate(runners[name]).nightly_alone(), why, name)
+                self.assertEqual(gate(runners[name]).claimed(), why, name)
+                # the fresh reading right before an idle listener's stop holds too (review of #1980: it did not)
+                self.assertEqual(gate(runners[name]).confirmed(), why, name)
+            self.assertEqual(running.call_args.args, (self.dir, runners["actions-runner-glaeda-4"]))
+            # the nightly's own runners never wait for it
+            for name in ("actions-runner-glaeda-nightly-only-xl-2", "actions-runner-glaeda-5", "actions-runner-glaeda",
+                         "actions-runner-glaeda-6"):
+                self.assertIsNone(gate(runners[name]).nightly_alone(), name)
+        # NEXT's app build on a --trusted-next-nightly runner counts as the nightly too
+        trusted = f"{runners['actions-runner-glaeda-6']}/bin/Runner.Worker spawnclient 1 2"
+        self.assertIn("glaeda-6 runs a job", hook.nightly_running(self.dir, commands=[trusted]))
+        # one ps per NIGHTLY_ALONE_READ_S, not per poll; a fresh reading always looks
+        held = gate(pool)
+        with mock.patch.object(hook, "nightly_running", side_effect=[why, None, None]) as running:
+            self.assertEqual((held.nightly_alone(), held.nightly_alone()), (why, why))
+            self.assertIsNone(held.nightly_alone(fresh=True))
+            self.assertEqual(running.call_count, 2)
+        # a process table that cannot be read holds nothing at the listener (job-started still waits)
+        with mock.patch.object(hook, "nightly_running", side_effect=subprocess.TimeoutExpired("ps", 30)):
+            self.assertIsNone(gate(pool).nightly_alone())
+
+    def test_job_started_waits_for_the_nightly_builders_job_then_starts(self) -> None:
+        why = "the nightly builder actions-runner-glaeda-nightly-only-xl-2 runs a job on this Mac"
+        owner = mock.Mock()
+        owner.gone.return_value = False
+        with mock.patch.object(hook.time, "sleep"):
+            with mock.patch.object(hook, "nightly_running", return_value=None):
+                self.assertEqual(hook.yield_to_nightly(self.dir, owner), "", "nothing to wait for")
+            with mock.patch.object(hook, "nightly_running", side_effect=[why, why, None]):
+                self.assertIn("for the nightly builder's job to end", hook.yield_to_nightly(self.dir, owner))
+            with mock.patch.object(hook, "nightly_running", return_value=why):
+                # bounded: a busy Mac makes a job slower, never fails it
+                self.assertIn("admitted anyway", hook.yield_to_nightly(self.dir, owner, cap=0.0))
+                owner.gone.return_value = True
+                self.assertEqual(hook.yield_to_nightly(self.dir, owner), hook.ABANDONED)
+            with mock.patch.object(hook, "nightly_running", side_effect=OSError("ps")):
+                self.assertEqual(hook.yield_to_nightly(self.dir, owner), "")
+            owner.gone.return_value = False
+            with mock.patch.object(hook, "nightly_running", return_value=None) as running:
+                hook.yield_to_nightly(self.dir, owner, skip=self.dir / "r")
+                self.assertEqual(running.call_args.args, (self.dir, self.dir / "r"), "never waits on its own runner")
 
 
 POOL_USER = "cmuxpool"
