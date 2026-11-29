@@ -46,7 +46,7 @@ JOB = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(?:#.*)?$")
 # (`github.event_name == 'push' && ...`) would send the fork to the hosted image too, and anything else (`vars`,
 # `needs`, `inputs`, `format()`, `github.event...`) could resolve to a hosted label the text never shows.
 OWNER_BODY = re.compile(
-    r"\s*github\.repository_owner\s*==\s*'manaflow-ai'\s*&&\s*'(?:cmux-fleet-linux-x64|blacksmith-[0-9]+vcpu-macos-[0-9.]+)'\s*\|\|\s*'[^']+'\s*",
+    r"\s*github\.repository_owner\s*==\s*'manaflow-ai'\s*&&\s*'(?:cmux-lane-host-linux|blacksmith-[0-9]+vcpu-macos-[0-9.]+)'\s*\|\|\s*'[^']+'\s*",
     re.DOTALL)
 MATRIX_BODY = re.compile(r"\s*matrix\.[A-Za-z_][A-Za-z0-9_-]*\s*", re.DOTALL)
 EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)

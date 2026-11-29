@@ -74,7 +74,7 @@ class Refuses(unittest.TestCase):
 
     def test_the_owner_form_must_send_the_fork_to_blacksmith(self) -> None:
         for runs_on in (
-            "    runs-on: ${{ github.repository_owner != 'manaflow-ai' && 'cmux-fleet-linux-x64' || 'ubuntu-24.04' }}\n",
+            "    runs-on: ${{ github.repository_owner != 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}\n",
             "    runs-on: ${{ github.repository_owner == 'someone' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}\n",
             "    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'ubuntu-latest' || 'ubuntu-24.04' }}\n",
             "    runs-on: ${{ github.event_name == 'push' && github.repository_owner == 'manaflow-ai'"
@@ -109,7 +109,7 @@ class Accepts(unittest.TestCase):
             "  b:\n"
             "    runs-on: blacksmith-16vcpu-ubuntu-2404-arm  # was ubuntu-24.04\n"
             "  d:\n"
-            "    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-fleet-linux-x64' || 'ubuntu-24.04' }}\n"
+            "    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}\n"
             "  e:\n"
             "    strategy:\n      matrix:\n        include:\n"
             "          - runner: \"${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-6vcpu-macos-15' || 'macos-15' }}\"\n"
@@ -130,7 +130,7 @@ class Accepts(unittest.TestCase):
 class FleetLabel(unittest.TestCase):
     def test_the_owner_form_refuses_a_blacksmith_linux_label(self) -> None:
         # Leo, 2026-11-29: "yeah generally don't keep teh bullshit labels around anymore anywhere": the fork's Linux
-        # jobs run on our own cmux-fleet-linux-x64 runners, so Blacksmith Linux in the owner form is a finding.
+        # jobs run on our own cmux-lane-host-linux runners, so Blacksmith Linux in the owner form is a finding.
         body = "  d:\n    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}\n"
         self.assertEqual(len(check(body)), 1)
 
