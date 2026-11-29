@@ -46039,6 +46039,9 @@ class LandForwardTest(Base):
         self.sent_batches: list[dict] = []
         self.asks: list[dict] = []  # the forwarding host's "outcomes" questions (forward_ask), apart from its sends
         self.exec_down = False
+        steps = mock.patch.object(gg, "LAND_ROW_VERIFY_STEPS", ())  # the row read-back reads once, no sleeps
+        steps.start()
+        self.addCleanup(steps.stop)
 
     def executor_serve(self, request: dict) -> dict:
         """The executor's `land serve` in this process, over its own BASE and with no executor of its own."""
@@ -46861,9 +46864,11 @@ class LandForwardTest(Base):
                 mock.patch.object(gg, "policy_host", return_value="cosmic"), \
                 mock.patch.object(gg, "LAND_JUDGE_PATHS", ()):  # no land_judge here: none is needed
             with contextlib.redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(gg.main(["land", "o/r#1", "--json"]), 0)
+                # this executor runs no daemon: its requests/ holds the request, no row, so it is not "queued"
+                self.assertEqual(gg.main(["land", "o/r#1", "--json"]), gg.EXIT_LAND_UNQUEUED)
             doc = json.loads(out.getvalue())
             self.assertEqual((doc["host"], doc["requester"], doc["state"]), ("big-exec", "cosmic/coord", "requested"))
+            self.assertIs(doc["rowVerified"], False)
             self.assertEqual(list(gg.LandQueue.requests_dir().glob("*.json")) if gg.LandQueue.requests_dir().is_dir()
                              else [], [])  # nothing waits here
             x = self.executor_queue()
@@ -46884,7 +46889,7 @@ class LandForwardTest(Base):
             # The executor unreachable: the land waits here, for the daemon to forward.
             self.exec_down = True
             with contextlib.redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(gg.main(["land", "o/r#2"]), 0)
+                self.assertEqual(gg.main(["land", "o/r#2"]), gg.EXIT_LAND_UNQUEUED)  # staged here, no row yet
             self.assertIn("forwards it to big-exec", out.getvalue())
             self.assertEqual(len(list(gg.LandQueue.requests_dir().glob("*.json"))), 1)
         self.assertEqual(self.w.explains(), [])
@@ -46950,8 +46955,9 @@ class LandForwardTest(Base):
                 mock.patch.object(gg, "daemon_running", return_value=True), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(gg.cmd_land_forwarded(list(self.EXEC), "o/r#1", [], "cosmic/coord", "", 0, False),
-                             gg.EXIT_OK)
+                             gg.EXIT_LAND_UNQUEUED)  # staged here: no row anywhere yet
         self.assertIn(f"forwards it to {gg.land_forward_name(list(self.EXEC))}", out.getvalue())
+        self.assertIn("NOT queued yet", out.getvalue())
         self.assertIn(f"do not reach {gg.land_forward_name(list(self.EXEC))} directly", out.getvalue())
 
     def test_a_forward_runs_its_executor_with_the_control_slot_marker(self):
@@ -46968,14 +46974,80 @@ class LandForwardTest(Base):
         self.assertEqual(seen["env"].get("PATH"), os.environ.get("PATH"))
 
     def test_a_remote_wait_that_ends_with_the_land_still_going_is_a_timeout(self):
-        """Review F1: `land --wait N` forwarded, the executor answering "requested" with no entry, exited 0."""
+        """Review F1: `land --wait N` forwarded, the executor answering "requested" with no entry, exited 0. Its
+        status reads show no row either, so it is EXIT_LAND_UNQUEUED, not a queued land; with a row it is the wait's
+        timeout (the land still going)."""
         answer = {"ok": True, "state": "requested", "entry": None, "requester": "cosmic/coord", "key": self.KEY}
         with mock.patch.object(gg, "land_forward", return_value=answer), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gg.cmd_land_forwarded(list(self.EXEC), "o/r#1", [], "cosmic/coord", "", 5, False),
+                             gg.EXIT_LAND_UNQUEUED)
+            self.assertEqual(gg.cmd_land_forwarded(list(self.EXEC), "o/r#1", [], "cosmic/coord", "", 0, False),
+                             gg.EXIT_LAND_UNQUEUED)
+        row = {"key": self.KEY, "state": "waiting", "requestId": "r-1", "history": []}
+
+        def forward(command, request, *a, **k):
+            return {"entries": [row]} if request.get("op") == "status" else answer
+        with mock.patch.object(gg, "land_forward", side_effect=forward), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(gg.cmd_land_forwarded(list(self.EXEC), "o/r#1", [], "cosmic/coord", "", 5, False),
                              gg.EXIT_TIMEOUT)
             self.assertEqual(gg.cmd_land_forwarded(list(self.EXEC), "o/r#1", [], "cosmic/coord", "", 0, False),
                              gg.EXIT_OK)
+
+    def test_land_says_queued_only_once_its_row_reads_back(self):
+        """cmuxterm-hq#40023, 2026-11-29: its lane reported "land queued" while the executor's `land status` said
+        "nothing queued" (Leo-Ask-Trace ask-ad0c5d2484). The executor's answer (ok, "requested", no entry) is not a
+        row: `land` reads the row back from the executor's queue and says queued only when one is open there."""
+        answer = {"ok": True, "state": "requested", "entry": None, "requester": "cosmic/coord", "key": self.KEY,
+                  "request": "r-1"}
+        reads = {"status": 0}
+        for rows, rc, said in (([], gg.EXIT_LAND_UNQUEUED, "NOT queued yet"),
+                               ([{"key": self.KEY, "state": "merged", "requestId": "old"}], gg.EXIT_LAND_UNQUEUED,
+                                "no row and no pending request"),
+                               ([{"key": self.KEY, "state": "queued", "requestId": "r-1", "history": []}], gg.EXIT_OK,
+                                gg.LAND_HANDED_OFF)):
+            def forward(command, request, *a, rows=rows, **k):
+                if request.get("op") == "status":
+                    reads["status"] += 1
+                    return {"entries": rows, "pending": []}
+                return answer
+            with mock.patch.object(gg, "land_forward", side_effect=forward), \
+                    mock.patch.object(gg, "LAND_ROW_VERIFY_STEPS", (0.0,)), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(gg.cmd_land_forwarded(list(self.EXEC), "o/r#1", [], "cosmic/coord", "", 0, False),
+                                 rc, rows)
+            self.assertIn(said, out.getvalue())
+            if rc != gg.EXIT_OK:
+                self.assertNotIn(gg.LAND_HANDED_OFF, out.getvalue())
+                self.assertIn("land status o/r#1", out.getvalue())
+        self.assertGreaterEqual(reads["status"], 3)
+        # --json says it in a field a lane report reads
+        with mock.patch.object(gg, "land_forward", side_effect=lambda c, r, *a, **k: (
+                {"entries": [], "pending": [{"key": self.KEY}]} if r.get("op") == "status" else answer)), \
+                mock.patch.object(gg, "LAND_ROW_VERIFY_STEPS", ()), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(gg.cmd_land_forwarded(list(self.EXEC), "o/r#1", [], "cosmic/coord", "", 0, True),
+                             gg.EXIT_LAND_UNQUEUED)
+        doc = json.loads(out.getvalue())
+        self.assertIs(doc["rowVerified"], False)
+        self.assertIn("requests/", doc["rowMissing"])
+
+    def test_land_row_check_waits_its_steps_then_gives_up(self):
+        """The read-back is bounded: at once, then each step, never past LAND_ROW_VERIFY_S."""
+        slept = []
+        steps = mock.patch.object(gg, "LAND_ROW_VERIFY_STEPS", (1.0, 2.0, 4.0, 8.0, 15.0))
+        steps.start()
+        self.addCleanup(steps.stop)
+        with mock.patch.object(gg, "land_forward", return_value={"entries": []}):
+            row, why = gg.land_row_check(self.KEY, "r", list(self.EXEC), pause=slept.append)
+        self.assertIsNone(row)
+        self.assertLessEqual(sum(slept), gg.LAND_ROW_VERIFY_S)
+        self.assertEqual(slept, list(gg.LAND_ROW_VERIFY_STEPS))
+        late = iter([{"entries": []}, {"entries": [{"key": self.KEY, "state": "waiting"}]}])
+        with mock.patch.object(gg, "land_forward", side_effect=lambda *a, **k: next(late)):
+            row, why = gg.land_row_check(self.KEY, "r", list(self.EXEC), pause=slept.append)
+        self.assertEqual((row["state"], why), ("waiting", ""))
 
     def test_a_forwarded_land_never_waits_past_the_reach_bound(self):
         """#53013 (2026-11-24): `land --wait 1500 --max 3000` forwarded through reach rode reach's 1800 s bound and died
@@ -46984,7 +47056,7 @@ class LandForwardTest(Base):
         with mock.patch.object(gg, "land_forward", return_value=answer) as sent, \
                 contextlib.redirect_stdout(io.StringIO()):
             gg.cmd_land_forwarded(list(self.EXEC), "o/r#1", [], "cosmic/coord", "", 1500, False, ceiling=3000)
-        req, deadline = sent.call_args.args[1], sent.call_args.args[2]
+        req, deadline = sent.call_args_list[0].args[1], sent.call_args_list[0].args[2]  # then its row read-back
         self.assertLessEqual(req["wait"], gg.LAND_FORWARD_MAX_WAIT)
         self.assertLessEqual(req["max"], gg.LAND_FORWARD_MAX_WAIT)
         self.assertLess(deadline, gg.LAND_FORWARD_REACH_BOUND)
@@ -47055,7 +47127,7 @@ class LandForwardTest(Base):
                 mock.patch.object(gg, "land_forward", side_effect=fwd), \
                 mock.patch.object(gg, "policy_host", return_value="cosmic"), \
                 contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(gg.main(["land", "o/r#1", "--notify", "cosmic/coord"]), 0)
+            self.assertEqual(gg.main(["land", "o/r#1", "--notify", "cosmic/coord"]), gg.EXIT_LAND_UNQUEUED)
             self.assertEqual(gg.main(["land", "cancel", "o/r#1"]), 0)
         self.assertEqual(list(gg.LandQueue.requests_dir().glob("*.json")), [])
         self.assertEqual(len(list((self.exec_base / "land" / "requests").glob("*.json"))), 2)
