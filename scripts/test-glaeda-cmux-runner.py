@@ -18481,8 +18481,9 @@ class RunnerTest(unittest.TestCase):
         doc = self.invoke("--refresh-hooks", "--apply")
         self.assertEqual(doc["runners"][0]["state"], "deferred")
         self.assertEqual((hooks / cr.HOOK_NAME).read_text(), self.OLDER_HOOK)
-        self.assertEqual(len(reads), 2, "the first runs list and its one retry, then the hold keeps the old hook")
-        self.assertEqual(reads[0], reads[1])
+        lists = [u for u in reads if u != cr.SIGN_HOLD_RATE_URL]  # the free /rate_limit look is not a list read
+        self.assertEqual(len(lists), 2, "the first runs list and its one retry, then the hold keeps the old hook")
+        self.assertEqual(lists[0], lists[1])
         self.assertEqual(len(doc["signHold"]), 1)
         self.assertIn("could not read", doc["signHold"][0])
         self.assertIn("after one retry", doc["signHold"][0])
