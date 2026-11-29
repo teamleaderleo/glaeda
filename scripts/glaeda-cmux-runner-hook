@@ -785,6 +785,10 @@ TREE_BUILD_CALLERS = ("cmux-tui-artifacts.yml", "cmux-tui-nightly.yml", "cmux-tu
 # on glaeda-7) and was cancelled by its job timeout, holding the feat-cmux-next batch (and every base-red row's
 # clearing) 3 h.
 STEP_TABLE_CALLERS = ("pr-router.yml", "cmux-next-post-merge.yml")
+# PREBUILD_RESERVE (docs/CMUX_MINI_RUNNER.md 2n): defined here, before the class table that names them.
+RESERVED_JOBS = (("nightly.yml", "nightly-next-one"),)
+PREBUILD_JOBS = (("nightly.yml", "nightly-next-prebuild"),)
+PREBUILD_CLASS = "prebuild-guest"
 WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds the FFI xcframework, then xcodebuild tests
                         # in one booted simulator, so a simulator step's units and the simulator token. As an unknown
                         # job it was a compile (5 units, persistent-dd and a canonical root, no simulator token).
@@ -961,7 +965,8 @@ WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds
                         ("nightly.yml", "verify-nightly-identity-legacy"): "light",
                         # SIGNING_JOBS: the jobs that import the Developer ID key into a temporary keychain take the
                         # whole mini (the exclusive class, below).
-                        **{key: "exclusive" for key in SIGNING_JOBS}}
+                        **{key: "exclusive" for key in SIGNING_JOBS},
+                        **{key: PREBUILD_CLASS for key in PREBUILD_JOBS}}
 # root: the canonical root (/private/tmp/cmux-ci) that compiles build in and that app-host test consumers
 # restore a product into with rm -rf of its src, so one root job per root per mini (cmux#14338 adds a second).
 # product (cli-product-tests) runs its XCTest bundle through the same user testmanagerd as the gui jobs, so it
@@ -1121,6 +1126,30 @@ EXCLUSIVE_CAPACITY_WAIT_S = 300.0  # NIGHTLY_CAPACITY_WAIT_S: the same owned-poo
 # it fits in the job's timeout-minutes (160) with its signing and Apple's 20 min notarization wait.
 SIGNING_DRAIN_WAIT_S = 3600.0
 JOB_CLAIM_ENV = "GLAEDA_JOB_CLAIM"
+# PREBUILD_RESERVE (Leo, 2026-11-25, on the nightly's publishing and notarizing: "the publishing notarizing step, like
+# that doesn't need to take over the entire machine ... give it relatively ample for its needs, reservations ...
+# Just keep the train going like 24/7, constantly. And, making sure that like these asynchronous things, like they
+# don't randomly wait each other forever and deadlock"). nightly.yml's nightly-next-one (RESERVED_JOBS) signs,
+# notarizes and publishes run N for ~30 min while it holds the whole mini; run N+1's compile waits behind it. With
+# prebuild units configured (the fleet file PREBUILD_UNITS_FILE or $GLAEDA_PREBUILD_UNITS, a positive integer R; absent
+# or 0 leaves everything exactly as before) nightly-next-one still takes the exclusive class (every token, the gui and
+# fast and gateway tokens: no PR job, ci-step or idle lane runs beside it) but leaves R units free and holds the
+# reserve token (RESERVE_TOKEN), and exports GLAEDA_JOB_CLAIM=reserved instead of exclusive. Only nightly.yml's
+# nightly-next-prebuild (PREBUILD_CLASS, a compile-only job of the signing guest user, which cannot reach the keys)
+# takes those R units, one at a time (PREBUILD_TOKEN): every other class is refused while the reserve token is held
+# (take_capacity), so the mini stays closed to everything but that one guest compile. A mini with fewer than
+# R + PREBUILD_MIN_REST units behaves exactly as exclusive.
+# Bounds, each a PATCH: the guest waits PREBUILD_CAPACITY_WAIT_S for its units then is refused (nightly-next-one
+# compiles for itself; ROOT FIX: a per-run lease the signer and the compile both hold, so neither waits on a ledger
+# poll). The reserved job waits the same SIGNING_DRAIN_WAIT_S as any signing job for total-R free units; it never
+# waits for a running guest to end (the guest holds only the R units it leaves) and never kills one.
+RESERVED_CLAIM = "reserved"
+PREBUILD_TOKEN = "prebuild"
+RESERVE_TOKEN = "reserve"
+PREBUILD_UNITS_DEFAULT = 6
+PREBUILD_MIN_REST = 4
+PREBUILD_UNITS_FILE = "prebuild-units"
+PREBUILD_CAPACITY_WAIT_S = 300.0  # PATCH: a guest that cannot start in 5 min is refused, its run compiles itself
 # The sha256 of this hook file, written beside JOB_CLAIM_ENV: a job that holds the whole mini can tell which hook
 # admitted it (cmux's signing jobs accept only hooks that wait out an earlier job's leftover processes).
 HOOK_SHA_ENV = "GLAEDA_HOOK_SHA256"
@@ -1128,7 +1157,8 @@ CLASS_COST: dict[str, tuple[int, tuple[str, ...]]] = {
     "compile": (5, ("persistent-dd", "root")), "gui": (1, ("gui", "root")), "product": (1, ("gui", "root")),
     "compile-gui": (4, ("root",)), "gui-step": (1, ("gui", "root")),
     "isolated": (4, ()), "simulator": (1, ("simulator",)), "light": (2, ()), "seed": (5, ()),
-    "fast": (0, FAST_TOKENS), "exclusive": (EXCLUSIVE_UNITS, (*FAST_TOKENS, "gui", *GATEWAY_TOKENS)),
+    "fast": (0, FAST_TOKENS), PREBUILD_CLASS: (PREBUILD_UNITS_DEFAULT, (PREBUILD_TOKEN,)),
+    "exclusive": (EXCLUSIVE_UNITS, (*FAST_TOKENS, "gui", *GATEWAY_TOKENS)),
     # a gateway runner's thin client (GATEWAY): no shared unit, any one gateway token
     GATEWAY_CLASS: (0, (GATEWAY_TOKEN_KIND,)),
     # a simulator ci-step (STEP_COST_CLASS): it builds the app it then runs (cmux-next-ios-sim.sh), so it costs an
@@ -1378,6 +1408,27 @@ def _need_cores(cores_p90: float | None, base_units: int) -> int | None:
     return 0 if base_units == 0 else max(1, math.ceil(cores_p90))
 
 
+def prebuild_reserve_units() -> int:
+    """R: the units nightly-next-one leaves free for the prebuild guest (PREBUILD_RESERVE); 0 when off. Read at each
+    admission, so writing or removing the fleet file turns it on or off with no runner restart."""
+    raw = os.environ.get("GLAEDA_PREBUILD_UNITS")
+    if raw is None:
+        with contextlib.suppress(OSError):
+            raw = (Path(FLEET_DIR) / PREBUILD_UNITS_FILE).read_text().strip()
+    try:
+        return max(0, int(raw or 0))
+    except ValueError:
+        return 0
+
+
+def reserve_for_job(klass: str, workflow: str, job: str, repo: str | None, home_repo: str, total: int) -> int:
+    """The units a RESERVED_JOBS job leaves free on a mini of `total` units, else 0 (PREBUILD_RESERVE)."""
+    if klass != EXCLUSIVE_CLASS or (workflow, job) not in RESERVED_JOBS or is_guest(repo, home_repo):
+        return 0
+    reserve = prebuild_reserve_units()
+    return reserve if reserve > 0 and total >= reserve + PREBUILD_MIN_REST else 0
+
+
 def job_need(klass: str, job: str, repo: str | None, home_repo: str = DEFAULT_HOME_REPO, workflow: str = "",
              needs: Any = _LOAD) -> Need:
     """The cores and RAM this job is estimated to need (CAPACITY_ARITHMETIC)."""
@@ -1385,6 +1436,8 @@ def job_need(klass: str, job: str, repo: str | None, home_repo: str = DEFAULT_HO
     key = (workflow, job) if not is_guest(repo, home_repo) else ((repo or "").lower(), workflow, job)
     if klass == EXCLUSIVE_CLASS:
         return Need(EXCLUSIVE_UNITS)
+    if klass == PREBUILD_CLASS:  # exactly what nightly-next-one leaves free (PREBUILD_RESERVE)
+        return Need(prebuild_reserve_units() or PREBUILD_UNITS_DEFAULT)
     if needs is _LOAD:
         needs = load_job_needs()[0]
     if not needs:
@@ -3880,7 +3933,7 @@ def trusted_refusal(event_name: str | None, ref: str | None, repository: str | N
         # other signer now). They take the exclusive class here like on any mini (SIGNING_JOBS). ONE_MINI_NIGHTLY:
         # on a dispatch of that exact nightly.yml too, which cmux's one-mini mode also sends here.
         if exact and event_name in ("push", "workflow_dispatch") and trusted_next_signing \
-                and ("nightly.yml", job) in SIGNING_JOBS:
+                and (("nightly.yml", job) in SIGNING_JOBS or ("nightly.yml", job) in PREBUILD_JOBS):
             return None
         return ("untrusted: NEXT nightly needs its exact nightly.yml "
                 + " or ".join(filter(None, ("build-nightly-app push on attempt 1" if trusted_next_nightly else "",
@@ -5382,19 +5435,22 @@ def export_job_claim(capacity_units: int, taken: dict[str, Any], note: str) -> s
     job holding the fleet host lock itself (a mini without weighted capacity). Nothing for any other job, and nothing
     when there is no $GITHUB_ENV. Returns a note, or ''."""
     if capacity_units > 0:
-        whole = taken.get("class") == EXCLUSIVE_CLASS and taken.get("units") == capacity_units
+        whole = (taken.get("class") == EXCLUSIVE_CLASS
+                 and taken.get("units") == capacity_units - int(taken.get("reserve") or 0))
     else:
         whole = note.startswith(HOST_LOCK_HELD)  # take_host_lock's own note: never a dedicated runner's, which holds nothing
     target = os.environ.get("GITHUB_ENV")
     if not whole or not target:
         return ""
     with contextlib.suppress(OSError):
-        lines = f"{JOB_CLAIM_ENV}={EXCLUSIVE_CLASS}\n"
+        claim = RESERVED_CLAIM if taken.get("reserve") else EXCLUSIVE_CLASS  # PREBUILD_RESERVE
+        lines = f"{JOB_CLAIM_ENV}={claim}\n"
         with contextlib.suppress(OSError):  # an unreadable hook writes no sha, and a job that needs one refuses itself
             lines += f"{HOOK_SHA_ENV}={hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()}\n"
         with open(target, "a", encoding="utf-8") as env_file:
             env_file.write(lines)
-        return f"{JOB_CLAIM_ENV}={EXCLUSIVE_CLASS} for the job (it holds the whole mini)"
+        return (f"{JOB_CLAIM_ENV}={claim} for the job (it holds the whole mini"
+                + (f" but {taken['reserve']} units for the prebuild guest)" if taken.get("reserve") else ")"))
     return ""
 
 
@@ -8596,6 +8652,10 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
         if klass == EXCLUSIVE_CLASS and gui_token != "gui":
             tokens = (*tokens, "gui")  # the idle fuzzer looks at gui.token itself: hold it whatever this runner's is
     units = min(units, total)
+    reserve = reserve_for_job(klass, workflow, job, repo, home_repo, total)
+    if reserve:  # PREBUILD_RESERVE: every token, but R units stay free for the one prebuild guest
+        units = total - reserve
+        tokens = (*tokens, RESERVE_TOKEN)
     if busy and klass != EXCLUSIVE_CLASS:  # FAST_TIER_BUSY: nothing shared is taken; a signing job never runs busy
         if signing := exclusive_claim(capacity_dir):  # and nothing runs busy beside one (SIGNING_DRAIN)
             return False, f"capacity: {signing}"
@@ -8605,6 +8665,10 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
     # A 0-unit token class (fast, gateway: thin clients bounded by their tokens, whose gates never look at the shared
     # ledger) takes none, so it never waits behind a waiter for units.
     chunks = mem_total if klass == EXCLUSIVE_CLASS else mem_chunks(need.mib) if units > 0 else 0
+    if mem_total and total > 0 and klass == PREBUILD_CLASS:  # PREBUILD_RESERVE: its units' share of the RAM
+        chunks = min(mem_total, math.ceil(mem_total * units / total))
+    elif mem_total and reserve:  # and the reserved signer leaves that share free
+        chunks = mem_total - min(mem_total, math.ceil(mem_total * reserve / total))
     if mem_total and chunks > mem_total:
         # more than the host's RAM less the floor: it takes all of it, so it runs only when the host is otherwise
         # RAM-idle (such jobs run on 16 GiB hosts today; the memory-pressure gate still guards them)
@@ -8653,6 +8717,11 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
             return False, f"{job or 'this job'} is already admitted"
         if taken_out is not None:
             taken_out.update(wants=list(tokens), need=units, mem=chunks)  # need, mem: STEP_BACKFILL
+        if klass not in (PREBUILD_CLASS, EXCLUSIVE_CLASS) and not probe(capacity_dir / f"{RESERVE_TOKEN}.token"):
+            # PREBUILD_RESERVE: the reserved signing job's R spare units belong to the prebuild guest alone
+            if taken_out is not None:
+                taken_out["wants"] = ["units"]
+            return False, f"capacity: a signing job holds this mini (its spare units are the prebuild guest's) ({job or 'unknown job'} is {klass})"
         # the gui runner's job that fits in the reserve its gate holds takes the reserved unit, which no waiter here
         # could take
         own_reserve = gui_token if gui_runner else FRESH_RESERVE_TOKEN if fresh_runner else None
@@ -8805,7 +8874,7 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
         # every job but a reserving runner's own leaves the idle reserves free (GUI_RESERVE, FRESH_RESERVE_TOKEN); a
         # nightly job keeps none (FEED_FIRST)
         def kept_now() -> int:
-            return 0 if tier == TIER_NIGHTLY or busy else reserve_for(gui_reserved(capacity_dir, own_reserve), units,
+            return 0 if tier == TIER_NIGHTLY or busy or klass in (PREBUILD_CLASS, EXCLUSIVE_CLASS) else reserve_for(gui_reserved(capacity_dir, own_reserve), units,
                                                                               total)
 
         kept = kept_now()
@@ -8890,7 +8959,7 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
             note += (f"; admitted though a fleet build waits for the host (pid {handed_past}): GitHub handed this job "
                      "here, so it runs, and the build gets the host when it ends")
         if held and taken_out is not None:
-            taken_out.update(units=units, units_total=total, tokens=list(taken), **{"class": klass})
+            taken_out.update(units=units, units_total=total, tokens=list(taken), reserve=reserve, **{"class": klass})
             if mem_total:
                 taken_out.update(mem_gib=chunks, mem_total_gib=mem_total, need_source=need.source)
         if held and gui_token in taken:
@@ -18508,6 +18577,11 @@ def main(argv: list[str] | None = None) -> int:
                       + ("holding every other admission here meanwhile, then is refused so the run's Blacksmith job "
                          "signs" if drain_bound == SIGNING_DRAIN_WAIT_S else
                          "then is refused so its re-run takes Blacksmith"), flush=True)
+            if claim_class == PREBUILD_CLASS:
+                cap = bounded_wait(cap, PREBUILD_CAPACITY_WAIT_S)
+                print(f"{PREFIX}: a prebuild guest: it takes {prebuild_reserve_units() or PREBUILD_UNITS_DEFAULT} units "
+                      f"and the prebuild token, waits {PREBUILD_CAPACITY_WAIT_S:g} s at most, then is refused so its "
+                      "run's signer compiles for itself (PATCH; root fix: a per-run lease)", flush=True)
             if (tier != TIER_NIGHTLY and claim_class != EXCLUSIVE_CLASS and not args.nightly_runner
                     and not args.trusted_next_signing and not args.trusted_next_nightly and not args.dedicated_admit):
                 # NIGHTLY_ALONE's backstop: the gate held this runner off while the nightly builder ran, but a job

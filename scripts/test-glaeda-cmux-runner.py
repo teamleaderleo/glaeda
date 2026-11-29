@@ -4222,6 +4222,106 @@ class HookTest(unittest.TestCase):
         self.assertEqual(hook.stray_note([3, 1, 2], {3: "a", 1: "b", 2: "a"}), "pids 3, 2 in a; pids 1 in b")
         self.assertEqual(hook.stray_note([4], {}), "pids 4 in ?")
 
+    def reserve_take(self, job: str, total: int = 14, **kwargs: object) -> tuple[bool, str, dict]:
+        """take_capacity for a nightly.yml job on a fresh ledger, its locks kept until the test ends (hold mocked)."""
+        self.fleet()
+        kept: list[int] = getattr(self, "reserve_fds", None) or []
+        self.reserve_fds = kept
+        self.addCleanup(lambda: hook.close_all(kept))
+        taken: dict = {}
+
+        def held(fds: list[int], *args: object, **kw: object) -> tuple[bool, str]:
+            kept.extend(fds)
+            return True, "held"
+
+        with mock.patch.object(hook, "fair_turn", return_value=None), \
+                mock.patch.object(hook, "yield_idle_fuzz", return_value=""), \
+                mock.patch.object(hook, "hold", side_effect=held):
+            ok, why = hook.take_capacity(os.fspath(self.dir / "fleet" / "host.lock"), self.dir / "capacity", total,
+                                         job, os.getpid(), self.dir / "state", workflow="nightly.yml",
+                                         taken_out=taken, **kwargs)
+        return ok, why, taken
+
+    def test_prebuild_reserve_leaves_units_for_one_guest_and_nothing_else(self) -> None:
+        """PREBUILD_RESERVE: with R configured, nightly-next-one holds every token and total-R units and claims
+        `reserved`; only the prebuild guest takes the R units, one at a time; every other class is refused."""
+        github_env = self.dir / "env"
+        with mock.patch.dict(os.environ, {"GLAEDA_PREBUILD_UNITS": "6", "GITHUB_ENV": os.fspath(github_env)}):
+            ok, why, taken = self.reserve_take("nightly-next-one")
+            self.assertTrue(ok, why)
+            self.assertEqual((taken["units"], taken["reserve"], taken["class"]), (8, 6, "exclusive"))
+            self.assertIn(hook.RESERVE_TOKEN, taken["tokens"])
+            self.assertIn("GLAEDA_JOB_CLAIM=reserved", hook.export_job_claim(14, taken, why))
+            self.assertIn("GLAEDA_JOB_CLAIM=reserved\n", github_env.read_text())
+            self.assertNotIn("GLAEDA_JOB_CLAIM=exclusive", github_env.read_text())
+            # a PR job that would fit the six spare units is refused, never queued into them
+            ok, why, _ = self.reserve_take("swift-package-tests")
+            self.assertFalse(ok)
+            self.assertIn("capacity: a signing job holds this mini", why)
+            # a second signer finds the tokens taken
+            ok, why, _ = self.reserve_take("sign-nightly-identity-legacy", klass="exclusive")
+            self.assertFalse(ok, why)
+            # the guest takes the spare units and the prebuild token, and a second guest waits
+            ok, why, guest = self.reserve_take("nightly-next-prebuild")
+            self.assertTrue(ok, why)
+            self.assertEqual((guest["units"], guest["class"], guest["tokens"]), (6, hook.PREBUILD_CLASS, ["prebuild"]))
+            self.assertEqual(hook.export_job_claim(14, guest, why), "")
+            ok, why, _ = self.reserve_take("nightly-next-prebuild")
+            self.assertFalse(ok, why)
+            self.assertTrue(why.startswith("capacity:"), "a retryable, bounded capacity refusal")
+
+    def test_prebuild_reserve_is_off_without_units_and_on_a_small_mini(self) -> None:
+        for env, total in (({}, 14), ({"GLAEDA_PREBUILD_UNITS": "0"}, 14), ({"GLAEDA_PREBUILD_UNITS": "6"}, 9),
+                           ({"GLAEDA_PREBUILD_UNITS": "junk"}, 14)):
+            with self.subTest(env=env, total=total), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(hook, "FLEET_DIR", os.fspath(self.dir / "no-fleet")):
+                self.assertEqual(hook.reserve_for_job("exclusive", "nightly.yml", "nightly-next-one", None,
+                                                      hook.DEFAULT_HOME_REPO, total), 0)
+        github_env = self.dir / "env2"
+        with mock.patch.dict(os.environ, {"GLAEDA_PREBUILD_UNITS": "6", "GITHUB_ENV": os.fspath(github_env)}):
+            ok, why, taken = self.reserve_take("nightly-next-one", total=9)
+            self.assertTrue(ok, why)
+            self.assertEqual((taken["units"], taken["reserve"]), (9, 0))
+            self.assertIn("GLAEDA_JOB_CLAIM=exclusive", hook.export_job_claim(9, taken, why))
+        # only nightly-next-one reserves: another signing job, and a guest repository's job of that name, never do
+        with mock.patch.dict(os.environ, {"GLAEDA_PREBUILD_UNITS": "6"}):
+            self.assertEqual(hook.reserve_for_job("exclusive", "nightly.yml", "publish-nightly", None,
+                                                  hook.DEFAULT_HOME_REPO, 14), 0)
+            self.assertEqual(hook.reserve_for_job("exclusive", "nightly.yml", "nightly-next-one", "evil/fork",
+                                                  hook.DEFAULT_HOME_REPO, 14), 0)
+
+    def test_a_running_prebuild_guest_never_blocks_the_reserved_signer_and_is_never_killed(self) -> None:
+        """No deadlock: the guest holds only the R units the signer leaves, so the signer is admitted beside it at once;
+        and a signer that waits behind a guest on a mini with no spare units is refused as before, not hung."""
+        with mock.patch.dict(os.environ, {"GLAEDA_PREBUILD_UNITS": "6"}):
+            ok, why, guest = self.reserve_take("nightly-next-prebuild")
+            self.assertTrue(ok, why)
+            ok, why, taken = self.reserve_take("nightly-next-one")
+            self.assertTrue(ok, why)
+            self.assertEqual((taken["units"], taken["reserve"]), (8, 6))
+
+    def test_a_prebuild_guest_runs_beside_no_unreserved_signer(self) -> None:
+        with mock.patch.dict(os.environ, {"GLAEDA_PREBUILD_UNITS": "6"}):
+            ok, why, taken = self.reserve_take("sign-nightly-identity-legacy", klass="exclusive")
+            self.assertTrue(ok, why)
+            ok, why, _ = self.reserve_take("nightly-next-prebuild")
+            self.assertFalse(ok, why)
+            self.assertTrue(why.startswith("capacity:"))
+
+    def test_the_prebuild_guest_is_a_trusted_nightly_next_job_in_its_own_class(self) -> None:
+        ref = "refs/heads/nightly-next"
+        payload = {"ref": ref, "repository": {**CMUX, "default_branch": "main"}}
+        args = {"event_name": "push", "ref": ref, "repository": "manaflow-ai/cmux", "event": payload,
+                "trusted_ref": "refs/heads/main", "trusted_repo": "manaflow-ai/cmux", "trusted_next_signing": True,
+                "workflow_ref": f"manaflow-ai/cmux/.github/workflows/nightly.yml@{ref}", "run_attempt": "1"}
+        self.assertEqual(hook.job_class("nightly-next-prebuild", "manaflow-ai/cmux", hook.DEFAULT_HOME_REPO,
+                                        "nightly.yml")[0], hook.PREBUILD_CLASS)
+        self.assertIsNone(hook.trusted_refusal(**{**args, "job": "nightly-next-prebuild"}))
+        self.assertIsNotNone(hook.trusted_refusal(**{**args, "job": "nightly-next-prebuild", "trusted_next_signing": False}))
+        self.assertNotIn(("nightly.yml", "nightly-next-prebuild"), hook.SIGNING_JOBS)  # it holds no key
+        self.assertEqual(hook.CLASS_COST[hook.PREBUILD_CLASS][1], ("prebuild",), "no root, gui or fast token")
+        self.assertLessEqual(hook.PREBUILD_CAPACITY_WAIT_S, hook.EXCLUSIVE_CAPACITY_WAIT_S)
+
     def test_job_claim_names_only_a_whole_mini(self) -> None:
         github_env = self.dir / "env"
         with mock.patch.dict(os.environ, {"GITHUB_ENV": os.fspath(github_env)}):
