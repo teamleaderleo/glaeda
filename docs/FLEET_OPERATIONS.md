@@ -107,6 +107,7 @@ On fleet minis, simulator devices are judged one at a time on every pressure pas
 - no capture lease under `~/.cache/cmux-capture-host` names its UDID, and every lease file can be
   read (an unreadable lease keeps every device);
 - no process has a file open in it.
+- its name does not start with `cmux-ci-warm` (cmux CI's warm simulator pool, which deletes and replaces its own).
 
 The device's name, type and runtime stay, so a job or lane that boots it by name or UDID still finds it. Each
 device is judged again right before its erase, on fresh simctl, `ps` and open-file evidence and a fresh
