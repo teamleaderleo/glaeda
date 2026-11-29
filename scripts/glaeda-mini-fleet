@@ -3576,17 +3576,61 @@ def host_check(manifest: dict[str, Any], name: str) -> str | None:
     return f"could not read its host lock and reservation (ssh exit {code})"
 
 
+DRAIN_CONFIRM_SECONDS = 20
+
+
+def drain_exit(proc: Any) -> int | None:
+    """The drain ssh's exit code once it has ended, else None (a test's Mock proc never ends)."""
+    code = proc.poll()
+    return code if isinstance(code, int) else None
+
+
 def start_drain(manifest: dict[str, Any], name: str) -> Any:
     """A host.lock.waiters entry on the host, so its build worker leases no new job while the running ones finish.
 
-    The entry lives while the returned ssh does: close_drains ends it. None when ssh cannot start."""
+    The entry lives while the returned ssh does: close_drains ends it. None when ssh cannot start or the remote
+    holder never says "draining" (host_drain prints it once the waiter file exists). 2026-11-29: repair --wait on
+    two fleet minis from an operator Mac with a read-only ~/.ssh and no MINI_OPS_SSH_CONFIG; ssh's ControlPath bind
+    failed, the drain ssh died at once, this said "holding new jobs off" anyway, and both hosts admitted new jobs
+    for 68 minutes with no waiter entry. So a drain counts only once the holder confirms."""
     try:
-        return subprocess.Popen([*ssh_argv(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30",
+        proc = subprocess.Popen([*ssh_argv(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30",
                                  *host_ssh_options(manifest, name), "-l", host_ssh_user(manifest, name), name,
                                  remote_command(library_command("host_drain", [], keep_stdin=True))],
-                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         return None
+    said: list[bytes] = []
+
+    def read() -> None:
+        try:
+            for line in iter(proc.stdout.readline, b""):
+                if not isinstance(line, bytes):
+                    return
+                said.append(line)
+                if b"draining" in line or b"nothing to drain" in line:
+                    return
+        except (OSError, ValueError):
+            return
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(DRAIN_CONFIRM_SECONDS)
+    if said and b"draining" in said[-1]:
+        return proc
+    if said and b"nothing to drain" in said[-1]:
+        proc.wait(timeout=10)
+        proc.stdout.close()
+        return None  # no host.lock.waiters dir: nothing here leases jobs through it
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=10)
+    with contextlib.suppress(OSError, AttributeError):
+        proc.stdout.close()
+    code = drain_exit(proc)
+    say(f"{name}: could not hold new jobs off (drain ssh exit {'?' if code is None else code}); retrying")
+    return None
 
 
 def close_drains(drains: dict[str, Any]) -> None:
@@ -3626,6 +3670,9 @@ def gate_hosts(manifest: dict[str, Any], names: list[str], wait: bool = False,
 
     def drain(held: dict[str, str]) -> None:
         for h, why in sorted(held.items()):
+            if drains is not None and h in drains and drain_exit(drains[h]) is not None:
+                # its ssh dropped, so the waiter entry is gone and the host leases jobs again: hold it off anew
+                say(f"{h}: the drain ssh ended (exit {drain_exit(drains.pop(h))}); holding new jobs off again")
             if drains is not None and h not in drains and why.startswith(BUSY_HOST_LOCK):
                 proc = start_drain(manifest, h)
                 if proc:

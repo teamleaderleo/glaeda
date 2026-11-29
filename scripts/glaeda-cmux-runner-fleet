@@ -81,6 +81,7 @@ import json
 import os
 import re
 import resource
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -305,6 +306,56 @@ def check(member: str, summary: dict[str, Any]) -> tuple[bool | None, str]:
     if code not in (0, 1) or not line.startswith("glaeda-cmux-runner-hook: "):
         return None, f"unreachable (exit {code}): {(err.strip() or line)[-200:]}"
     return code == 0, line.removeprefix("glaeda-cmux-runner-hook: ")
+
+
+# RECEIPT_POOL_XCODE (glaeda#3212's gap): pool labels and the gate's --toolchain-xcode follow the class receipt's
+# Xcode build, and the receipt that counts is the one on the member (glaeda-cmux-runner TOOLCHAIN_PIN_ORDER), not the
+# manifest's hardware.<class>.acceptance. A fleet plan from the manifest alone named the class's old pool Xcode for a
+# member whose receipt was re-accepted on another build (Xcode 27.2, 2026-11-29: m4pro-48 on 27B52 while the
+# manifest's class acceptance said 17F113), so check() asked its gate with the wrong app (refused: toolchain drifted)
+# and the plan's pool labels disagreed with what the member's own installer registers. Run by the member user's Apple
+# python3 (stdin; argv: hardware class): prints the receipt's toolchain.xcodeBuild as JSON, or null.
+RECEIPT_BUILD_READ = r"""
+import json, os, sys
+config = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"),
+                      "glaeda", "cmux-fleet", "class-acceptance", sys.argv[1] + ".json")
+try:
+    doc = json.load(open(config))
+except (OSError, ValueError):
+    doc = None
+tool = doc.get("toolchain") if isinstance(doc, dict) else None
+build = tool.get("xcodeBuild") if isinstance(tool, dict) else None
+print(json.dumps(build if isinstance(build, str) and build.strip() and build != "unknown" else None))
+"""
+
+
+def host_receipt_build(member: str, summary: dict[str, Any]) -> str | None:
+    """The xcodeBuild the member's own class receipt records (read over SSH as the member user), or None when it has
+    none or could not be asked (then the manifest's acceptance stands, as on the member)."""
+    hardware = summary.get("hardware")
+    if not isinstance(hardware, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", hardware):
+        return None
+    code, out, _ = run([*ssh_argv(member), f"/usr/bin/python3 - {_quote(hardware)}"], CHECK_TIMEOUT_S,
+                       stdin=RECEIPT_BUILD_READ)
+    try:
+        build = json.loads((out.strip().splitlines() or ["null"])[-1]) if code == 0 else None
+    except ValueError:
+        return None
+    return build if isinstance(build, str) and re.fullmatch(r"[0-9A-Za-z]+", build) else None
+
+
+def receipt_summary(member: str, summary: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
+    """The member's summary planned on its own class receipt's Xcode build (RECEIPT_POOL_XCODE): unchanged when the
+    receipt is unread or names the manifest's build, else member_labels again with accepted_build."""
+    build = host_receipt_build(member, summary)
+    rule = load_labels()
+    if not build or build == rule.accepted_xcode_build(manifest, summary.get("hardware")):
+        return summary
+    replanned, _ = rule.member_labels(manifest, member, lambda app: True, accepted_build=build)
+    if replanned is None:
+        return summary
+    replanned["receiptXcodeBuild"] = build
+    return replanned
 
 
 def disk_shape(member: str, summary: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
@@ -887,6 +938,84 @@ def _failed_note(out: str, err: str, code: int) -> str:
     return "; ".join(notes)[-200:] or f"exit {code}: {(err or out).strip()[-200:]}"
 
 
+# ROOT_STEP_FLEET_SUDO: a gateway or small runner is a system LaunchDaemon (ROLE_DAEMON in glaeda-cmux-runner), and a
+# fleet mini's sudo asks for a password. The installer's every sudo is -n, so its --apply stages the daemon plist and
+# fails with a ROOT STEP note naming `{ echo 'set -- USER K'; cat scripts/glaeda-runner-daemon-root; } | fleet-sudo HOST
+# -f -`. This driver runs that step itself, from this checkout (the guard already holds it to origin's main), through
+# fleet-sudo (the fleet password, piped, never a terminal), then re-applies those instances so each moves off its
+# LaunchAgent. Before it, a gateway apply ended "failed" until an operator ran the step by hand, or typed a password
+# into an `ssh -t ... sudo` (Xcode 27.2 labels, 2026-11-29). One step per member names all its instances: the root
+# script rewrites one sudoers drop-in, so two at once would race. $GLAEDA_FLEET_SUDO names the tool (default
+# fleet-sudo on PATH); $GLAEDA_FLEET_NO_ROOT_STEP=1 leaves the step to the operator, as before.
+FLEET_SUDO_ENV = "GLAEDA_FLEET_SUDO"
+NO_ROOT_STEP_ENV = "GLAEDA_FLEET_NO_ROOT_STEP"
+DAEMON_ROOT_SCRIPT = SCRIPT_DIR / "glaeda-runner-daemon-root"
+ROOT_STEP_TIMEOUT_S = 300
+_ROOT_STEP_USER_RE = re.compile(r"echo 'set -- ([A-Za-z_][A-Za-z0-9._-]{0,31}) [0-9]{1,3}'")
+
+
+def root_step_user(out: str) -> str | None:
+    """The runner user a receipt's root-step action names, when that step is needed or failed; else None."""
+    try:
+        acts = [a for a in json.loads(out).get("actions", []) if isinstance(a, dict) and a.get("kind") == "root-step"]
+    except (ValueError, TypeError, AttributeError):
+        return None
+    for act in acts:
+        if act.get("state") in ("needed", "failed"):
+            match = _ROOT_STEP_USER_RE.search(str(act.get("note") or ""))
+            if match:
+                return match.group(1)
+    return None
+
+
+def run_root_step(member: str, results: list[dict[str, Any]], reapply: Any) -> list[dict[str, Any]]:
+    """ROOT_STEP_FLEET_SUDO: run the member's one root step for every instance whose apply asked for it, then
+    re-apply those instances; a result it could not finish says why and keeps the command to run."""
+    wanted: dict[str, list[int]] = {}
+    for r in results:
+        if r.get("rootStepUser") and isinstance(r.get("instance"), int):
+            wanted.setdefault(r["rootStepUser"], []).append(r["instance"])
+    if not wanted:
+        return results
+    tool = os.environ.get(FLEET_SUDO_ENV) or shutil.which("fleet-sudo")
+    why = None
+    if os.environ.get(NO_ROOT_STEP_ENV):
+        why = f"${NO_ROOT_STEP_ENV} is set"
+    elif not tool:
+        why = "no fleet-sudo on this machine (run the driver from an operator Mac)"
+    elif not DAEMON_ROOT_SCRIPT.is_file():
+        why = f"no {DAEMON_ROOT_SCRIPT.name} beside this driver"
+    redone: dict[int, dict[str, Any]] = {}
+    ran: dict[int, str] = {}
+    for user, ks in wanted.items():
+        instances = " ".join(str(k) for k in sorted(ks))
+        if why:
+            note = f"root step not run: {why}"
+        else:
+            script = f"set -- {user} {instances}\n" + DAEMON_ROOT_SCRIPT.read_text()
+            code, out, err = run([tool, member, "-f", "-"], ROOT_STEP_TIMEOUT_S, stdin=script)
+            if code != 0:
+                last = ((err or out).strip().splitlines() or [f"exit {code}"])[-1]
+                note = f"root step via fleet-sudo failed (exit {code}): {last[-200:]}"
+            else:
+                note = "root step ran via fleet-sudo"
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(ks)) as pool:
+                    for k, again in zip(ks, pool.map(reapply, ks)):
+                        redone[k] = again
+        for k in ks:
+            ran[k] = note
+    out_results = []
+    for r in results:
+        k = r.get("instance")
+        if isinstance(k, int) and k in ran:
+            r = dict(redone.get(k, r))
+            r["rootStep"] = ran[k]
+            if k not in redone:
+                r["state"] = f"{r['state']}; {ran[k]}"
+        out_results.append(r)
+    return out_results
+
+
 def registered_scope(member: str, instance: int, receipt_only: bool = False,
                      user: str | None = None) -> tuple[str | None, str | None]:
     """(scope the instance is registered to, "" when none; or None and why it could not be read). Read-only:
@@ -1151,6 +1280,9 @@ def apply_instance(member: str, instance: int, repo: str | None, extra: list[str
         state = f"{state} ({_failed_note(out, err, code)})"
     result = {"instance": instance, "exit": code, "state": state, "name": name,
               **({"user": pool_login(member)} if pool_login(member) else {})}
+    root_user = root_step_user(out)
+    if root_user:
+        result["rootStepUser"] = root_user
     if deregistered:
         result["deregistered"] = deregistered
         if code != 0:  # the old runner is gone and the new one did not come up: say so loudly
@@ -1380,6 +1512,7 @@ def member_instance_count(row: dict[str, Any]) -> int:
 def one_member(member: str, summary: dict[str, Any], args: argparse.Namespace, manifest: dict[str, Any],
                scratch: Path) -> dict[str, Any]:
     started = time.monotonic()
+    summary = receipt_summary(member, summary, manifest)
     pool_user = summary.get("poolUser") or None
     set_pool_user(member, pool_user)
     # POOL_USER: the node view the pool account's gate reads is published before that gate is asked (apply only)
@@ -1393,6 +1526,8 @@ def one_member(member: str, summary: dict[str, Any], args: argparse.Namespace, m
                            "capacityUnits": summary.get("capacityUnits"), "eligible": eligible, "gate": why}
     if pool_user:
         row["poolUser"] = pool_user
+    if summary.get("receiptXcodeBuild"):  # RECEIPT_POOL_XCODE: planned on the member's own receipt, not the manifest's
+        row["receiptXcodeBuild"], row["pools"] = summary["receiptXcodeBuild"], summary.get("pools") or []
     if unpublished:
         row["eligible"], row["action"] = False, f"node view failed: {unpublished}"
         return row
@@ -1485,6 +1620,7 @@ def one_member(member: str, summary: dict[str, Any], args: argparse.Namespace, m
         with concurrent.futures.ThreadPoolExecutor(max_workers=instances) as pool:
             results = list(pool.map(lambda k: apply_instance(member, k, repo, extra, org, group,
                                                              args.migrate_from_repo), range(instances)))
+        results = run_root_step(member, results, lambda k: apply_instance(member, k, repo, extra, org, group))
         if all(r["exit"] == 0 for r in results):
             results += retire_surplus(member, instances)
             if pool_user:
