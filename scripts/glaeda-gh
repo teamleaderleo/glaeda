@@ -6067,7 +6067,24 @@ def rest_pr_node(pull: dict, checks: dict, statuses: list[dict], runs: list[dict
     nodes = rest_contexts(checks, statuses, runs, required, workflows)
     rollup = None
     if nodes:
-        results = [n.get("conclusion") if n["__typename"] == "CheckRun" else n.get("state") for n in nodes]
+        # A cancelled or stale check run whose workflow has a newer run of the same name read here is superseded (the
+        # concurrency group cancels the older run when a newer one starts): parse_pr drops it, so the state does too
+        # (manaflow-ai/cmux#65652 at 209ff05d, CANCELS_BY_NAME). A real failure still counts, superseded or not.
+        newest: dict[tuple, int] = {}
+        for n in nodes:
+            run = (n.get("checkSuite") or {}).get("workflowRun") if n["__typename"] == "CheckRun" else None
+            if run and run.get("databaseId") is not None:
+                key = ((run.get("workflow") or {}).get("databaseId"), n.get("name"))
+                newest[key] = max(newest.get(key, 0), int(run["databaseId"]))
+
+        def superseded_cancel(n: dict) -> bool:
+            run = (n.get("checkSuite") or {}).get("workflowRun") if n["__typename"] == "CheckRun" else None
+            if not run or run.get("databaseId") is None or n.get("conclusion") not in ("CANCELLED", "STALE"):
+                return False
+            return newest[((run.get("workflow") or {}).get("databaseId"), n.get("name"))] > int(run["databaseId"])
+
+        results = [n.get("conclusion") if n["__typename"] == "CheckRun" else n.get("state") for n in nodes
+                   if not superseded_cancel(n)]
         pending = any(n["__typename"] == "CheckRun" and n.get("status") != "COMPLETED" or
                       n["__typename"] == "StatusContext" and n.get("state") in {"PENDING", "EXPECTED"} for n in nodes)
         truncated = (checks.get("total_count") or 0) > len(checks.get("check_runs") or [])
