@@ -17468,7 +17468,20 @@ LAND_RETRY_STREAK_STOP = 8  # ... for could-not-judge answers (quota, unreadable
 # 8 backoffs (~3 h) to stop as base_merge_transient "never for a conflict ... next: none", which no owner was told
 # to act on. One retry covers a blip; the conflict stop names the hand merge and reaches the owner.
 LAND_CONFLICT_FETCH_STOP = 2
+# ... counting only fetches that ran and failed (LAND_FETCH_RAN). glaeda#2567, 2026-11-29: a hook-pin conflict
+# LAND_HOOK_PIN settles by itself stopped `conflict` for a hand merge after one `git merge-tree` "unable to read blob"
+# and two broker answers "busy ... this standby leaves history fetches to the primary broker": neither is this host
+# failing to fetch a base (cmux#56666's fetch ran past its deadline every time); the broker refused before anything
+# started, or the fetch worked and a local object read failed. Those back off and count to LAND_RETRY_STREAK_STOP only.
+LAND_FETCH_NOT_RUN_RE = re.compile(r"\bbusy\b|nothing was started|leaves history fetches", re.I)
 LAND_GITHUB_CONFLICT_KINDS = frozenset({"base", "merge", "update_branch"})
+
+
+def land_fetch_ran(why: str) -> bool:
+    """LAND_FETCH_NOT_RUN_RE's comment: True when WHY, a failed base merge's reason, is a fetch that ran and failed."""
+    return why.startswith("the fetch of ") and not LAND_FETCH_NOT_RUN_RE.search(why)
+
+
 # The steps of a could-not-judge answer: a retry, and the mirror fill an unreadable answer names (fetch), whose
 # failures step_refused counts on their own
 LAND_RETRY_KINDS = frozenset({"retry", "fetch"})
@@ -28111,13 +28124,16 @@ class LandQueue:
         e["streak"] = None
         last = e.get("stepTransient") or {}
         n = int(last.get("count") or 0) + 1 if last.get("head") == head else 1
-        e["stepTransient"] = {"head": head, "kind": "base_merge", "count": n, "at": self.now}
-        if kind in LAND_GITHUB_CONFLICT_KINDS and n >= LAND_CONFLICT_FETCH_STOP:
+        ran = int(last.get("fetchFailed") or 0) if last.get("head") == head else 0
+        if land_fetch_ran(why):
+            ran += 1
+        e["stepTransient"] = {"head": head, "kind": "base_merge", "count": n, "fetchFailed": ran, "at": self.now}
+        if kind in LAND_GITHUB_CONFLICT_KINDS and ran >= LAND_CONFLICT_FETCH_STOP:
             # LAND_CONFLICT_FETCH_STOP's comment: GitHub already reads a conflict and this host cannot fetch to try
             # its own merge: the conflict stop, which reaches the owner (LAND_OWNER_REMIND), not "next: none".
             self.stop(e, "conflict", f"GitHub reads {head[:12]} as conflicting with its base ({kind}: "
                       f"{land_trim(said, 160)}), and the local base merge that settles .gitattributes-only "
-                      f"conflicts could not be tried here {n} times in a row: {land_trim(why, 200)}",
+                      f"conflicts could not be fetched here {ran} times at this head: {land_trim(why, 200)}",
                       f"merge the base into {key_name(e['key'])} by hand, resolve the conflicts and push "
                       f"(gh pr checkout {key_name(e['key']).partition('#')[2]} -R {e['repo']}; git merge "
                       f"origin/<its base>; git push), then re-land it pinned to the new head")
