@@ -8574,6 +8574,35 @@ class GlaedaDiskTest(unittest.TestCase):
             gd.compact_shared_mirrors(receipt, home)
         self.assertEqual(gd.git_pack_count(mirror), 1)
 
+    def test_shared_mirror_compact_counts_a_partial_clones_promisor_pair_as_dominant(self) -> None:
+        # fs-agent-lane-1, 2026-11-29: a blobless mirror's fold writes a promisor pack and a non-promisor pack (3.05 and
+        # 9.99 GB); the larger alone read as 77%, so four fetch packs refolded 13 GB every ~15 min at 1.2 GB PSS
+        _, mirror, _ = self._shared_mirror(1)
+        packdir = mirror / "objects/pack"
+
+        def add_pack(name: str, size: int) -> str:
+            blob = self.root / name
+            blob.write_bytes(os.urandom(size))  # incompressible: the pack stays this big
+            oid = self._git("--git-dir", os.fspath(mirror), "hash-object", "-w", os.fspath(blob)).strip()
+            out = subprocess.run(["git", "--git-dir", os.fspath(mirror), "pack-objects", "-q",
+                                  os.fspath(packdir / "pack")], input=oid + "\n", text=True, check=True,
+                                 capture_output=True).stdout.strip()
+            (mirror / "objects" / oid[:2] / oid[2:]).unlink()
+            return f"pack-{out}"
+
+        promisor = add_pack("promisor", 96 * 1024)
+        add_pack("rest", 288 * 1024)
+        for n in range(2):
+            add_pack(f"fetch{n}", 8 * 1024)
+        # the larger pack is ~72% of the fold bytes: refolded without the pair rule
+        self.assertFalse(gd.one_pack_dominates(mirror))
+        (packdir / f"{promisor}.promisor").write_text("")
+        self.assertTrue(gd.one_pack_dominates(mirror))
+        # once the small rest passes a fifth, the fold is worth its write again
+        for n in range(3):
+            add_pack(f"extra{n}", 48 * 1024)
+        self.assertFalse(gd.one_pack_dominates(mirror))
+
     def test_shared_mirror_compact_judges_dominance_without_kept_packs(self) -> None:
         # fs-agent-lane-22, 2026-11-27: a dead fetch's .keep pinned a 1.1 GiB pack that `repack -a` never folds; counted
         # in the share, the 1.8 GiB fold pack read as 61% and the mirror was refolded every 15 min for 26 MiB a fold
