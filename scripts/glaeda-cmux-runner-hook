@@ -13949,7 +13949,7 @@ class Gate:
                 self.evict_in_background(path, max(floor, peak, aim))
                 # the same words every poll: the gate logs a hold again only when its reason changes
                 return (f"disk full: under {full_gib:g} GiB, where no job of this runner fits; "
-                        "reclaiming (DISK_FULL_NO_LISTEN)")
+                        f"reclaiming (DISK_FULL_NO_LISTEN){disk_holders()}")
             # RUNNER_JOBS_HOLD: the jobs in flight here still have their measured disk to write, so a listener that
             # takes one more job where their writes and its own do not fit sends every job on the mini into ENOSPC
             # (cmux22, 2026-11-22 19:16Z: 1.3 GiB free with 7 runner jobs; daemon tests failed out of disk on cmux17
@@ -17549,6 +17549,36 @@ def disk_run_log() -> Path:
     """glaeda-disk's RUN_LOG: one JSON line per --apply run, with the target it worked to."""
     return Path.home() / ("Library/Logs/glaeda-disk-runs.jsonl" if sys.platform == "darwin"
                           else ".local/state/glaeda/disk-runs.jsonl")
+
+
+def disk_holders(log: Path | None = None) -> str:
+    """DISK_FULL_HOLDERS: who holds a full disk, for DISK_FULL_NO_LISTEN's reason: the biggest families glaeda-disk's
+    newest pressure pass that ran (its RUN_LOG line) found and could not reclaim, with their GiB
+    ("; held by: hot-verify-cache 2.8 GiB, ..."), or "" with no such line. A bare DISK_FULL_NO_LISTEN named no owner,
+    so a gui runner held off for hours (a display Mac, 2026-11-28 22:41Z to 2026-11-29 02:0xZ) sent each reader to du the
+    disk by hand. The words change only when a pass's findings do, so the gate still logs the hold once per change."""
+    try:
+        with (log or disk_run_log()).open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            start = max(0, f.tell() - 262144)
+            f.seek(start)
+            lines = f.read().decode("utf-8", "replace").splitlines()[1 if start else 0:]
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("mode") != "pressure" or row.get("skipped"):
+            continue
+        blocked = row.get("blocked")
+        if not isinstance(blocked, dict):
+            return ""
+        held = [(str(k), float(v)) for k, v in blocked.items() if isinstance(v, (int, float)) and v > 0]
+        held.sort(key=lambda kv: -kv[1])
+        return ("; held by: " + ", ".join(f"{k} {v:g} GiB" for k, v in held[:3])) if held else ""
+    return ""
 
 
 def disk_config_sha256(disk: str | None) -> str | None:

@@ -13738,6 +13738,7 @@ class GateTest(unittest.TestCase):
                 why = self.short(small_gate)
                 self.assertIn("RUNNER_JOBS_DISK", why or "", "10 GiB + 5.3 GiB for its own job is not free at 12")
                 free["gib"] = 7.5
+                self.enterContext(mock.patch.object(hook, "disk_run_log", return_value=self.tmp / "no-runs.jsonl"))
                 # under its own 8 GiB peak and the hard floor no small job fits: a full disk, held (DISK_FULL_NO_LISTEN)
                 self.assertEqual(small_gate.low_disk(),
                                  "disk full: under 8 GiB, where no job of this runner fits; reclaiming "
@@ -14266,6 +14267,22 @@ class GateTest(unittest.TestCase):
             self.assertEqual((stops, gate.watching), ([], (4343,)), "its Worker's exit freezes the listener too")
             gate.step()  # the job ended
         self.assertEqual(stops, [reserved])
+
+    def test_a_full_disk_names_what_holds_it(self) -> None:
+        """DISK_FULL_HOLDERS: the hold's reason names the biggest families the newest pressure pass that ran could not
+        reclaim; a skipped pass or another mode's line never stands in, and no line adds nothing."""
+        log = self.tmp / "disk-runs.jsonl"
+        self.assertEqual(hook.disk_holders(log), "", "no run log: nothing to name")
+        rows = [{"mode": "pressure", "blocked": {"old": 9.0}},
+                {"mode": "pressure", "blocked": {"hot-verify-cache": 2.8, "ios-sim-runtimes": 15.5, "nightly": 0.0,
+                                                 "ui-preview": 9.4, "seeds": 1.0}},
+                {"mode": "pressure", "skipped": "lock held", "blocked": {}},
+                {"mode": "report", "blocked": {"other": 50.0}}]
+        log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
+        self.assertEqual(hook.disk_holders(log),
+                         "; held by: ios-sim-runtimes 15.5 GiB, ui-preview 9.4 GiB, hot-verify-cache 2.8 GiB")
+        log.write_text(json.dumps({"mode": "pressure", "blocked": {}}) + "\n")
+        self.assertEqual(hook.disk_holders(log), "", "a pass that found nothing held names nothing")
 
     def test_a_full_disk_seen_during_a_job_stops_the_listener_as_the_job_ends(self) -> None:
         """DISK_FULL_NO_LISTEN at a job's end (review of glaeda#2188): a disk floor never watches or freezes a Worker,
@@ -15336,6 +15353,7 @@ class GateTest(unittest.TestCase):
                 mock.patch.object(gate, "evict_in_background") as cleanup, \
                 mock.patch.dict(os.environ, {hook.DISK_JOB_PEAK_ENV: "20", hook.RUNNER_JOB_DISK_ENV: os.fspath(disk)}):
             self.assertEqual(hook.full_disk_gib(), 15.3)
+            self.enterContext(mock.patch.object(hook, "disk_run_log", return_value=self.tmp / "no-runs.jsonl"))
             full = "disk full: under 15.3 GiB, where no job of this runner fits; reclaiming (DISK_FULL_NO_LISTEN)"
             self.assertEqual(gate.low_disk(), full, "above the hard floor, under the fleet's pause line: held")
             self.assertEqual(cleanup.call_args.args[1], 30.0, "reclaim aims at the runner's floor")
