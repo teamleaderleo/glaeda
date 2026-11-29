@@ -108,6 +108,8 @@ gg.CONTENT_PAUSE_NAMES = ()
 os.environ.pop(gg.CONTENT_PAUSE_ENV, None)
 # Nor is a test run on a lane VM a lane VM's daemon (lane_vm_poster): only a test that names a chain has one.
 os.environ.setdefault("GLAEDA_GH_LANE_CHAIN", os.fspath(Path(tempfile.gettempdir()) / f"glaeda-gh-test-no-chain-{os.getpid()}"))
+# Nor does a test's script swap (ScriptWake's precompile child) write code objects into this host's own code cache.
+os.environ[gg.CODE_CACHE_ENV] = os.fspath(Path(tempfile.gettempdir()) / f"glaeda-gh-test-code-{os.getpid()}")
 # Nor may this host's own login (or its lack of one: a lane VM's gh has no token) decide whether a test's post is
 # accepted: every test host has a write route unless the test says otherwise. PostRouteTest asks the real one.
 POST_ROUTE_MISSING = gg.post_route_missing
@@ -25793,6 +25795,43 @@ class ConcurrentWaitsRestTest(Base):
         self.assertTrue(all(r[3] >= 0 and r[4] >= 1 for r in timed), timed)
 
 
+class LongWaitUpstreamPaceTest(Base):
+    """Broker host over REST, 2026-11-28 21:2x-22:2xZ: a long wait's PR was read every LONG_WAIT_FACTOR x CYCLE = 120 s,
+    the very age at which a lane VM's wait reads GitHub itself (UPSTREAM_DIRECT_AFTER), so lane waits' copies sat at p50
+    126-146 s and each made its own ~7-GET direct read: 995 App/h of "glaeda-upstream". A long wait a downstream host
+    waits on keeps the plain cycle; this host's own long waits keep the slow pace (CmuxWaitsRestCostTest)."""
+
+    def entry(self, fetched_ago: float, reader: str) -> dict:
+        now = self.daemon.now
+        return {"key": "pr:o/r#7", "touched": now, "waitedAt": now, "waitBegan": now - 2 * gg.LONG_WAIT_AFTER,
+                "readers": {reader: now - 200}, "reader": reader,
+                "cache": {"data": {"state": "OPEN"}, "dataAt": now - fetched_ago, "fetchedAt": now - fetched_ago}}
+
+    def due_after(self, fetched_ago: float, reader: str = "lane-vm/session:w") -> bool:
+        self.daemon.now = NOW
+        self.daemon.paths["pr"] = "rest"
+        self.daemon.last_cycle["pr"] = NOW - gg.CYCLE  # a full cycle: the per-key pace decides
+        with mock.patch.object(self.daemon, "mode", lambda bucket: "normal"), \
+                mock.patch.object(self.daemon, "route", lambda kind: "rest"), \
+                mock.patch.object(self.daemon, "stream_quiet", lambda e: False):
+            return any(e["key"] == "pr:o/r#7" for e in self.daemon.due("pr", [self.entry(fetched_ago, reader)]))
+
+    def test_a_downstream_waits_copy_never_ages_past_its_direct_read_bound(self) -> None:
+        self.assertLess(gg.CYCLE + gg.UPSTREAM_EVERY + 2 * gg.TICK, gg.UPSTREAM_DIRECT_AFTER)
+        # read on every full cycle (as a short wait is), not every second one (120 s, the lane's bound)
+        self.assertTrue(self.due_after(gg.CYCLE + 2))
+        self.assertFalse(self.due_after(gg.CYCLE + 2, reader="session:here"))
+        # a downstream reader gone quiet (no restamp within READER_REFRESH + WAIT_INTEREST) no longer counts
+        self.daemon.now = NOW
+        stale = self.entry(gg.CYCLE + 2, "lane-vm/session:w")
+        stale["readers"] = {"lane-vm/session:w": NOW - gg.READER_REFRESH - gg.WAIT_INTEREST - 1}
+        self.assertFalse(self.daemon.downstream_waited(stale))
+
+    def test_a_long_wait_only_this_host_waits_on_keeps_the_slow_pace(self) -> None:
+        self.assertFalse(self.due_after(gg.CYCLE + 2, reader="session:here"))
+        self.assertTrue(self.due_after(gg.CYCLE * gg.LONG_WAIT_FACTOR - gg.CYCLE / 2, reader="session:here"))
+
+
 class RestPrefetchTest(Base):
     """huge-blue 2026-11-22: ~650 waited PRs over REST with GraphQL stopped, one PR read at a time at ~2 s a read (each
     request ~0.2-0.6 s, sent one after another), so a pass over them took ~1300 s however few requests each read cost.
@@ -26530,6 +26569,7 @@ class ReexecDrainTest(Base):
         later.write_bytes(b"two")
         later.replace(path)
         wake.check()
+        wake.compiled()  # the new bytes' code object cached first (ReexecCodeCacheTest)
         self.assertTrue(wake.leap())
         self.assertFalse(wake.leap(), "once")
         self.assertEqual(jumps, [1])
@@ -26576,7 +26616,8 @@ class ReexecDrainTest(Base):
         self.assertEqual(self.serve_over(b"# the daemon's code\n"), [], "same bytes, new mtime and inode")
         execs = self.serve_over(b"# new code\n")
         self.assertTrue(execs, "new content re-execs")
-        self.assertEqual(execs[0][1][1:], [os.fspath(Path(self.tmp.name) / "bin" / "glaeda-gh"), "serve"])
+        self.assertEqual(execs[0][1][1:], ["-I", "-c", gg.CODE_LOADER, os.fspath(Path(self.tmp.name) / "bin" / "glaeda-gh"),
+                                           "serve"], "through the code cache, not compiled from source")
 
     def test_a_waiting_reexec_starts_no_land_step(self) -> None:
         queue = mock.Mock()
@@ -26586,6 +26627,121 @@ class ReexecDrainTest(Base):
         self.daemon.reexec_waiting = 50.0
         self.daemon.land_tick()
         self.assertEqual(queue.tick.call_count, 1, "a land pass ran while an update waited to re-execute")
+
+
+class ReexecCodeCacheTest(unittest.TestCase):
+    """A swap's re-exec compiled the 3 MB script from source: 5.6 s on a lane VM, the last part of glaeda's
+    merge-to-live above 10 s there (glaeda#3230). It loads a code object cached by content hash instead, compiled by a
+    child the moment ScriptWake sees the new bytes, while the old image keeps serving."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cache = Path(self.tmp.name) / "code"
+        patcher = mock.patch.dict(os.environ, {gg.CODE_CACHE_ENV: os.fspath(self.cache)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def script(self, body: str, name: str = "glaeda-gh") -> Path:
+        path = Path(self.tmp.name) / name
+        new = path.with_name(name + ".new")
+        new.write_text(body, encoding="utf-8")
+        new.replace(path)
+        return path
+
+    def run_loader(self, path: Path, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-I", "-c", gg.CODE_LOADER, os.fspath(path), *args],
+                              capture_output=True, text=True, timeout=60, env=os.environ.copy())
+
+    def test_the_loader_runs_the_script_as_main_and_caches_its_code_by_content(self) -> None:
+        body = ("import sys\nprint(__name__, __file__ == sys.argv[0], sys.argv[1:])\n"
+                "def f():\n    raise SystemExit(7)\nf()\n")
+        path = self.script(body)
+        target = gg.code_cache_file(body.encode())
+        self.assertFalse(target.exists())
+        done = self.run_loader(path, "serve", "--foreground-ok")
+        self.assertEqual(done.returncode, 7, done.stderr)
+        self.assertEqual(done.stdout.split("\n")[0], f"__main__ True ['serve', '--foreground-ok']")
+        self.assertTrue(target.is_file(), "a miss compiles and writes the cache, keyed as code_cache_file says")
+        self.assertIn(importlib.util.MAGIC_NUMBER.hex(), target.name, "another Python never loads it")
+        # The cached object is what runs: prove it by planting a different one under the same key.
+        target.write_bytes(gg.marshal.dumps(compile("print('from cache')", os.fspath(path), "exec")))
+        self.assertEqual(self.run_loader(path).stdout, "from cache\n")
+        target.write_bytes(b"torn")
+        self.assertEqual(self.run_loader(path).returncode, 7, "a corrupt cache file compiles from source")
+
+    def test_new_bytes_miss_and_a_rollback_hits(self) -> None:
+        one = self.script("print('one')\n")
+        self.assertEqual(gg.precompile(one)[1], True)
+        self.assertEqual(gg.precompile(one)[1], False, "the same bytes: cached")
+        two = self.script("print('two')\n")
+        self.assertEqual(self.run_loader(two).stdout, "two\n", "new bytes never run the old code object")
+        self.assertEqual(gg.precompile(self.script("print('one')\n"))[1], False, "a rollback's bytes: cached")
+
+    def test_the_precompile_child_writes_what_the_loader_reads(self) -> None:
+        path = self.script("print('child')\n")
+        done = subprocess.run(gg.precompile_argv(path), capture_output=True, text=True, timeout=60, env=os.environ.copy())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "", "compiles only: the script does not run")
+        self.assertTrue(gg.code_cache_file(path.read_bytes()).is_file())
+
+    def test_the_cache_keeps_the_newest_few(self) -> None:
+        for i in range(gg.CODE_CACHE_KEEP + 3):
+            target, _ = gg.precompile(self.script(f"x = {i}\n"))
+            os.utime(target, (time.time() - 1000 + i, time.time() - 1000 + i))
+        kept = sorted(self.cache.glob("*.code"))
+        self.assertEqual(len(kept), gg.CODE_CACHE_KEEP)
+        self.assertIn(target, kept, "the newest stays")
+
+    def test_script_wake_compiles_the_new_bytes_before_it_leaps(self) -> None:
+        path = self.script("print('one')\n")
+        jumps: list = []
+        daemon = types.SimpleNamespace(tick_deadline=float("inf"), script_cut=False,
+                                       reexec_now=lambda run: (run(), True)[1])
+        wake = gg.ScriptWake(path, gg.hashlib.sha256(b"print('one')\n").hexdigest(), daemon,
+                             jump=lambda: jumps.append(gg.code_cache_file(path.read_bytes()).is_file()))
+        real = gg.precompile_argv
+        with mock.patch.object(gg, "precompile_argv",
+                               side_effect=lambda p: [sys.executable, "-c", "import sys,time\n"
+                                                      "while not __import__('os').path.exists(sys.argv[1]): time.sleep(0.01)\n"
+                                                      "import subprocess; raise SystemExit(subprocess.call(sys.argv[2:]))",
+                                                      os.fspath(Path(self.tmp.name) / "gate"), *real(p)]):
+            self.script("print('two')\n")
+            self.assertTrue(wake.check())
+            self.assertFalse(wake.leap(), "the compile still runs: this image keeps serving")
+            self.assertEqual(jumps, [])
+            (Path(self.tmp.name) / "gate").touch()
+            got = wake.compiled()
+        self.assertTrue(got["precompiled"])
+        self.assertTrue(wake.leap())
+        self.assertEqual(jumps, [True], "the re-exec found the new bytes' code object cached")
+
+    def test_a_stuck_compile_holds_the_leap_only_to_its_bound(self) -> None:
+        path = self.script("print('one')\n")
+        daemon = types.SimpleNamespace(tick_deadline=float("inf"), script_cut=False,
+                                       reexec_now=lambda run: (run(), True)[1])
+        wake = gg.ScriptWake(path, gg.hashlib.sha256(b"print('one')\n").hexdigest(), daemon, jump=lambda: None)
+        with mock.patch.object(gg, "precompile_argv", side_effect=lambda p: [sys.executable, "-c",
+                                                                             "import time; time.sleep(60)"]):
+            self.script("print('two')\n")
+            self.assertTrue(wake.check())
+        try:
+            self.assertTrue(wake.compiling_now())
+            wake.compile_started -= gg.PRECOMPILE_WAIT
+            self.assertFalse(wake.compiling_now(), "past PRECOMPILE_WAIT the re-exec goes ahead")
+            self.assertEqual(wake.compiled()["precompiled"], False)
+            self.assertTrue(wake.leap())
+        finally:
+            wake.compiling.kill()
+            wake.compiling.wait()
+
+    def test_the_precompile_command(self) -> None:
+        path = self.script("print('cli')\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(gg.main(["precompile", os.fspath(path)]), 0)
+        self.assertIn("compiled", out.getvalue())
+        self.assertTrue(gg.code_cache_file(path.read_bytes()).is_file())
 
 
 class UpstreamDirectAfterTest(unittest.TestCase):
@@ -53159,6 +53315,65 @@ class MainWatchTriggersFastPatch(unittest.TestCase):
         watch.step()
         watch.step()
         self.assertEqual(watch.every, gg.MAIN_WATCH_EVERY * 4)
+
+    class FakeConn:
+        """An HTTPSConnection that answers ls-refs from ANSWERS (bytes, or an exception to raise)."""
+
+        def __init__(self, answers, sent):
+            self.answers, self.sent = answers, sent
+
+        def request(self, method, path, body=None, headers=None):
+            self.sent.append((method, path, body, headers))
+            answer = self.answers.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            self.answer = answer
+
+        def getresponse(self):
+            status, data = self.answer
+            return mock.Mock(status=status, will_close=False, read=lambda n=-1: data)
+
+        def close(self):
+            pass
+
+    def test_refs_ride_one_kept_connection(self):
+        sent, answers = [], [(200, f"003d{self.TIP} refs/heads/main\n0000".encode())] * 3
+        refs = gg.MainRefs(connect=lambda: self.FakeConn(answers, sent))
+        self.assertEqual([refs.tip() for _ in range(3)], [self.TIP] * 3)
+        self.assertEqual(refs.opened, 1)  # three reads, one connection
+        self.assertEqual(sent[0][:3], ("POST", "/teamleaderleo/glaeda.git/git-upload-pack", gg.MAIN_REFS_BODY))
+        self.assertEqual(sent[0][3]["Git-Protocol"], "version=2")
+        self.assertIn(b"ref-prefix refs/heads/main\n", gg.MAIN_REFS_BODY)
+
+    def test_refs_redial_a_closed_kept_connection_once_and_none_on_a_refusal(self):
+        sent = []
+        answers = [(200, f"003d{self.TIP} refs/heads/main\n0000".encode()), gg.http_client.RemoteDisconnected("x"),
+                   (200, f"003d{self.TIP} refs/heads/main\n0000".encode()), (401, b""), OSError("down")]
+        refs = gg.MainRefs(connect=lambda: self.FakeConn(answers, sent))
+        self.assertEqual(refs.tip(), self.TIP)
+        self.assertEqual(refs.tip(), self.TIP)  # the kept one closed under it: a new one read it
+        self.assertEqual(refs.opened, 2)
+        self.assertIsNone(refs.tip())
+        self.assertIsNone(refs.tip())
+
+    def test_a_step_reads_refs_first_and_ls_remote_only_without_them(self):
+        runner, calls = self.ls_remote("", 128)  # a lane VM: the anonymous ls-remote is refused by the git cache
+        spawned = []
+        with tempfile.TemporaryDirectory() as tmp:
+            watch = gg.MainWatch("/bin/fast-patch", Path(tmp), runner, lambda argv, **kw: spawned.append(argv),
+                                 refs=lambda: self.TIP)
+            self.assertEqual(watch.step(), "first try")
+        self.assertEqual(calls, [])
+        self.assertEqual(watch.every, gg.MAIN_WATCH_EVERY)
+
+    def test_a_failing_read_is_logged_once_a_streak(self):
+        logged = []
+        watch = gg.MainWatch("/bin/fast-patch", Path(tempfile.gettempdir()), self.ls_remote("", 128)[0],
+                             lambda *a, **k: None, refs=lambda: None)
+        with mock.patch.object(gg, "log", logged.append):
+            watch.step()
+            watch.step()
+        self.assertEqual([e["event"] for e in logged], ["main-watch-read-failed"])
 
     def test_off_by_env(self):
         with mock.patch.dict(os.environ, {"GLAEDA_FAST_PATCH_WATCH": "0"}):
