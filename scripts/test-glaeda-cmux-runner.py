@@ -24050,6 +24050,73 @@ class JobTelemetryTest(unittest.TestCase):
         samples.net_end = {"rx": 1, "tx": 1}  # counters reset mid-job (an interface went away): unknown
         self.assertNotIn("net_rx_mb", samples.summary(60.0))
 
+    def test_summary_carries_workspace_peak_and_cache_growth(self) -> None:
+        # Leo, 2026-11-27: "shiet we might even wanna measure disk per job maybe bandwidth per job to keep track?"
+        mib = 1024 * 1024
+        samples = self.hook.JobSamples({}, 14, 0.0)
+        samples.space = self.hook.JobSpace()
+        none = samples.summary(60.0)
+        self.assertNotIn("workspace_peak_mb", none, "no du finished: absent, never 0")
+        self.assertNotIn("cache_grow_mb", none)
+        for size in (100 * mib, 900 * mib, 400 * mib, None):  # None: a du killed past its timeout
+            samples.space.add_ws(size)
+        for size in (5000 * mib, None, 5300 * mib, 5200 * mib):
+            samples.space.add_cache(size)
+        record = samples.summary(60.0)
+        self.assertEqual(record["workspace_peak_mb"], 900)
+        self.assertEqual((record["cache_grow_mb"], record["cache_grow_peak_mb"]), (200, 300))
+
+    def test_nettop_tree_bytes_attribute_network_to_the_job(self) -> None:
+        # several runners share the host's interfaces: the job's own processes' bytes, a floor
+        mib = 1024 * 1024
+        text = ("time,,bytes_in,bytes_out,\n"
+                "22:01:02.123456,launchd.1,5242880,1048576,\n"
+                "22:01:02.123456,git-remote-https.4242,10485760,2097152,\n"
+                "22:01:02.123456,xcodebuild.4243,3145728,0,\n"
+                "22:01:02.123456,Runner.Worker.900,1048576,1048576,\n"
+                "22:01:02.123456,garbage,x,y,\n")
+        got = self.hook.parse_nettop_bytes(text)
+        self.assertEqual(got[4242], (10 * mib, 2 * mib))
+        self.assertEqual(got[900], (mib, mib), "a dotted name splits at its last dot")
+        self.assertNotIn(123456, got, "the time column is not a process")
+        self.assertEqual(self.hook.parse_nettop_bytes("no header\nlaunchd.1,5,5\n"), {})
+        samples = self.hook.JobSamples({}, 14, 0.0)
+        self.assertNotIn("net_tree_rx_mb", samples.summary(60.0), "nothing read: absent, never 0")
+        samples.add_net(got, {4242, 4243, 77})  # launchd is not the job's
+        samples.add_net({4242: (12 * mib, 2 * mib)}, {4242})  # 4243 exited: its last reading stays
+        samples.add_net({4243: (mib, 0)}, {4243})  # a reused pid restarts lower: the old process still counts
+        record = samples.summary(60.0)
+        self.assertEqual((record["net_tree_rx_mb"], record["net_tree_tx_mb"], record["net_tree_src"]),
+                         (16, 2, "nettop-tree-floor"))
+
+    def test_space_du_reads_dirs_and_kills_past_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            Path(a, "f").write_bytes(os.urandom(3 * 1024 * 1024))
+            Path(b, "g").write_bytes(os.urandom(1024 * 1024))
+            du = self.hook.SpaceDu(timeout=30.0)
+            self.assertTrue(du.start([a, b]))
+            self.assertFalse(du.start([a]), "one du at a time")
+            got = du.poll(wait=20.0)
+            self.assertGreaterEqual(got, 4 * 1024 * 1024)
+            self.assertIsNotNone(du.took)
+            self.assertIsNone(du.poll(), "read once")
+            slow = self.hook.SpaceDu(timeout=0.2, du=sys.executable)
+            slow.du = sys.executable  # a stand-in that never finishes inside the bound
+            slow.proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=subprocess.PIPE, text=True)
+            slow.started = time.monotonic()
+            self.assertIsNone(slow.poll(wait=1.0))
+            self.assertIsNone(slow.proc, "killed past its timeout")
+            self.assertIsNone(slow.took, "a killed du is none, never 0")
+        self.assertEqual(self.hook.du_kib_total("4\t/a\n8\t/b\n"), 12 * 1024)
+        self.assertIsNone(self.hook.du_kib_total(""))
+
+    def test_job_space_dirs_skip_missing_and_duplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as ws:
+            self.assertEqual(self.hook.job_space_dirs({"GITHUB_WORKSPACE": ws, "RUNNER_TEMP": ws}), [ws])
+            self.assertEqual(self.hook.job_space_dirs({"GITHUB_WORKSPACE": ws + "/gone"}), [])
+            Path(ws, ".cache").mkdir()
+            self.assertEqual(self.hook.job_cache_dirs({}, home=ws), [os.path.join(ws, ".cache")])
+
     def test_netstat_ibn_sums_link_rows_without_loopback(self) -> None:
         text = ("Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll\n"
                 "lo0        16384 <Link#1>                        100     0       5000      100     0       5000     0\n"
