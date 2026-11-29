@@ -1439,6 +1439,7 @@ CMUX_NEXT_DRAIN_HOOK_SHA256 = frozenset({
     "fa6763141e528d3423289ffb922f90f0f81b8815c424fe0de0bcc5ee762be929",
     "2be9ab497006352c007987c46d4ffc1b687a718b898c5ca0d881a96097f7cbde",
     "c915a6f8e2dece67ccc81e19e11c128a35966c4d030ebe29ec29982d2fd3a72d",
+    "1d80d84c048fa67a852c79b43f4f60f653a98f857d8cbc2c8d136a8333631c61",
 })
 CMUX_NEXT_CI_PRESERVED_NAMES = frozenset({
     "SourcePackages", "ModuleCache.noindex", "SDKStatCaches.noindex",

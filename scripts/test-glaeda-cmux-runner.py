@@ -4967,6 +4967,11 @@ class HookTest(unittest.TestCase):
         self.assertEqual(hook.job_class("mac-fallback", "manaflow-ai/cmux", workflow="swift-linux-packages.yml"),
                          ("isolated", False))
         self.assertNotIn("persistent-dd", hook.CLASS_COST["isolated"][1])
+        # The TestFlight INTERNAL archive builds in its own folder: no persistent-dd wait (2026-11-28: 21 min in
+        # "Set up runner" on cmux28 and cmux26 before a 7.5 min build).
+        self.assertEqual(hook.job_class("archive", "manaflow-ai/cmux", workflow="ios-internal-nightly.yml"),
+                         ("isolated", False))
+        self.assertEqual(hook.job_class("archive", "manaflow-ai/cmux", workflow="")[0], "compile")
         # The iOS fast verdict (cmux pr-pipeline.yml `ios-fast`) under its dispatch caller too.
         self.assertEqual(hook.job_class("ios-fast", "manaflow-ai/cmux", workflow="ios-fast-verdict-dispatch.yml"),
                          ("simulator-step", False))
