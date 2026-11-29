@@ -19458,6 +19458,41 @@ def land_requester_far(e: dict) -> bool:
     return LAND_FAR_HEAD_MOVED_FYI and bool(host) and host != policy_host()
 
 
+# LAND_FAR_NOTICE_SUPERSEDE: a land notice to a session on another host goes through this host's acpmux outbox and its
+# peer link, and waits there while the link is down; nothing ages it out (--within only tightens the receiver's inbox
+# wake). So every far notice goes as `--supersede glaeda-land:KEY` and `--pr N` (the newest word about a PR replaces one
+# still queued here: a stop is never delivered after the merge that ended it) and its title says when and where it was
+# written (land_notice_stamp), so a word that arrives late reads as late. cmux-cp-1 to gcp-agent-lane-17's
+# web-react-checks-reds, 2026-11-28 20:56Z..11-29 02:12Z: every glaeda-land notice cp-1 wrote (36: stops and merges, each
+# right when written) sat in cp-1's outbox and arrived FIFO at 02:24-02:38Z, 27-329 min late, while lane-17's own
+# notices arrived at 0 min: #64548's stop at 87057578 (written 20:56Z, before its 21:19Z re-pin), #65478's two own_red
+# stops then its merge, #65743's b564d45c conflict, seven "merged" words hours after the merge. The lead read them as
+# a far queue judging stale rows. Each land-notified also logs acpmux's delivery state ("queued" is still in the outbox)
+# and whether it was far, so a held peer link is counted from this log (land_notify_handed). Detector: test-glaeda-gh.py
+# test_a_far_land_notice_supersedes_its_queued_word_and_says_when_it_was_written.
+LAND_FAR_NOTICE_SUPERSEDE = True
+LAND_NOTIFY_HANDED = re.compile(r"^sent (\S+) id=(\S+)")
+
+
+def land_notify_far(to: str) -> bool:
+    """Whether notice target TO (HOST/SESSION) is a session on a known other host, so the notice waits in this host's
+    outbox while the peer link is down (LAND_FAR_NOTICE_SUPERSEDE)."""
+    host, _ = land_session_host(str(to or ""))
+    return LAND_FAR_NOTICE_SUPERSEDE and bool(host) and host != policy_host()
+
+
+def land_notice_stamp(at: float) -> str:
+    """The title suffix of a far notice written at AT: ` (as of HH:MMZ, HOST)` (LAND_FAR_NOTICE_SUPERSEDE)."""
+    return f" (as of {dt.datetime.fromtimestamp(at, dt.timezone.utc).strftime('%H:%MZ')}, {policy_host()})"
+
+
+def land_notify_handed(stdout: str | None, far: bool) -> dict:
+    """The land-notified fields for acpmux's first line `sent STATE id=ID ...`: its delivery state and id, and far
+    when the target is on another host; {} for neither (an older acpmux, a near send)."""
+    m = LAND_NOTIFY_HANDED.match(str(stdout or ""))
+    return {**({"state": m.group(1), "id": m.group(2)} if m else {}), **({"far": True} if far else {})}
+
+
 def land_session_lane(name: str) -> str:
     """The lane lane-gh names for session NAME (its last path component), or "" when that is no lane name."""
     lane = str(name or "").strip().rstrip("/").split("/")[-1]
@@ -30321,15 +30356,19 @@ class LandQueue:
         acpmux = self.path("acpmux", Path(shutil.which("acpmux", path=self.env()["PATH"]) or "acpmux"))
         # A notice from a named sender, never a bare send: acpmux records a bare send as the person's own words, and
         # leo-asks filed ~30 of these as Leo's asks (2026-11-19 12:28-12:31Z, Leo: "This needs to shut up").
-        title = land_trim(message, 200)
+        far = land_notify_far(to)
+        stamp = land_notice_stamp(self.now) if far else ""
+        title = land_trim(message, 200 - len(stamp)) + stamp
         # CLS (an inbox fyi: forward_give_up) is held in the receiver's inbox and wakes nobody
         severity = "info" if cls or message.startswith(f"glaeda land: {self.url(e)} merged") else "warn"
         argv = [os.fspath(acpmux), "send", "--no-wait", to, "--notice", "--severity", severity, "--sender", LAND_TAG,
                 "--class", cls or LAND_NOTICE_CLASS, *(["--within", within] if within else []), "--title", title,
                 message]
-        if cls == LAND_FORWARD_FYI_CLASS:
-            # LAND_NOTICE_SUPERSEDE's comment: an fyi waits unread in the inbox, so the newest one replaces it
-            at = argv.index("--title")
+        if cls == LAND_FORWARD_FYI_CLASS or far:
+            # LAND_NOTICE_SUPERSEDE's comment: an fyi waits unread in the inbox, so the newest one replaces it;
+            # LAND_FAR_NOTICE_SUPERSEDE's: a far word waits in this host's outbox, so the newest one replaces it (a
+            # far word that is no fyi keeps its leading options and takes these just before its body)
+            at = argv.index("--title") if cls == LAND_FORWARD_FYI_CLASS else len(argv) - 1
             argv[at:at] = ["--supersede", f"{LAND_NOTICE_SUPERSEDE}:{e['key']}",
                            *(["--pr", str(e["number"])] if e.get("number") else [])]
 
@@ -30365,7 +30404,8 @@ class LandQueue:
                         log({"event": "land-notify-retried", "key": e["key"], "to": to, "tries": tried, "why": whys[0]})
                     # every delivered notice, so a flood is counted from this log, not only from its receiver's
                     log({"event": "land-notified", "key": e["key"], "to": to, "class": cls or LAND_NOTICE_CLASS,
-                         "severity": severity, "message": land_trim(message, 160)})
+                         "severity": severity, "message": land_trim(message, 160),
+                         **land_notify_handed(got.stdout, far)})
                     return
                 whys.append(land_trim(got.stderr or got.stdout or f"exit {got.returncode}", 200))
                 if "--supersede" in argv and LAND_NOTIFY_NO_SUPERSEDE.search(whys[-1]):
@@ -37931,6 +37971,47 @@ def land_row_wait_refusal(key: str, row: dict, timeout: float, as_json: bool) ->
 # daemon that is down hands it back to the ordinary wait. --until green|done|required still refuses, naming this wait.
 # Detector: test-glaeda-gh-wait-land-row.py test_the_refusals_next_and_the_land_caps_next_end_in_a_wait_that_waits.
 LAND_ROW_WAIT_POLL = 1.0  # a local file read, as cmd_land's own wait
+
+
+# LAND_REQUEST_ROW_WAIT: `cmux-gh land R#N; cmux-gh wait R#N` (or the land in one background task and the wait in the
+# next) starts the wait before the daemon has applied the request: `land` writes requests/ and returns ("a request in
+# requests/, not a row yet"), so land_row_watched_here finds no row and the wait becomes an ordinary GitHub watcher.
+# It leaves no land/waiters marker, so the queue's own "merged at SHA" notice also reaches the session: one outcome
+# told twice. One lane VM, 24 h to 2026-11-29 02Z: 11 of 117 `wait` ends on a PR repeated a land notice for the same
+# PR within the hour, 3 of them this land-then-wait sequence (goal wakes-per-landed-pr; Leo: "not getting swamped by
+# our own wake-ups, our own tool calls"). Now a new `wait pr` that finds no row but this host's own unapplied land
+# request for the PR waits up to LAND_REQUEST_ROW_WAIT for the daemon to apply it, then takes the row wait
+# (LAND_ROW_WAIT, LAND_MERGED_WAITER_QUIET). A request not applied in time, or no daemon, waits as before.
+# Detector: test-glaeda-gh-wait-land-row.py test_a_wait_right_after_its_land_request_waits_on_the_row_it_becomes.
+LAND_REQUEST_ROW_WAIT = 120.0  # the daemon applies requests/ every tick (TICK); a slow tick's reads run to TICK_BUDGET
+
+
+def land_request_pending_here(key: str) -> bool:
+    """True when requests/ holds a land request for KEY the daemon has not applied yet. A local read only."""
+    d = LandQueue.requests_dir()
+    if not d.is_dir():
+        return False
+    for p in d.glob("*.json"):
+        req = read_json(p)
+        if isinstance(req, dict) and req.get("op") == "land" and req.get("key") == key:
+            return True
+    return False
+
+
+def land_row_after_request(key: str, sha: str | None, leash: "Leash",
+                           sleep: Callable[[float], None] = time.sleep) -> dict | None:
+    """KEY's active row once the daemon applies this host's pending land request for it (LAND_REQUEST_ROW_WAIT), else
+    None: no request pending, no daemon, or not applied within the bound or the wait's own deadline."""
+    if not land_request_pending_here(key) or not daemon_running():
+        return None
+    end = time.monotonic() + min(LAND_REQUEST_ROW_WAIT, max(0.0, leash.left()))
+    while True:
+        row = land_row_watched_here(key, sha)
+        if row is not None:
+            return row
+        if not land_request_pending_here(key) or time.monotonic() >= end:
+            return None
+        sleep(LAND_ROW_WAIT_POLL)
 
 
 # LAND_MERGED_WAITER_QUIET: a session that queues a land and then runs `wait pr R#N` on it in the background was woken
@@ -48266,6 +48347,8 @@ def main(argv: list[str] | None = None) -> int:
             pr_key = parse_key("pr", args.target)
             leash = Leash(args.timeout, args.max)
             row = land_row_watched_here(pr_key, args.sha)
+            if row is None and args.until in (None, "merged"):
+                row = land_row_after_request(pr_key, args.sha, leash)  # LAND_REQUEST_ROW_WAIT
             if row is not None and args.until in (None, "merged"):
                 code = land_row_wait(pr_key, row, leash, args.json)
                 if code is not None:
