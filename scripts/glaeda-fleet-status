@@ -64,6 +64,14 @@ SOURCES_SCHEMA = SCHEMA + "/sources"
 LIVE_BUILDER_SCHEMA = "cmux-live-builder-status/v1"
 SCRIPT_DIR = Path(__file__).resolve().parent
 SSH = "/usr/bin/ssh"
+
+
+def ssh_config_args() -> list[str]:
+    """-F $MINI_OPS_SSH_CONFIG (glaeda-mini-fleet ssh_argv, cmuxterm-hq mini-ops ssh_base): a config in place of
+    ~/.ssh/config, for a host whose ~/.ssh cannot hold the ControlPath socket. Unset: nothing."""
+    config = os.environ.get("MINI_OPS_SSH_CONFIG")
+    return ["-F", config] if config else []
+
 SSH_ROUTE_FIELDS = ("ssh_jump_host", "ssh_user", "ssh_identity", "tailnet_ip")
 
 WHO = ("agent", "password", "person")
@@ -123,7 +131,7 @@ GC_SUSPECT = re.compile(r"kept entries naming no stored object: (\d+)")
 CHILD_ENV = ("HOME", "PATH", "LANG", "LC_ALL", "USER", "LOGNAME", "SSH_AUTH_SOCK", "TMPDIR",
              "XDG_CONFIG_HOME", "GH_HOST", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR",
              "CMUX_CI_TOKEN_FILE", "CMUX_CI_TOKEN", "CMUX_CI_CONTROLLER", "GLAEDA_MINI_FLEET_MANIFEST",
-             "GLAEDA_CMUX_ROOT")
+             "GLAEDA_CMUX_ROOT", "MINI_OPS_SSH_CONFIG")
 SECRET_RE = re.compile(r"(gh[pousr]_[A-Za-z0-9._-]{20,}|github_pat_[A-Za-z0-9_]{20,}|Bearer\s+\S+|"
                        r"(?i:(?:token|secret|password)\s*[=:]\s*)\S+)")
 PRIVATE_HOME_RE = re.compile(r"/Users/[^/\s'\"]+")
@@ -546,7 +554,7 @@ LIMA_SCRIPT = (
 def lima_host(host: str, user: str, manifest: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
         proc = (host_process(manifest, host, user, LIMA_SCRIPT, LIMA_TIMEOUT) if manifest is not None else
-                subprocess.run([SSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-l", user, host, LIMA_SCRIPT],
+                subprocess.run([SSH, *ssh_config_args(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-l", user, host, LIMA_SCRIPT],
                                capture_output=True, text=True, timeout=LIMA_TIMEOUT, env=child_env(), check=False))
     except (OSError, subprocess.TimeoutExpired) as error:
         return {"reachable": False, "error": type(error).__name__, "observed_at": now()}
@@ -736,7 +744,7 @@ def parse_disk(stdout: str, at: int) -> dict[str, Any]:
 def disk_host(host: str, user: str, manifest: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
         proc = (host_process(manifest, host, user, DISK_SCRIPT, DISK_TIMEOUT) if manifest is not None else
-                subprocess.run([SSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-l", user, host, DISK_SCRIPT],
+                subprocess.run([SSH, *ssh_config_args(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-l", user, host, DISK_SCRIPT],
                                capture_output=True, text=True, timeout=DISK_TIMEOUT, env=child_env(), check=False))
     except (OSError, subprocess.TimeoutExpired) as error:
         return {"reachable": False, "error": type(error).__name__, "observed_at": now()}
@@ -813,7 +821,7 @@ def parse_jobs(stdout: str, at: int) -> dict[str, Any]:
 def jobs_host(host: str, user: str, manifest: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
         proc = (host_process(manifest, host, user, JOBS_SCRIPT, JOBS_TIMEOUT) if manifest is not None else
-                subprocess.run([SSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-l", user, host, JOBS_SCRIPT],
+                subprocess.run([SSH, *ssh_config_args(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-l", user, host, JOBS_SCRIPT],
                                capture_output=True, text=True, timeout=JOBS_TIMEOUT, env=child_env(), check=False))
     except (OSError, subprocess.TimeoutExpired) as error:
         return {"reachable": False, "error": type(error).__name__, "observed_at": now()}
@@ -885,7 +893,7 @@ def tooling_host(host: str, user: str, main: str | None, repo: Path,
                  manifest: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
         proc = (host_process(manifest, host, user, TOOLING_SCRIPT, TOOLING_TIMEOUT) if manifest is not None else
-                subprocess.run([SSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-l", user, host, TOOLING_SCRIPT],
+                subprocess.run([SSH, *ssh_config_args(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-l", user, host, TOOLING_SCRIPT],
                                capture_output=True, text=True, timeout=TOOLING_TIMEOUT, env=child_env(), check=False))
     except (OSError, subprocess.TimeoutExpired) as error:
         return {"reachable": False, "error": type(error).__name__, "observed_at": now()}
@@ -960,7 +968,7 @@ def parse_daemon_heal(stdout: str, at: int) -> dict[str, Any]:
 def daemon_heal_host(host: str, user: str, manifest: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
         proc = (host_process(manifest, host, user, DAEMON_HEAL_SCRIPT, TOOLING_TIMEOUT) if manifest is not None else
-                subprocess.run([SSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-l", user, host,
+                subprocess.run([SSH, *ssh_config_args(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-l", user, host,
                                 DAEMON_HEAL_SCRIPT], capture_output=True, text=True, timeout=TOOLING_TIMEOUT,
                                env=child_env(), check=False))
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:  # ValueError: output that is not UTF-8

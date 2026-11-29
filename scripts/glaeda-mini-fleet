@@ -278,10 +278,19 @@ SSH = "/usr/bin/ssh"
 # (lan_fallback). Every ssh this tool runs from here starts with it; a command run on a fleet host
 # (the share pipe's source -> peer hop) uses plain SSH, as that host has its own routes.
 SSH_LAN: list[str] = []  # ["-F", config] once lan_fallback finds a silent name
+# $MINI_OPS_SSH_CONFIG (the name cmuxterm-hq build-fleet/mini-ops runner.py ssh_base() reads): the ssh config this
+# Mac's ssh takes with -F instead of ~/.ssh/config, for a host whose ~/.ssh cannot hold the ControlPath socket
+# (huge-blue's read-only ~/.ssh mount). The LAN fallback's config includes it in place of ~/.ssh/config. Unset: as before.
+SSH_CONFIG_ENV = "MINI_OPS_SSH_CONFIG"
+
+
+def ssh_config() -> str | None:
+    return os.environ.get(SSH_CONFIG_ENV) or None
 
 
 def ssh_argv() -> list[str]:
-    return [SSH, *SSH_LAN]
+    config = ssh_config()
+    return [SSH, *(SSH_LAN or (["-F", config] if config else []))]
 
 
 LAN_PROBE_S = 3
@@ -823,7 +832,7 @@ def lan_fallback(manifest: dict[str, Any], names: list[str]) -> tuple[str | None
     if os.path.isfile(identity):
         text = text.replace("  StrictHostKeyChecking accept-new\n",
                             f"  StrictHostKeyChecking accept-new\n  IdentityFile {identity}\n")
-    text += "Host *\nInclude ~/.ssh/config\nInclude /etc/ssh/ssh_config\n"
+    text += f"Host *\nInclude {ssh_config() or '~/.ssh/config'}\nInclude /etc/ssh/ssh_config\n"
     fd, path = tempfile.mkstemp(prefix="glaeda-mini-fleet-lan.", suffix=".conf")
     with os.fdopen(fd, "w") as f:
         f.write(text)
@@ -5501,7 +5510,24 @@ def export_class_receipt(manifest: dict[str, Any], name: str, result: dict[str, 
 def cmd_upgrade(manifest: dict[str, Any], manifest_path: Path, wanted: list[str] | None, run: str, repo: str,
                 sha256: str | None, seeds: list[str], yes: bool, share_from: str | None, log_dir: Path | None,
                 heartbeat: float = HEARTBEAT_SECONDS, wait: bool = False) -> int:
-    """Roll a new candidate over the fleet: one accept-local per class on a seed, then class adoption on the rest."""
+    """Roll a new candidate over the fleet: one accept-local per class on a seed, then class adoption on the rest.
+
+    UPGRADE_DRAINS: --wait drains a busy host (a host.lock.waiters entry, as onboard and repair do) instead of
+    polling for an idle moment it never has. 2026-11-29 00:40Z: upgrade --yes --wait onto 73654e269684 (the
+    Xcode 27.2 class receipts) polled cmux13s-mac-mini, cmuxs-mac-mini-3, cmux19 and cmux-austin-mini-1 for 30+
+    min while their runners kept starting jobs, each holding the host lock shared."""
+    drains: dict[str, Any] = {}
+    try:
+        return upgrade_run(manifest, manifest_path, wanted, run, repo, sha256, seeds, yes, share_from, log_dir,
+                           heartbeat, wait, drains)
+    finally:
+        close_drains(drains)
+
+
+def upgrade_run(manifest: dict[str, Any], manifest_path: Path, wanted: list[str] | None, run: str, repo: str,
+                sha256: str | None, seeds: list[str], yes: bool, share_from: str | None, log_dir: Path | None,
+                heartbeat: float, wait: bool, drains: dict[str, Any]) -> int:
+    """cmd_upgrade's body; the caller owns drains and ends them."""
     global PINNED_CANDIDATE
     candidate = resolve_candidate_run(run, repo, sha256)
     targets, skipped = onboard_hosts(manifest, wanted)
@@ -5526,7 +5552,7 @@ def cmd_upgrade(manifest: dict[str, Any], manifest_path: Path, wanted: list[str]
         f"{candidate.get('sha256') or 'read from the run receipt at download (--yes)'}, expires {candidate.get('expires', '?')}")
 
     rows = {h: new_row(manifest, h, f"skipped: {why}") for h, why in skipped.items()}
-    held = gate_hosts(manifest, targets, wait and yes)
+    held = gate_hosts(manifest, targets, wait and yes, drains=drains)
     for name, why in held.items():
         if name in chosen.values():
             raise Failure(f"--seed-per-class {name} is held ({why}); pick another or pass --wait")

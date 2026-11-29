@@ -1472,6 +1472,57 @@ class ControllerTest(Base):
         self.assertLess(took, gg.CONTROLLER_CONNECT_TIMEOUT + 0.5)
         self.assertLess(took, gg.CONTROLLER_READ_TIMEOUT)  # the read deadline is not what an absent host costs
 
+    def gzip_controller(self, body: bytes, gzip_it: bool = True) -> tuple[Any, dict]:
+        """A controller that answers BODY on every path, gzipped when the request accepts gzip (and GZIP_IT), the way
+        build-fleet's controller does (github_events.go). seen: the last request's Accept-Encoding."""
+        import gzip as gzip_mod
+        import http.server
+        seen: dict = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                seen["accept"] = self.headers.get("Accept-Encoding")
+                out = body
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if gzip_it and "gzip" in (seen["accept"] or ""):
+                    out = gzip_mod.compress(body)
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return gg.Controller(f"http://127.0.0.1:{server.server_address[1]}", None), seen
+
+    def test_a_rollup_read_asks_for_gzip_and_decodes_it(self) -> None:
+        # 2026-11-29: a 205 KB rollup took 0.9-2.3 s to cross a 180 ms path plain, past CONTROLLER_ROLLUP_TIMEOUT
+        # 2.0 s, so the land gate served 0 heads; gzipped it is 24 KB and the read took 0.76 s.
+        rollup = {"sha": "a" * 40, "complete": True, "checks": [{"name": f"job {i}", "conclusion": "success",
+                                                                  "details": "x" * 200} for i in range(800)]}
+        raw = json.dumps(rollup).encode()
+        ctl, seen = self.gzip_controller(raw)
+        self.assertEqual(ctl.get(f"/v1/github/commits/{'a' * 40}/rollup?repo=o/r", timeout=2.0), rollup)
+        self.assertIn("gzip", seen["accept"])
+        plain, _ = self.gzip_controller(raw, gzip_it=False)  # an older controller that ignores the ask
+        self.assertEqual(plain.get("/v1/github/commits/x/rollup", timeout=2.0), rollup)
+
+    def test_a_gzip_answer_past_max_body_once_decoded_is_refused(self) -> None:
+        big = json.dumps({"pad": "0" * (gg.MAX_BODY + 10)}).encode()  # compresses to a few KB, decodes past the cap
+        ctl, _ = self.gzip_controller(big)
+        with self.assertRaises(gg.WatchError):
+            ctl.get("/v1/github/commits/x/rollup", timeout=5.0)
+        with self.assertRaises(ValueError):
+            gg.controller_gunzip(b"\x1f\x8b not gzip")
+
     def test_a_slow_but_alive_controller_is_served_locally_and_spends_no_rest(self) -> None:
         # The defect: an answer slower than the old 3 s timeout was given up on, and every run read it would have
         # served went to the shared REST quota instead. It is now waited out, so no quota is spent.
@@ -4857,6 +4908,48 @@ class BalanceTest(Base):
         self.assertTrue(data["checksTruncated"])
         self.assertEqual(data["checkState"], "PENDING")
         self.assertIsNone(gg.verdict("pr", data))
+
+    def test_a_head_past_the_default_rest_pages_reads_incomplete_never_green(self) -> None:
+        """manaflow-ai/cmux heads carry 700 to 1400 check runs, past REST_CHECK_PAGES (5) pages of 100. At the default
+        pages, with every check read green, the REST read gives no verdict (incomplete), never green."""
+        self.assertLess(gg.REST_CHECK_PAGES * 100, 700)
+        checks = [workflow_check(f"job-{i}", 5) for i in range(700)]
+        self.gh.prs[("o", "r", 3)] = pr_node(3, checks=checks)
+        self.budgets(rest=(4000, 1800), graphql=(300, 3000))
+        gg.register("pr:o/r#3")
+        self.daemon.tick(NOW)
+        data = gg.read_cache("pr:o/r#3")["data"]
+        self.assertLess(len(data["checks"]), 700)
+        self.assertTrue(data["checksTruncated"])
+        self.assertEqual(data["checkState"], "PENDING")
+        self.assertIsNone(gg.verdict("pr", data))
+    def test_a_cancel_whose_newer_run_is_past_the_rest_pages_is_superseded(self) -> None:
+        """manaflow-ai/cmux#65652 at 209ff05d (CANCELS_BY_NAME): the concurrency group's cancel sat on the page read and
+        the newer green run of its workflow past it, so a truncated REST read failed the head on a cancel. A shown cancel
+        is read by name: its newer run supersedes it, and the head reads pending (truncated), never failed."""
+        cancelled = {**workflow_check("check", 10, workflow="Lint", conclusion="CANCELLED"), "databaseId": 1}
+        checks = ([cancelled] + [workflow_check(f"job-{i}", 5) for i in range(149)]
+                  + [{**workflow_check("check", 11, workflow="Lint"), "databaseId": 10_000}])
+        self.gh.prs[("o", "r", 3)] = pr_node(3, checks=checks)
+        self.budgets(rest=(4000, 1800), graphql=(300, 3000))
+        gg.register("pr:o/r#3")
+        with mock.patch.object(gg, "REST_CHECK_PAGES", 1):
+            self.daemon.tick(NOW)
+        data = gg.read_cache("pr:o/r#3")["data"]
+        self.assertEqual(self.gh.named_calls, ["check"])
+        self.assertTrue(data["checksTruncated"])
+        shown = {c["name"]: c["conclusion"] for c in data["checks"]}
+        self.assertEqual(shown["check"], "SUCCESS")
+        self.assertIn("check", [c["name"] for c in data["superseded"]])
+        self.assertEqual(gg.classify(data)["failed"], [])
+        self.assertIsNone(gg.verdict("pr", data))
+        # a real failure on the page read still fails the head: only a cancel or stale run is read by name
+        checks[1] = workflow_check("job-0", 5, conclusion="FAILURE")
+        self.gh.named_calls.clear()
+        with mock.patch.object(gg, "REST_CHECK_PAGES", 1):
+            self.daemon.tick(NOW + gg.CYCLE + gg.PR_REST_FULL_EVERY)
+        data = gg.read_cache("pr:o/r#3")["data"]
+        self.assertEqual([c["name"] for c in gg.classify(data)["failed"]], ["job-0"])
 
     def test_status_pr_follows_graphql_rollup_pages_for_required_checks(self) -> None:
         """The cached PR read must not strand a required check after GraphQL's first 100 contexts."""
@@ -29441,7 +29534,11 @@ class LandTest(Base):
         self.tick()
         sent = self.w.sent()[-1]
         message = f"glaeda land: {self.q.url(self.q.entries[self.KEY])} merged at {'f' * 40}"
-        self.assertEqual(sent[-2:], [message, message])
+        self.assertEqual(sent[-1], message)
+        # host/lane is a far requester here: its title carries when and where it was written, and its supersede key
+        # sits between the title and the body (LAND_FAR_NOTICE_SUPERSEDE)
+        self.assertEqual(sent[sent.index("--title") + 1], message + gg.land_notice_stamp(self.t))
+        self.assertEqual(sent[-5:-1], ["--supersede", f"{gg.LAND_NOTICE_SUPERSEDE}:{self.KEY}", "--pr", "1"])
 
     def test_an_own_merge_writes_merged_into_the_pr_cache_entry(self):
         # LAND_MERGE_SETTLES_CACHE (hq#37725, 2026-11-28): the queue's own merge tells the cache, so the entry read
@@ -39223,6 +39320,55 @@ class LandTest(Base):
         self.assertEqual(got[got.index("--class") + 1], "fyi")
         self.assertEqual(got[-1], "glaeda land: an fyi")
 
+    def test_a_far_land_notice_supersedes_its_queued_word_and_says_when_it_was_written(self):
+        # LAND_FAR_NOTICE_SUPERSEDE: cmux-cp-1 to gcp-agent-lane-17, 2026-11-28 20:56Z..11-29 02:12Z: 36 glaeda-land
+        # notices (stops then merges of the same PRs) sat in cp-1's outbox and arrived FIFO at 02:24-02:38Z, 27-329 min
+        # late, each a block or result with no date. Replayed: before, every one reached the lead (36); after, a PR's
+        # newest word supersedes the ones still queued, and each that is delivered says when it was written.
+        written = [  # (PR, minutes after 20:56Z, word) as cp-1 wrote them; the outbox held all of them
+            (64548, 0, "stopped: head moved"), (65255, 0, "stopped: own_red"), (65478, 82, "stopped: own_red"),
+            (65478, 111, "stopped: own_red"), (65743, 112, "stopped: conflicts"), (65804, 171, "merged"),
+            (65599, 190, "stopped: stale_teammate"), (65460, 208, "merged"), (65704, 208, "merged"),
+            (65255, 209, "merged"), (65738, 216, "merged"), (65925, 241, "merged"), (65478, 254, "merged")]
+        outbox: dict[str, list[str]] = {}  # acpmux's outbox while the peer link is down: --supersede KEY replaces
+        replay = {"before": 0, "after": 0}
+        with mock.patch.object(gg, "policy_host", lambda: "cmux-cp-1"):
+            e = self.handed_off()
+            self.assertTrue(gg.land_notify_far("host/lane"))
+            self.assertFalse(gg.land_notify_far("cmux-cp-1/lane"), "a session here is no far word")
+            self.assertFalse(gg.land_notify_far("lane"))
+            base = self.t
+            for n, minutes, word in written:
+                self.t = base + minutes * 60
+                self.q.now = self.t
+                sent = len(self.w.sent())
+                row = {**e, "key": f"o/r#{n}", "number": n}
+                self.q.notify(row, "host/lane", f"glaeda land: https://github.com/o/r/pull/{n} {word}")
+                [argv] = self.w.sent()[sent:]
+                key = argv[argv.index("--supersede") + 1]
+                self.assertEqual(key, f"{gg.LAND_NOTICE_SUPERSEDE}:o/r#{n}")
+                self.assertEqual(argv[argv.index("--pr") + 1], str(n))
+                title = argv[argv.index("--title") + 1]
+                self.assertTrue(title.endswith(f"{gg.land_notice_stamp(self.t)}"), title)
+                self.assertIn(" (as of ", title)
+                self.assertLessEqual(len(title), 200)
+                outbox.setdefault(key, []).append(argv[-1])
+                replay["before"] += 1
+            replay["after"] = len(outbox)  # one word per PR is left queued: its newest
+        self.assertEqual(outbox[f"{gg.LAND_NOTICE_SUPERSEDE}:o/r#65478"][-1].endswith(" merged"), True)
+        self.assertEqual(replay, {"before": 13, "after": 10})
+        # a near notice keeps its shape: no stamp, and only an fyi supersedes
+        with mock.patch.object(gg, "policy_host", lambda: "host"):
+            sent = len(self.w.sent())
+            self.q.notify(e, "host/lane", "glaeda land: a stop")
+            [near] = self.w.sent()[sent:]
+            self.assertNotIn("--supersede", near)
+            self.assertEqual(near[near.index("--title") + 1], "glaeda land: a stop")
+        # the delivery state acpmux printed is logged, so a held link is counted from glaeda-gh's own log
+        self.assertEqual(gg.land_notify_handed("sent queued id=0199aaaa to=host/lane\n", True),
+                         {"state": "queued", "id": "0199aaaa", "far": True})
+        self.assertEqual(gg.land_notify_handed("", False), {})
+
     def test_a_forward_told_it_had_no_verdict_gives_up_with_no_second_notice(self):
         e = self.handed_off()
         e["forwardQuietTold"] = {"at": self.t, "since": self.t, "to": "huge-blue"}
@@ -40024,6 +40170,35 @@ class LandTest(Base):
 
     def test_a_stop_whose_pr_state_is_unread_still_tells_its_requester(self):
         self.stop_read_tells("HTTP 502: Bad Gateway")  # an unread state never swallows a stop
+
+    def test_a_stop_of_another_hosts_requester_whose_pr_state_is_unread_is_an_fyi(self):
+        # LAND_FAR_UNREAD_STOP_FYI: manaflow-ai/cmux#65427, 2026-11-28, taken back home and merged there; the far
+        # host's orphaned row kept stopping on old heads with the PR's state unread, 4 wakes after its merge notice.
+        # Still sent (an unread state never swallows a stop), as an inbox fyi; a requester here is woken as before.
+        def classes(requester: str) -> list[str]:
+            self.w.calls.clear()
+            self.w.view_err = None
+            self.pr(LA, checks=[("ci", "IN_PROGRESS", None)])
+            self.land(requester=requester)
+            e = self.tick()
+            self.w.cache[self.KEY]["dataAt"] = self.t - gg.LAND_STOP_STATE_FRESH - 1
+            self.w.view_err = "HTTP 502: Bad Gateway"
+            with self.q.lock:
+                self.q.stop(e, "own_red", "ci failed", "fix it")
+            e = self.tick()  # its held notice, sent unread
+            with self.q.lock:  # a second stop inside the unread pass's stopReadAt: told at once, still unread
+                e.update(state="waiting", stop=None)
+                self.q.stop(e, "checks_failed", "ci failed again", "fix it")
+            said = [c for c in self.w.sent() if c[3] == requester and "stopped" in c[-1]]
+            self.assertEqual(len(said), 2, said)
+            out = [c[c.index("--class") + 1] for c in said]
+            with self.q.lock:
+                self.q.entries.pop(self.KEY, None)
+            return out
+
+        with mock.patch.object(gg, "policy_host", return_value="host"):
+            self.assertEqual(classes("other/lane"), [gg.LAND_FORWARD_FYI_CLASS] * 2)
+            self.assertEqual(classes("host/lane"), [gg.LAND_NOTICE_CLASS] * 2)
 
     def test_a_stop_a_fresh_copy_reads_open_tells_at_once_and_reads_nothing(self):
         e = self.stale_open_row()
