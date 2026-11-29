@@ -491,12 +491,17 @@ def validate_ios_simulator(path: Path, where: str, ios: Any) -> None:
     runtimes are iOS simulator runtime builds every such host must have; exclusive means no others;
     allowed are builds a host may carry beside them under exclusive, never required and never drift (an
     opt-in iOS 27 runtime beside the 26.5 pin, 2026-11-17); devices are device types that must exist,
-    available, on each declared runtime.
+    available, on each declared runtime. images is cmuxterm-hq's: where onboard_minis copies each runtime's dmg
+    from (build: {host, path, sha256, bytes}, plus a _note). Nothing here reads it, so it is only checked to be an
+    object; refusing it refused the whole manifest, so every command (observe, onboard, repair, upgrade) exited 2 on
+    cmuxterm-hq main from hq#38031 (2026-11-28 18:34Z), which added ios_simulator.images, until this.
     """
     if ios is None:
         return
-    if not isinstance(ios, dict) or set(ios) - {"runtimes", "allowed", "exclusive", "devices"}:
-        raise Failure(f"{path}: {where} ios_simulator takes runtimes, allowed, exclusive and devices")
+    if not isinstance(ios, dict) or set(ios) - {"runtimes", "allowed", "exclusive", "devices", "images"}:
+        raise Failure(f"{path}: {where} ios_simulator takes runtimes, allowed, exclusive, devices and images")
+    if not isinstance(ios.get("images", {}), dict):
+        raise Failure(f"{path}: {where} ios_simulator.images must be an object of runtime build to image")
     runtimes, devices = ios.get("runtimes", []), ios.get("devices", [])
     if not isinstance(runtimes, list) or not all(isinstance(b, str) and IOS_BUILD_RE.fullmatch(b) for b in runtimes):
         raise Failure(f"{path}: {where} ios_simulator.runtimes must be runtime builds such as 23F77")
