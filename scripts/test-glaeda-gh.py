@@ -38100,6 +38100,37 @@ class LandTest(Base):
         self.assertNotIn("none", e["stop"]["next"])
         self.assertEqual(self.origin_git("rev-parse", "refs/heads/lane/x"), head)
 
+    def test_a_github_conflict_whose_broker_is_busy_or_blob_unread_keeps_backing_off_not_conflict(self):
+        """glaeda#2567, 2026-11-29: a conflict only in the hook-pin block (LAND_HOOK_PIN settles it) stopped `conflict`
+        for a hand merge after a `git merge-tree` "unable to read blob" and two "busy ... standby" broker answers, none
+        a fetch that ran. Those back off (LAND_RETRY_STREAK_STOP's count); only fetches that ran count to
+        LAND_CONFLICT_FETCH_STOP, and two of those still stop `conflict` (cmux#56666)."""
+        head, _ = self.union_origin()
+        busy = ("the fetch of main and lane/x failed: lane-gh: fetch o/r: busy: this standby leaves history fetches "
+                "to the primary broker on cmux-cp-2; nothing was started")
+        whys = iter(["git merge-tree failed: fatal: unable to read blob object 5270e512", busy, busy, busy,
+                     "the fetch of main and lane/x failed: timed out after 300 s",
+                     "the fetch of main and lane/x failed: timed out after 300 s"])
+
+        def plan(q, e, h):
+            e.setdefault("unionMerge", {})["retry"] = True
+            return "", "", "", next(whys)
+        with mock.patch.object(gg.LandQueue, "union_plan", plan):
+            e = self.judge_conflict_tick(head)
+            for n in range(2, 6):
+                self.assertEqual((e["state"], e["wait"]["kind"]), ("waiting", "retry"), (n, e.get("stop")))
+                self.judge_conflict_refusal(head)
+                e = self.tick(gg.LAND_STEP_BACKOFF_MAX + 1)
+            self.assertEqual(e["stepTransient"]["fetchFailed"], 1)
+            self.assertEqual((e["state"], e["wait"]["kind"]), ("waiting", "retry"), e.get("stop"))
+            self.judge_conflict_refusal(head)
+            e = self.tick(gg.LAND_STEP_BACKOFF_MAX + 1)
+        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "conflict"))
+        self.assertIn("could not be fetched here 2 times", e["stop"]["reason"])
+        self.assertTrue(gg.land_fetch_ran("the fetch of main and lane/x failed: timed out"))
+        self.assertFalse(gg.land_fetch_ran(busy))
+        self.assertFalse(gg.land_fetch_ran("git merge-tree failed: fatal: unable to read blob object 5270e512"))
+
     def test_a_base_merge_that_keeps_failing_doubles_its_backoff_and_stops_transient_never_conflict(self):
         """Where GitHub has read no conflict (LAND_CONFLICT_FETCH_STOP's KINDS), failures stay transient."""
         patch = mock.patch.object(gg, "LAND_GITHUB_CONFLICT_KINDS", frozenset())
