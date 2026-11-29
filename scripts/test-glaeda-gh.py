@@ -53160,6 +53160,65 @@ class MainWatchTriggersFastPatch(unittest.TestCase):
         watch.step()
         self.assertEqual(watch.every, gg.MAIN_WATCH_EVERY * 4)
 
+    class FakeConn:
+        """An HTTPSConnection that answers ls-refs from ANSWERS (bytes, or an exception to raise)."""
+
+        def __init__(self, answers, sent):
+            self.answers, self.sent = answers, sent
+
+        def request(self, method, path, body=None, headers=None):
+            self.sent.append((method, path, body, headers))
+            answer = self.answers.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            self.answer = answer
+
+        def getresponse(self):
+            status, data = self.answer
+            return mock.Mock(status=status, will_close=False, read=lambda n=-1: data)
+
+        def close(self):
+            pass
+
+    def test_refs_ride_one_kept_connection(self):
+        sent, answers = [], [(200, f"003d{self.TIP} refs/heads/main\n0000".encode())] * 3
+        refs = gg.MainRefs(connect=lambda: self.FakeConn(answers, sent))
+        self.assertEqual([refs.tip() for _ in range(3)], [self.TIP] * 3)
+        self.assertEqual(refs.opened, 1)  # three reads, one connection
+        self.assertEqual(sent[0][:3], ("POST", "/teamleaderleo/glaeda.git/git-upload-pack", gg.MAIN_REFS_BODY))
+        self.assertEqual(sent[0][3]["Git-Protocol"], "version=2")
+        self.assertIn(b"ref-prefix refs/heads/main\n", gg.MAIN_REFS_BODY)
+
+    def test_refs_redial_a_closed_kept_connection_once_and_none_on_a_refusal(self):
+        sent = []
+        answers = [(200, f"003d{self.TIP} refs/heads/main\n0000".encode()), gg.http_client.RemoteDisconnected("x"),
+                   (200, f"003d{self.TIP} refs/heads/main\n0000".encode()), (401, b""), OSError("down")]
+        refs = gg.MainRefs(connect=lambda: self.FakeConn(answers, sent))
+        self.assertEqual(refs.tip(), self.TIP)
+        self.assertEqual(refs.tip(), self.TIP)  # the kept one closed under it: a new one read it
+        self.assertEqual(refs.opened, 2)
+        self.assertIsNone(refs.tip())
+        self.assertIsNone(refs.tip())
+
+    def test_a_step_reads_refs_first_and_ls_remote_only_without_them(self):
+        runner, calls = self.ls_remote("", 128)  # a lane VM: the anonymous ls-remote is refused by the git cache
+        spawned = []
+        with tempfile.TemporaryDirectory() as tmp:
+            watch = gg.MainWatch("/bin/fast-patch", Path(tmp), runner, lambda argv, **kw: spawned.append(argv),
+                                 refs=lambda: self.TIP)
+            self.assertEqual(watch.step(), "first try")
+        self.assertEqual(calls, [])
+        self.assertEqual(watch.every, gg.MAIN_WATCH_EVERY)
+
+    def test_a_failing_read_is_logged_once_a_streak(self):
+        logged = []
+        watch = gg.MainWatch("/bin/fast-patch", Path(tempfile.gettempdir()), self.ls_remote("", 128)[0],
+                             lambda *a, **k: None, refs=lambda: None)
+        with mock.patch.object(gg, "log", logged.append):
+            watch.step()
+            watch.step()
+        self.assertEqual([e["event"] for e in logged], ["main-watch-read-failed"])
+
     def test_off_by_env(self):
         with mock.patch.dict(os.environ, {"GLAEDA_FAST_PATCH_WATCH": "0"}):
             self.assertIsNone(gg.start_main_watch())
