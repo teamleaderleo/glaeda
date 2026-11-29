@@ -97,6 +97,9 @@ class FakeMini(health.Mini):
         self.maxfiles: tuple[int, str] | None = (health.MAXFILES_FLOOR, "unlimited")
         self.agent_limits: list[tuple[str, int | None]] = [(a[0], health.MAXFILES_FLOOR) for a in self.agents]
         self.daemon_labels: set[str] = set()
+        # the fleet op stamped its raise at boot and spindump (the shutdown monitor) restarted after it
+        self.maxfiles_raised: float | None = NOW - 3600
+        self.spindump_start: float | None = NOW - 3500
 
     def host_reservation(self):
         return self.marker
@@ -198,6 +201,12 @@ class FakeMini(health.Mini):
 
     def runner_agent_limits(self):
         return self.agent_limits
+
+    def maxfiles_raised_at(self):
+        return self.maxfiles_raised
+
+    def spindump_started(self):
+        return self.spindump_start
 
     def runner_daemons(self):
         return self.daemon_labels
@@ -553,6 +562,38 @@ class MaxfilesLow(Base):
         with mock.patch.object(health, "AGENTS", agents), \
                 mock.patch.object(health.Mini, "runner_daemons", return_value={f"{label}.3"}):
             self.assertEqual(mini.runner_agent_limits(), [(f"{label}.2", 10240), (label, None)])
+
+    def test_a_spindump_started_before_the_raise_still_holds_256(self) -> None:
+        # launchctl limit only reaches what launchd spawns after it: a spindump already running keeps 256
+        self.mini.spindump_start = self.mini.maxfiles_raised - 60
+        report = self.run_once()
+        self.assertEqual(self.ids(report), ["maxfiles_low:spindump"])
+        self.assertIn("before launchd's open-files limit was raised", report["findings"][0]["evidence"])
+        self.assertIn("kickstart -k system/com.apple.spindump", report["findings"][0]["note"])
+        self.mini.spindump_start = None  # not running: the next one launchd spawns gets the raised limit
+        self.assertEqual(self.ids(self.run_once(NOW + 120)), [])
+
+    def test_a_raised_launchd_without_the_ops_stamp_cannot_vouch_for_spindump(self) -> None:
+        self.mini.maxfiles_raised = None
+        self.assertEqual(self.ids(self.run_once()), ["maxfiles_low:spindump"])
+        self.mini.maxfiles = (256, "unlimited")  # launchd's own red already says it; spindump's is not doubled
+        self.assertEqual(self.ids(self.run_once(NOW + 120)), ["maxfiles_low:launchd"])
+
+    def test_reads_the_ops_stamp_and_spindumps_start(self) -> None:
+        mini = health.Mini(Path(self.tmp.name))
+        stamp = Path(self.tmp.name) / "maxfiles-floor.raised"
+        with mock.patch.object(health, "MAXFILES_RAISED", stamp):
+            self.assertIsNone(mini.maxfiles_raised_at())
+            stamp.write_text("1795900000\n")
+            self.assertEqual(mini.maxfiles_raised_at(), 1795900000.0)
+        lstart = "Sun Nov 29 04:57:10 2026"
+        answers = {("/usr/bin/pgrep", "-x", "spindump"): (0, "412\n9001\n"),
+                   ("/bin/ps", "-o", "lstart=", "-p", "412"): (0, f"{lstart}\n"),
+                   ("/bin/ps", "-o", "lstart=", "-p", "9001"): (0, "Sun Nov 29 07:40:00 2026\n")}
+        with mock.patch.object(health, "sh", side_effect=lambda argv, *a, **k: answers[tuple(argv)]):
+            self.assertEqual(mini.spindump_started(), time.mktime(time.strptime(lstart, "%a %b %d %H:%M:%S %Y")))
+        with mock.patch.object(health, "sh", return_value=(1, "")):
+            self.assertIsNone(mini.spindump_started())
 
     def test_the_floor_is_the_runner_installers_limit(self) -> None:
         loader = importlib.machinery.SourceFileLoader("glaeda_cmux_runner_nofile", os.fspath(ROOT / "scripts/glaeda-cmux-runner"))

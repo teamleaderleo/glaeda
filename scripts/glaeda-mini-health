@@ -74,6 +74,10 @@ Each run checks, as the runner user and without sudo:
                                      that killed a job mid-step left no diagnosis. launchd's is root's (the fleet op
                                      maxfiles-floor raises it each boot); a runner's, glaeda-cmux-runner --apply
                                      writes. An error, reported only.
+  maxfiles_low:spindump              launchd's is raised but spindump, which keeps the limit it started with, may
+                                     not have it: it started before the raise the fleet op stamps in
+                                     /var/run/maxfiles-floor.raised, or that stamp is missing. Its running rlimit is
+                                     root's to read, so its start time against the stamp stands in. Reported only.
   tailscale_probe_error              the Tailscale CLI gave no BackendState (it timed out, failed or printed no JSON;
                                      a loaded mini can time out with the tunnel up), or `route -n get` named no
                                      interface for the tailnet address. The check could not look, so the
@@ -323,6 +327,9 @@ TAILSCALE_STANDALONE = "/usr/local/bin/tailscale"
 # maxfiles_low: the soft open-files limit a runner host's launchd and runner LaunchAgents must give at least
 # (glaeda-cmux-runner RUNNER_NOFILE; test-glaeda-mini-health.py keeps them equal). macOS's stock is 256.
 MAXFILES_FLOOR = 10240
+# The fleet op maxfiles-floor (hq build-fleet/mini-ops/ops/maxfiles-floor.sh, root) writes the epoch of its raise here
+# and restarts spindump after it; /var/run is emptied at boot, as launchd's limit is reset.
+MAXFILES_RAISED = Path("/var/run/maxfiles-floor.raised")
 # The app's binary is its CLI only when it sees a terminal or this; from a LaunchAgent it otherwise starts as the GUI
 # and prints "The Tailscale GUI failed to start" instead of the status.
 TAILSCALE_CLI_ENV = {"TAILSCALE_BE_CLI": "1"}
@@ -860,6 +867,28 @@ class Mini:
         code, text = sh(["/bin/launchctl", "limit", "maxfiles"])
         m = re.search(r"^\s*maxfiles\s+(\d+)\s+(\S+)", text, re.M) if code == 0 else None
         return (int(m.group(1)), m.group(2)) if m else None
+
+    def maxfiles_raised_at(self) -> float | None:
+        """When the fleet op maxfiles-floor last raised launchd's limit (MAXFILES_RAISED), or None without the file."""
+        try:
+            return float(MAXFILES_RAISED.read_text().split()[0])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def spindump_started(self) -> float | None:
+        """The start (epoch) of the oldest running /usr/sbin/spindump, the shutdown monitor, or None when none runs.
+        A process keeps the open-files limit it started with, and its own limit is root's to read, so its start
+        against MAXFILES_RAISED is what says which limit it holds."""
+        code, text = sh(["/usr/bin/pgrep", "-x", "spindump"])
+        pids = text.split() if code == 0 else []
+        starts = []
+        for pid in pids:
+            code, text = sh(["/bin/ps", "-o", "lstart=", "-p", pid])
+            try:
+                starts.append(time.mktime(time.strptime(" ".join(text.split()), "%a %b %d %H:%M:%S %Y")))
+            except ValueError:
+                continue
+        return min(starts) if starts else None
 
     def runner_agent_limits(self) -> list[tuple[str, int | None]]:
         """(label, SoftResourceLimits NumberOfFiles or None) for each runner LaunchAgent plist that is not also this
@@ -2001,6 +2030,21 @@ def check_maxfiles(mini: Mini) -> list[dict[str, Any]]:
                            "of descriptors (EMFILE)", "impossible",
                            "root: the fleet op maxfiles-floor (glaeda-daemon-heal installs it) runs "
                            f"`launchctl limit maxfiles {MAXFILES_FLOOR} {got[1]}` at boot"))
+    elif got is not None:
+        # launchd's is raised, but spindump (com.apple.spindump, no limit of its own) keeps the one it started with:
+        # cmux24, 2026-11-29, its shutdown_monitor.log was "Unable to spawn heap: 24 (Too many open files)" throughout
+        raised, started = mini.maxfiles_raised_at(), mini.spindump_started()
+        if raised is None:
+            out.append(finding("maxfiles_low:spindump", "error",
+                               f"launchd's soft open-files limit is {got[0]}, but {MAXFILES_RAISED} is missing, so "
+                               "nothing says spindump (the shutdown monitor) was restarted under it",
+                               "impossible", "root: the fleet op maxfiles-floor writes it and restarts spindump"))
+        elif started is not None and started < raised:
+            out.append(finding("maxfiles_low:spindump", "error",
+                               f"spindump (the shutdown monitor) started at {iso(started)}, before launchd's open-files "
+                               f"limit was raised at {iso(raised)}: it still holds the old limit (stock 256)",
+                               "impossible", "root: `launchctl kickstart -k system/com.apple.spindump` (the fleet op "
+                               "maxfiles-floor does it after each raise)"))
     for label, n in agents:
         if n is not None and n >= MAXFILES_FLOOR:
             continue
