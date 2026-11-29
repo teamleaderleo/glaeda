@@ -67,3 +67,10 @@ path = "~/.glaeda/mirrors"
 owner = "borrow_mirror"
 regenerates = true
 budget_gib = 30
+
+[[cache]]
+name = "lan-cache-copies"
+path = "~/.local/state/glaeda/lan-fetch/objects"   # glaeda-lan-fetch's copies of the CI cache objects it fetched
+owner = "glaeda-lan-fetch"
+regenerates = true       # fetched from the site's LAN cache host again
+budget_gib = 12          # glaeda-lan-fetch LOCAL_COPY_BYTES

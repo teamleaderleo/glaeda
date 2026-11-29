@@ -2254,7 +2254,8 @@ BUDGET_FAMILY_IDS = frozenset({
     "journey-fetch", "tart-vms", "lima-vms",
     # the build state no family held until 2026-11-18 (BUILD_STATE_STALE_HOURS), the folders lanes leave in the home
     # and aside trees a killed deletion left: their bytes are build leftovers whoever evicts them
-    "fleet-release-derived-data", "fleet-source-packages", "runner-leftovers", "runner-diag", "home-scratch",
+    "fleet-release-derived-data", "fleet-source-packages", "runner-leftovers", "runner-diag", "lan-cache-copies",
+    "home-scratch",
     "retired-runner", "interrupted-deletions",
 })  # RUNNER_BUILD_FAMILY, HQ_CACHE_FAMILY, the JOURNEY_SUBDIRS families, TART_VMS and LIMA_VMS, defined below (a test
 #    keeps them equal). Only a stale VM's bytes count (vm_budget_counted): a running or referenced one is no cache.
@@ -3933,9 +3934,11 @@ FLEET_RELEASE_DD = "fleet-release-derived-data"  # FLEET_ROOT/xcode/<slot>/Deriv
 FLEET_SOURCE_PACKAGES = "fleet-source-packages"  # FLEET_ROOT/{ci,ci-ios-packages}/source-packages
 RUNNER_LEFTOVERS = "runner-leftovers"  # <runner>/{bin.<v>,externals.<v>}, <runner>/_work/{_tool,_update}
 RUNNER_DIAG = "runner-diag"  # <runner>/_diag/*.log
+LAN_CACHE_COPIES = "lan-cache-copies"  # HOME/.local/state/glaeda/lan-fetch/objects/*.obj (glaeda-lan-fetch)
 RUNNER_VERSION_DIRS = ("bin.", "externals.")
 RUNNER_WORK_LEFTOVERS = ("_tool", "_update")
-BUILD_STATE_FAMILY_IDS = frozenset({FLEET_RELEASE_DD, FLEET_SOURCE_PACKAGES, RUNNER_LEFTOVERS, RUNNER_DIAG})
+BUILD_STATE_FAMILY_IDS = frozenset({FLEET_RELEASE_DD, FLEET_SOURCE_PACKAGES, RUNNER_LEFTOVERS, RUNNER_DIAG,
+                                    LAN_CACHE_COPIES})
 
 
 def runner_of_path(path: Path) -> Path | None:
@@ -4023,6 +4026,15 @@ def build_state_families(home: Path | None = None, fleet: Path | None = None) ->
                                include=("source-packages",), build_output=True,
                                min_idle_hours=BUILD_STATE_STALE_HOURS, reference_root=fleet,
                                owner="cmux CI (shared SwiftPM package store)", rebuild_minutes=5, platform="macos"))
+    # glaeda-lan-fetch's copies of the CI cache objects it fetched: the compressed form of the package stores above
+    # (2.2 GB against 6.1 GB unpacked), so a pressure pass takes the store first and the next restore unpacks the copy
+    # in a minute instead of a 3 to 11 minute fetch from the site's LAN cache host (cmux8s, 2026-11-29 03:04Z: 655 s).
+    copies = home / ".local/state/glaeda/lan-fetch/objects"
+    if copies.is_dir() and not copies.is_symlink():
+        fams.append(Family(LAN_CACHE_COPIES, copies, True, "the next restore fetches it from the LAN cache host again",
+                           files=True, min_bytes=1, min_idle_hours=BUILD_STATE_STALE_HOURS,
+                           owner="glaeda-lan-fetch (cache objects, LOCAL_COPY_BYTES)", rebuild_minutes=11,
+                           platform="macos"))
     for runner in enrolled_runners(home):
         fams.append(Family(RUNNER_LEFTOVERS, runner, True, "the runner's next self-update downloads it again",
                            include=RUNNER_VERSION_DIRS, build_output=True, min_idle_hours=BUILD_STATE_STALE_HOURS,
