@@ -586,6 +586,10 @@ TREE_BUILD_CALLERS = ("cmux-tui-artifacts.yml", "cmux-tui-nightly.yml", "cmux-tu
 # on glaeda-7) and was cancelled by its job timeout, holding the feat-cmux-next batch (and every base-red row's
 # clearing) 3 h.
 STEP_TABLE_CALLERS = ("pr-router.yml", "cmux-next-post-merge.yml")
+# PREBUILD_RESERVE (docs/CMUX_MINI_RUNNER.md 2n): defined here, before the class table that names them.
+RESERVED_JOBS = (("nightly.yml", "nightly-next-one"),)
+PREBUILD_JOBS = (("nightly.yml", "nightly-next-prebuild"),)
+PREBUILD_CLASS = "prebuild-guest"
 WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds the FFI xcframework, then xcodebuild tests
                         # in one booted simulator, so a simulator step's units and the simulator token. As an unknown
                         # job it was a compile (5 units, persistent-dd and a canonical root, no simulator token).
@@ -926,9 +930,6 @@ JOB_CLAIM_ENV = "GLAEDA_JOB_CLAIM"
 # poll). The reserved job waits the same SIGNING_DRAIN_WAIT_S as any signing job for total-R free units; it never
 # waits for a running guest to end (the guest holds only the R units it leaves) and never kills one.
 RESERVED_CLAIM = "reserved"
-RESERVED_JOBS = (("nightly.yml", "nightly-next-one"),)
-PREBUILD_JOBS = (("nightly.yml", "nightly-next-prebuild"),)
-PREBUILD_CLASS = "prebuild-guest"
 PREBUILD_TOKEN = "prebuild"
 RESERVE_TOKEN = "reserve"
 PREBUILD_UNITS_DEFAULT = 6

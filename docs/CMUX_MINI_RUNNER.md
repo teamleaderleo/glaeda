@@ -2748,6 +2748,16 @@ Link speed (2026-09-26, every mini): the M4 Pro minis have the built-in 1 GbE po
 "Maximum Link Speed: 1 Gb/s", negotiated 1000baseT), not the 10 GbE option, and the Thunderbolt bridge is
 inactive. So a kept state (8-12 GB on disk) moves in about 35-50 s through zstd, or ~90 s as plain tar.
 
+## 2n. PREBUILD_RESERVE: the signer leaves room for one compile-only guest
+
+Leo, 2026-11-25: "the publishing notarizing step, like that doesn't need to take over the entire machine ... give it relatively ample for its needs, reservations ... Just keep the train going like 24/7, constantly. And, making sure that like these asynchronous things, like they don't randomly wait each other forever and deadlock".
+
+`nightly-next-one` (nightly.yml) is the one signing job in class `reserved`. When the reserve R is on and the mini has at least R+4 units, it takes `capacity_units - R` units plus every token an exclusive job takes (root, persistent-dd, gui, fast, gateway) plus a `reserve` token, and exports `GLAEDA_JOB_CLAIM=reserved` instead of `exclusive`. Every other signing job stays `exclusive` and takes the whole mini. R is read at each admission from `GLAEDA_PREBUILD_UNITS` or the fleet file `prebuild-units`; absent or 0 turns the feature off (the job is then exactly `exclusive`), and so does a mini under R+4 units, so a hook rollout changes nothing until R is set. RAM, when the ledger is on, splits the same way.
+
+`nightly-next-prebuild` is class `prebuild-guest`: R units drawn from the units the reserved job left, one prebuild token, no root, persistent-dd or gui token and no signing key. The `reserve` token closes the mini: while a reserved job runs, every class except the guest is refused, so the spare units are only the guest's. A guest is also admitted on a mini where no job runs, and never beside another exclusive job.
+
+No deadlock: the guest holds only units the signer does not need, so the signer is admitted beside a running guest and never waits for it or kills it. A guest waits at most PREBUILD_CAPACITY_WAIT_S (300 s) and is then refused, so it falls back to the in-job compile. PATCH: both waits are bounds on unleased capacity; the root fix is a per-run lease (a signer that declares its guest before admission), after which no bound is needed. A running guest can delay a different exclusive job by up to one compile (about 15 min).
+
 ## 3. Verify
 
 ```bash
