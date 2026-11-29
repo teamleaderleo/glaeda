@@ -22517,8 +22517,20 @@ FAKE_SUDO = FAKE_LOG_HEADER + r'''
 argv = sys.argv[1:]
 log("sudo", argv)
 rule = os.path.exists(os.path.join(state, "sudoers"))  # the root step's drop-in (RUNNER_SUDOERS) is in place
+if argv == ["-n", "-l"]:
+    # the listing glaeda-cmux-runner reads (sudo_nopasswd): sudo-listing beside the log (a host's own sudoers),
+    # else cmux11s's password rule, plus the root step's drop-in once it is in place
+    custom = os.path.join(state, "sudo-listing")
+    print("User cmux may run the following commands on mini-std:")
+    if os.path.exists(custom):
+        print(open(custom).read())
+    else:
+        print("    (ALL) ALL")
+    if rule:
+        print("    (root) NOPASSWD: " + ", ".join(open(os.path.join(state, "sudoers")).read().split("\n")))
+    sys.exit(0)
 if argv[:2] == ["-n", "-l"]:
-    sys.exit(0 if rule and "bootstrap" in argv else 1)  # never a plist write: that is the root step's
+    sys.exit(0)  # `sudo -l CMD` exits 0 for a password rule too: glaeda-cmux-runner must not read this
 if argv[:1] == ["-n"]:
     argv = argv[1:]
 if not rule:
@@ -22659,7 +22671,7 @@ class RoleDaemonTest(unittest.TestCase):
         staged = self.home / ".local/state/glaeda/cmux-runner/instance-2" / cr.DAEMON_STAGE
         (self.daemons / f"{self.label(2)}.plist").write_bytes(staged.read_bytes())
         (self.daemons / f"{self.label(2)}.plist").chmod(0o644)
-        (self.state / "sudoers").write_text("")
+        (self.state / "sudoers").write_text(f"{cr.LAUNCHCTL} bootstrap system {self.daemons}/{self.label(2)}.plist")
         with mock.patch.object(cr, "helper_stale", return_value=False), \
                 mock.patch.object(cr, "ensure_headless_helper", lambda ctx: None):
             receipt = self.run_instance(2, "--apply")
@@ -22678,9 +22690,68 @@ class RoleDaemonTest(unittest.TestCase):
         self.assertTrue(sudos)
         self.assertEqual([a for a in sudos if a[:1] != ["-n"]], [])
 
+    def test_a_password_sudo_that_allows_all_is_no_root_write(self) -> None:
+        """2026-11-29 cmux11s: `cmux ALL=(ALL) ALL` (a password rule) made `sudo -n -l CMD` exit 0, so gateway
+        instances 14-19 took the headless path and every apply failed in `sudo -n install`. It is no root write: the
+        runner stays a LaunchAgent and the apply stages the plist and names the root step."""
+        receipt = self.run_instance(2, "--apply", expect=1)
+        kinds = self.by_kind(receipt)
+        self.assertFalse(receipt["headless"])
+        self.assertEqual(Path(kinds["agent"]["path"]).parent, self.home / "Library/LaunchAgents")
+        self.assertEqual(kinds["root-step"]["state"], "failed")
+        self.assertTrue((self.home / ".local/state/glaeda/cmux-runner/instance-2" / cr.DAEMON_STAGE).is_file())
+        self.assertNotIn(["-n", "/usr/bin/install"], [e["argv"][:2] for e in self.log() if e["tool"] == "sudo"])
+
+    def test_a_nopasswd_all_host_writes_the_daemon_itself(self) -> None:
+        (self.state / "sudo-listing").write_text("    (ALL) NOPASSWD: ALL")
+        plan = self.run_instance(2)
+        self.assertTrue(plan["headless"])
+        self.assertNotIn("root-step", self.by_kind(plan))
+
+    def test_a_failed_applys_headless_receipt_does_not_stick_without_the_daemon_plist(self) -> None:
+        """The receipt a failed headless apply wrote (headless true, no LaunchDaemon plist) is not kept: the next
+        apply decides afresh and stages the root step instead of retrying the same sudo."""
+        (self.state / "sudo-listing").write_text("    (ALL) NOPASSWD: ALL")
+        # cmux11s: the supervisor was already root's, so the apply registered, then `sudo -n install` of the plist
+        # refused (the fake's sudo asks for a password) and the receipt said headless
+        with mock.patch.object(cr, "ensure_headless_helper", lambda ctx: None):
+            self.run_instance(2, "--apply", expect=1)
+        receipt = json.loads((self.home / ".local/state/glaeda/cmux-runner/instance-2/receipt.json").read_text())
+        self.assertTrue(receipt["headless"])
+        self.assertIn("ROOT STEP NEEDED", " ".join(str(a.get("note")) for a in receipt["actions"]))
+        (self.state / "sudo-listing").unlink()  # cmux11s: a password rule only
+        again = self.run_instance(2, "--apply", expect=1)
+        kinds = self.by_kind(again)
+        self.assertFalse(again["headless"])
+        self.assertEqual(Path(kinds["agent"]["path"]).parent, self.home / "Library/LaunchAgents")
+        self.assertEqual(kinds["root-step"]["state"], "failed")
+        self.assertTrue(kinds["root-step"]["staged"])
+
+    def test_a_refusal_that_names_the_root_step_stages_its_plist(self) -> None:
+        (self.state / "sudo-listing").write_text("    (ALL) NOPASSWD: ALL")
+        receipt = self.run_instance(2, "--apply", expect=1)
+        notes = " ".join(str(a.get("note")) for a in receipt["actions"])
+        self.assertIn("ROOT STEP NEEDED", notes)
+        self.assertTrue((self.home / ".local/state/glaeda/cmux-runner/instance-2" / cr.DAEMON_STAGE).is_file(),
+                        "the note says the apply staged the plist: it did")
+
+    def test_sudo_nopasswd_matches_glaeda_mini_health(self) -> None:
+        health = load("glaeda_mini_health_for_runner", ROOT / "scripts" / "glaeda-mini-health")
+        head = "User cmux may run the following commands on h:\n"
+        cmd = "/usr/bin/install -o root -g wheel -m 644 /dev/null /Library/LaunchDaemons/x.plist"
+        for rules in ("    (ALL) ALL", "    (ALL) NOPASSWD: ALL", f"    (root) NOPASSWD: {cmd}",
+                      f"    (root) NOPASSWD: ALL, !{cmd}", "    (ALL) NOPASSWD: ALL\n    (ALL) PASSWD: ALL",
+                      "    (cmux) NOPASSWD: ALL", ""):
+            with self.subTest(rules=rules):
+                self.assertEqual(cr.sudo_nopasswd(head + rules, cmd), health.sudo_nopasswd(head + rules, cmd))
+        self.assertFalse(cr.sudo_nopasswd(head + "    (ALL) ALL", cmd), "cmux11s's password rule")
+        self.assertTrue(cr.sudo_nopasswd(head + "    (ALL) NOPASSWD: ALL", cmd))
+
     def test_a_sudo_that_wants_a_password_names_the_fleet_sudo_root_step(self) -> None:
         ctx = mock.Mock(uid=os.getuid(), instance=2, host_name="mini-std", state=self.home, show=str)
-        note = cr.sudo_refusal(ctx, "sudo: a password is required", "installing /x as root (sudo install exited 1)")
+        with mock.patch.object(cr, "daemon_plist_bytes", return_value=b"<plist/>"):
+            note = cr.sudo_refusal(ctx, "sudo: a password is required", "installing /x as root (sudo install exited 1)")
+        self.assertEqual((self.home / cr.DAEMON_STAGE).read_bytes(), b"<plist/>", "the plist the note says it staged")
         self.assertTrue(note.startswith("ROOT STEP NEEDED: installing /x as root"), note)
         self.assertTrue(note.endswith("| fleet-sudo mini-std -f -"), note)
         self.assertEqual(cr.sudo_refusal(ctx, "install: /x: No such file", "w"), "install: /x: No such file")

@@ -1130,14 +1130,58 @@ def daemon_path(ctx: Any) -> Path:
 
 
 def sudo_allows(ctx: Any, argv: list[str]) -> bool:
-    """sudo would run argv here without a password (`sudo -n -l`, which runs nothing). Cached per run."""
+    """sudo would run argv here without a password: `sudo -n -l`'s listing (which runs nothing) has a NOPASSWD rule
+    for exactly argv, or NOPASSWD: ALL, as its last match (sudo_nopasswd). Not `sudo -n -l ARGV`'s exit: that is 0 for
+    any rule that allows argv, a password one included. 2026-11-29: cmux11s's `cmux ALL=(ALL) ALL` passed that test,
+    so gateway instances 14-19 took the headless path, `sudo -n install` failed, and no plist was staged for the root
+    step its note named. Cached per run."""
     cache = getattr(ctx, "sudo_cache", None)
     if not isinstance(cache, dict):
         cache = ctx.sudo_cache = {}
-    key = tuple(argv)
-    if key not in cache:
-        cache[key] = run([SUDO, "-n", "-l", *argv], timeout=20)[0] == 0
-    return cache[key]
+    if "listing" not in cache:
+        code, out = run([SUDO, "-n", "-l"], timeout=20)
+        cache["listing"] = out if code == 0 else ""
+    return sudo_nopasswd(cache["listing"], " ".join(argv))
+
+
+SUDO_TAG = re.compile(r"([A-Z_]+):\s*")  # NOPASSWD:, SETENV:, ... before a command
+
+
+def sudo_nopasswd(listing: str, command: str) -> bool:
+    # glaeda-mini-health's sudo_nopasswd is the same rule; test-glaeda-cmux-runner.py holds the two to the same answers.
+    # Conservative by intent only (wildcard negation and runas !root are not modeled); `sudo -n` still enforces.
+    """Whether `sudo -n -l`'s listing lets this user run command as root without a password: the last rule that
+    matches it (exactly, or ALL) wins, as in sudoers, and must carry NOPASSWD; a negated match refuses. Anything
+    it cannot read is no."""
+    lines = listing.splitlines()
+    start = next((i + 1 for i, line in enumerate(lines) if "may run the following commands" in line), None)
+    if start is None:
+        return False
+    allowed = False
+    root = nopasswd = False
+    for line in lines[start:]:
+        if not line.strip():
+            continue
+        m = re.match(r"\s*\(([^)]*)\)\s*(.*)$", line)
+        if m:  # a new entry: its runas users, and tags that start from the defaults
+            users = {u.strip() for u in m.group(1).split(":")[0].split(",")}
+            root, nopasswd, rest = bool(users & {"root", "ALL"}), False, m.group(2)
+        elif line[:1].isspace():
+            rest = line  # a continuation of the entry above
+        else:
+            break  # another section
+        for item in (part.strip() for part in rest.split(",")):
+            while True:  # tags carry to the rest of the entry until another sets them
+                tag = SUDO_TAG.match(item)
+                if not tag:
+                    break
+                if tag.group(1) in {"NOPASSWD", "PASSWD"}:
+                    nopasswd = tag.group(1) == "NOPASSWD"
+                item = item[tag.end():]
+            negated = item.startswith("!")
+            if root and item.lstrip("!") in {command, "ALL"}:
+                allowed = nopasswd and not negated
+    return allowed
 
 
 def root_writes(ctx: Any) -> bool:
@@ -1183,6 +1227,14 @@ def sudo_refusal(ctx: Context, out: str, what: str) -> str:
     instead of prompting on a tty (an operator's ssh -t) or hanging an apply; that refusal names the root step, which
     runs through fleet-sudo (the fleet password, piped, never a terminal)."""
     if SUDO_WANTS_PASSWORD_RE.search(out or ""):
+        # The note says this apply staged the plist the root step installs: make it so, whichever step refused.
+        # 2026-11-29 cmux11s 14-19: install_service_file's refusal named the root step and staged nothing, and the
+        # root step refused ("no staged plist").
+        try:
+            ctx.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+            write_atomic(ctx.state / DAEMON_STAGE, daemon_plist_bytes(ctx), 0o644)
+        except OSError as error:
+            return f"staging the plist for the root step failed: {error}; {out or what}"
         return root_step_note(ctx, what)
     return out or what
 
@@ -2421,7 +2473,15 @@ def apply_install(ctx: Context, actions: list[dict[str, Any]], receipt_doc: dict
             if kind == "agent" and (act.get("loaded") or getattr(ctx, "agent_started", False)):
                 act["loaded"] = ctx.agent_started = False  # the step above stopped it idle
             if kind == "agent":
-                install_service_file(ctx, Path(act["path"]), data, mode)
+                try:
+                    install_service_file(ctx, Path(act["path"]), data, mode)
+                except OSError as error:
+                    # a failed step with its reason, like the supervisor's: the receipt and the JSON still get
+                    # written (2026-11-29 cmux11s 14-19: this raised, the apply printed a traceback and no JSON,
+                    # and the runner it had just registered had no receipt)
+                    act["state"], act["note"] = "failed", str(error)[-900:]
+                    failed = True
+                    continue
             else:
                 write_atomic(Path(act["path"]), data, mode)
             act["applied"] = act["owned"] = True
@@ -4570,6 +4630,12 @@ def install_or_uninstall(ctx: Context, args: argparse.Namespace, raw_argv: list[
             ctx.name = registered["name"]
     if not args.uninstall:
         ctx.host_name = args.member
+        if ctx.headless and not args.headless and role_daemon(ctx) and not daemon_path(ctx).exists():
+            # Only the prior receipt made it headless, yet its LaunchDaemon plist is not there: a failed apply's
+            # receipt (2026-11-29 cmux11s 14-19: headless taken on a password sudo, the plist never written).
+            # Kept, every re-apply retried the same sudo for good; promote_role_daemon decides afresh instead.
+            ctx.headless = False
+            ctx.service_plist_path = ctx.plist_path
         promote_role_daemon(ctx)  # ROLE_DAEMON: once the role is known, from the manifest or the kept member
     ctx.allow_stale = args.allow_stale
     ctx.copy = None if args.uninstall else copy_check(ctx)
