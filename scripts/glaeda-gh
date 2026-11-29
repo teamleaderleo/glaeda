@@ -11846,19 +11846,30 @@ class Daemon:
                 or self.now - self.controller_feed_at < CONTROLLER_FEED_EVERY:
             return
         self.controller_feed_at = self.now
+        # The feed read's budget is put back after it, as follow_controller does: left set, it outlived the read, and
+        # every later controller ask on this host (the land pass's rollups: land_controller_budget takes the min) found
+        # no room and answered None. one upstream host, 2026-11-29: 258 of 503 land rows heard a check-completed event and 8
+        # were judged on it (checks_done_event); 27 of 38 merged heads whose last check was a run waited for
+        # fp_moved/woke instead, p50 13.7 min after it. Detector: test-glaeda-gh.py
+        # test_an_upstream_hosts_feed_read_leaves_the_land_passs_rollup_room.
         self.controller_budget_end = time.monotonic() + CONTROLLER_TICK_BUDGET
-        if not self.controller_room():
-            return
         try:
-            pages = self.read_feed()
-        except WatchError:
-            self.feed_live_since = None  # what the feed misses while out is not known
-            self.controller_down_until = self.now + CONTROLLER_RETRY
+            if not self.controller_room():
+                return
+            try:
+                pages = self.read_feed()
+            except WatchError:
+                self.feed_live_since = None  # what the feed misses while out is not known
+                self.controller_down_until = self.now + CONTROLLER_RETRY
+                self.save_feed_view()
+                return
+            self.controller_feed_error = None  # a later page that failed: the cursor stays at the pages taken
+            self.took_feed(pages)
             self.save_feed_view()
-            return
-        self.controller_feed_error = None  # a later page that failed: the cursor stays at the pages taken
-        self.took_feed(pages)
-        self.save_feed_view()
+        finally:
+            self.controller_budget_end = float("inf")
+            with contextlib.suppress(AttributeError):
+                self.controller.budget_end = float("inf")
 
     def upstream_left(self) -> float:
         """Seconds left of this tick's UPSTREAM_TICK_BUDGET for one upstream run, at most UPSTREAM_DEADLINE."""

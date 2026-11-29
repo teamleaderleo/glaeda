@@ -762,6 +762,11 @@ SIGNING_JOBS = (("nightly.yml", "promote-nightly-next"), ("nightly.yml", "build-
                 # was refused ("NEXT nightly needs its exact nightly.yml signing job push or dispatch"; cmux run
                 # 46100308507, 2026-11-28, and each one since 2026-11-25). CMUX_SIGNING_JOBS below is the guard.
                 ("nightly.yml", "nightly-next-pkg"),
+                # NIGHTLY_NEXT_HEDGE (cmux#63757, cmux scripts/ci/signing_runner.py lists it): the hedge compile on
+                # the other signer Mac. It signs nothing and gets no signing secret, but it is nightly.yml's own job on
+                # nightly-next, routed to glaeda-trusted-next-signing and holding the whole Mac like nightly-next-one.
+                # Missing here, every hedge was refused at "Set up runner" (cmux run 46264162060, 0/6 since 11-28).
+                ("nightly.yml", "nightly-next-hedge"),
                 # AUTO_RESUME (below trusted_refusal): the classic continuation's key-holding jobs that do
                 # work. Its three jobs that only wait on Apple's notary queue are not here: they are light
                 # (AUTO_RESUME_POLL_JOBS), because an exclusive class has no bound on how long a job runs and
@@ -3782,8 +3787,12 @@ HQ_DISPATCH_REF = "refs/heads/main"
 # left out, that dispatch was refused at setup (hq run 46235855696, 06:58Z), so Freestyle had no runner maker until the
 # next cron and the freestyle_linux runner canary went unstarted (goal linux-pool-canary). The others below also route
 # here on a main dispatch (their runs-on reads vars.HQ_OWNED_DISPATCH) and take no input that names code to run: no
-# inputs, or freestyle-pool.yml's target count and dry_run. app-chat-fault-production.yml stays out: its app_url input
-# names a build to run.
+# inputs, or freestyle-pool.yml's target count and dry_run.
+# 2026-11-29: app-chat-fault-production.yml too (decision d-e49001fa02; Leo 14:5xZ: "cmux24 i think you can decide this
+# isn't really for me"). Its app_url input names a build to run, but only the way synthetic-probes.yml's given build
+# (already here) does: the same four inputs, checked by given_build.py against its sha256, commit and tag from the
+# fleet artifact store, and with app_url set its rows are printed, never recorded. Left out, its main dispatch was
+# refused at setup on cmux24's hq-app-probe runner, so the fault drill read a fix only at the next cron.
 # 2026-11-29: screen-share-viewer-only-probe.yml's record job (cmuxterm-hq#38965) dispatches the slot again when its
 # measure step found no worker (input `retry`, a count 1-2, never code); left out, that dispatch was refused at setup
 # (hq run 46239993725, 07:5xZ), so the viewer-only latency number waited for the next cron (goal screen-share-fast).
@@ -3792,7 +3801,7 @@ HQ_DISPATCH_WORKFLOWS = ("fleet-reconciler-*", "fleet-selfheal.yml", "freestyle-
                          "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml",
                          "freestyle-loop.yml", "freestyle-pool.yml", "freestyle-template-store.yml",
                          "cloud-click-canary.yml", "ios-cold-launch-probe.yml", "ios-read-first-probe.yml",
-                         "screen-share-viewer-only-probe.yml")
+                         "screen-share-viewer-only-probe.yml", "app-chat-fault-production.yml")
 
 
 def hq_dispatch_workflow(workflow_path: str) -> bool:
@@ -9424,7 +9433,8 @@ def plain_side_runner(args: argparse.Namespace) -> bool:
 # logs "refused: seed root:", which the cut read counts.
 SIDE_SEED_FREE_OFF_ENV = "GLAEDA_SIDE_SEED_FREE_OFF"
 SIDE_SEED_FREE_OFF_FILE = "side-seed-free.off"
-CMUX_SEED_ROOTS = (Path("/Users/runner/_work/cmux"), Path("/Users/runner/_work/cmux-2"))
+# The third (cmux-3, glaeda-disk CMUX_THIRD_SEED_ROOT) counts only where provisioning marked it, as the second does.
+CMUX_SEED_ROOTS = (Path("/Users/runner/_work/cmux"), Path("/Users/runner/_work/cmux-2"), Path("/Users/runner/_work/cmux-3"))
 SEED_ROOTS_ENV = "GLAEDA_CMUX_SEED_ROOTS"  # tests: os.pathsep-joined roots instead of CMUX_SEED_ROOTS
 SEED_ROOT_LOCK = ".cmux-seed-root.lock"  # owned_spm_scratch.SEED_LOCK
 SEED_ROOT_MARKER = ".cmux-seed-root"
