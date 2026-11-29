@@ -9424,7 +9424,8 @@ def plain_side_runner(args: argparse.Namespace) -> bool:
 # logs "refused: seed root:", which the cut read counts.
 SIDE_SEED_FREE_OFF_ENV = "GLAEDA_SIDE_SEED_FREE_OFF"
 SIDE_SEED_FREE_OFF_FILE = "side-seed-free.off"
-CMUX_SEED_ROOTS = (Path("/Users/runner/_work/cmux"), Path("/Users/runner/_work/cmux-2"))
+# The third (cmux-3, glaeda-disk CMUX_THIRD_SEED_ROOT) counts only where provisioning marked it, as the second does.
+CMUX_SEED_ROOTS = (Path("/Users/runner/_work/cmux"), Path("/Users/runner/_work/cmux-2"), Path("/Users/runner/_work/cmux-3"))
 SEED_ROOTS_ENV = "GLAEDA_CMUX_SEED_ROOTS"  # tests: os.pathsep-joined roots instead of CMUX_SEED_ROOTS
 SEED_ROOT_LOCK = ".cmux-seed-root.lock"  # owned_spm_scratch.SEED_LOCK
 SEED_ROOT_MARKER = ".cmux-seed-root"
