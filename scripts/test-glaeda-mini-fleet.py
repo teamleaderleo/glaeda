@@ -3382,7 +3382,8 @@ echo "$*" >> "$HOME/launchctl.log"
 state="$HOME/loaded"; mkdir -p "$state"
 case "$1" in
   print) [ -e "$state/$(basename "$2")" ] ;;
-  bootout) rm -f "$state/$(basename "$2")" ;;
+  bootout) if [ -e "$HOME/bootout-lag" ]; then (sleep 2; rm -f "$state/$(basename "$2")") >/dev/null 2>&1 &
+           else rm -f "$state/$(basename "$2")"; fi ;;
   bootstrap) : > "$state/$(basename "$3" .plist)" ;;
   *) exit 0 ;;
 esac
@@ -3438,6 +3439,14 @@ esac
                 self.assertEqual(started.returncode, 0, started.stderr)
                 self.assertFalse(held.exists())
                 self.assertTrue((home / "loaded/actions.runner.x").exists())
+                # launchd removes a job that is still exiting after bootout returns (2026-11-29 cmux12s: refused
+                # "could not stop" on the print right after): the hold waits for it, within its bound
+                (home / "bootout-lag").write_text("")
+                lagged = self.call(home, "runner_hold", "60")
+                self.assertEqual(lagged.returncode, 0, lagged.stderr)
+                self.assertFalse((home / "loaded/actions.runner.x").exists())
+                (home / "bootout-lag").unlink()
+                self.assertEqual(self.call(home, "runner_release").returncode, 0)
                 self.assertEqual(self.call(home, "runner_kick").returncode, 0)  # loaded, no listener: restarted
                 (home / "listener-running").write_text("")
                 self.assertEqual(self.call(home, "runner_kick").returncode, 0)  # listening: left alone
@@ -4542,6 +4551,21 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
             mf.download_run_candidate({**self.RUN, "run": "36018123851"}, None)  # another run of the source: fetched
             self.assertEqual(run.call_count, 2)
+
+    def test_stage_candidate_scp_takes_the_ssh_config(self) -> None:
+        # 2026-11-29 cmux12s: every ssh step used $MINI_OPS_SSH_CONFIG, the scp read ~/.ssh/config and failed
+        candidate = {**self.RUN, "sha256": "a" * 64}
+        calls: list[list[str]] = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"MINI_OPS_SSH_CONFIG": f"{tmp}/ssh.conf"}), \
+                mock.patch.object(mf, "SSH_LAN", []), \
+                mock.patch.object(mf, "operator_candidate", return_value=candidate), \
+                mock.patch.object(mf, "fetch_candidate", return_value=Path(tmp) / "c.tar.gz"), \
+                mock.patch.object(mf, "routed_fix_call", side_effect=[10, 0, 0]), \
+                mock.patch.object(mf, "run_logged", side_effect=lambda argv, *a, **k: calls.append(argv) or 0):
+            ok, why = mf.stage_candidate("mini-1", "cmux", {"source12": NEW[:12]}, None)
+        self.assertTrue(ok, why)
+        self.assertEqual(calls[0][:3], ["scp", "-F", f"{tmp}/ssh.conf"])
 
     def test_commands_quote_for_the_host(self) -> None:
         manifest = mf.load_manifest(EXAMPLE)
