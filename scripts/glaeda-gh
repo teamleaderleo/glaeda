@@ -4113,7 +4113,11 @@ APP_POOL_PUSHED_MIN_LEFT = 120.0  # a pushed token this close to its end is not 
 APP_POOL_FLOOR = 500  # an App answer with fewer left: the pool's other users (base_red_watch, cmux-ci) keep the rest
 APP_POOL_BENCH_FILE = "app-pool-benched.json"  # the scopes the App refused, kept across a re-exec (restore_bench)
 APP_POOL_REPO = re.compile(r"/repos/([A-Za-z0-9][A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]+(?:/|\?|$)")
-APP_POOL_GRAPHQL_OWNER = re.compile(r"^o\d+$")
+# A query's owner variable: the aliased reads' o0, o1, ..., and a single-repository query's plain $owner (SUITES_MORE).
+# Reading only o\d+ put every suites-more page on the login as "graphql-no-owner": the land host, 2026-11-29
+# 05:40-06:11Z, 239 of its 264 login-fallback rows, every page past a cmux head's first 100 check suites, while the
+# login's GraphQL hour ran about 3,900 points against the 850 its shims logged.
+APP_POOL_GRAPHQL_OWNER = re.compile(r"^(?:o\d+|owner)$")
 APP_POOL_GRAPHQL_URL = re.compile(r"^https://github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]+)(?:/|$)", re.I)
 # The follow-up queries of a read name their repository another way: a head and its check pages in the query text
 # (head_query's repository(owner:"X",name:"Y")), and a suite's or a check run's nodes(ids:) not at all, so the daemon
