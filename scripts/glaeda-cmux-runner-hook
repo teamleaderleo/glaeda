@@ -11392,7 +11392,8 @@ def host_held(host_lock: str, reservation: str, now: float, state_dir: Path | No
     """Why the fleet, not a PR job, holds this host right now, or None. Our own jobs hold the host lock
     shared, so only an exclusive holder or a reservation counts. Microseconds: one non-blocking flock.
     nightly_slot: the mini's nightly slot, which a NIGHTLY_SIGNING reservation does not hold off (reservation_refusal)."""
-    why = reservation_refusal(reservation, now, nightly_slot=nightly_slot)
+    # no reservation path (a gate built without one) is no reservation, as still_reserved reads it, not a directory
+    why = reservation_refusal(reservation, now, nightly_slot=nightly_slot) if reservation else None
     if why or not os.path.exists(host_lock):
         return why
     try:
