@@ -3865,7 +3865,11 @@ def stage_candidate(name: str, user: str, action: dict[str, Any], log: Any,
     if routed_fix_call(name, user, "candidate_dir", [source12], log, 60, options):
         return False, "could not create the candidate directory"
     remote_path = f"Library/Caches/cmux-fleet/glaeda-candidate-{source12}/{archive_name}.partial"
-    if run_logged(["scp", "-q", "-O", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *options, os.fspath(archive),
+    # scp takes ssh's -F the way the rsync above takes ssh_argv(): without it scp read ~/.ssh/config, whose
+    # ControlPath under a read-only ~/.ssh fails ("unix_listener: cannot bind ... Read-only file system"), and
+    # repair failed "scp failed" after every ssh step had passed on $MINI_OPS_SSH_CONFIG (2026-11-29, cmux12s).
+    if run_logged(["scp", *ssh_argv()[1:], "-q", "-O", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *options,
+                   os.fspath(archive),
                    f"{user}@{name}:{remote_path}"], log, timeout=FIX_TIMEOUTS["candidate"]):
         return False, "scp failed; rerun fix to resume"
     if routed_fix_call(name, user, "candidate_place", [source12, archive_name, candidate["sha256"]], log, 120, options):

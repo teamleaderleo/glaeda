@@ -762,6 +762,11 @@ SIGNING_JOBS = (("nightly.yml", "promote-nightly-next"), ("nightly.yml", "build-
                 # was refused ("NEXT nightly needs its exact nightly.yml signing job push or dispatch"; cmux run
                 # 46100308507, 2026-11-28, and each one since 2026-11-25). CMUX_SIGNING_JOBS below is the guard.
                 ("nightly.yml", "nightly-next-pkg"),
+                # NIGHTLY_NEXT_HEDGE (cmux#63757, cmux scripts/ci/signing_runner.py lists it): the hedge compile on
+                # the other signer Mac. It signs nothing and gets no signing secret, but it is nightly.yml's own job on
+                # nightly-next, routed to glaeda-trusted-next-signing and holding the whole Mac like nightly-next-one.
+                # Missing here, every hedge was refused at "Set up runner" (cmux run 46264162060, 0/6 since 11-28).
+                ("nightly.yml", "nightly-next-hedge"),
                 # AUTO_RESUME (below trusted_refusal): the classic continuation's key-holding jobs that do
                 # work. Its three jobs that only wait on Apple's notary queue are not here: they are light
                 # (AUTO_RESUME_POLL_JOBS), because an exclusive class has no bound on how long a job runs and
@@ -9428,7 +9433,8 @@ def plain_side_runner(args: argparse.Namespace) -> bool:
 # logs "refused: seed root:", which the cut read counts.
 SIDE_SEED_FREE_OFF_ENV = "GLAEDA_SIDE_SEED_FREE_OFF"
 SIDE_SEED_FREE_OFF_FILE = "side-seed-free.off"
-CMUX_SEED_ROOTS = (Path("/Users/runner/_work/cmux"), Path("/Users/runner/_work/cmux-2"))
+# The third (cmux-3, glaeda-disk CMUX_THIRD_SEED_ROOT) counts only where provisioning marked it, as the second does.
+CMUX_SEED_ROOTS = (Path("/Users/runner/_work/cmux"), Path("/Users/runner/_work/cmux-2"), Path("/Users/runner/_work/cmux-3"))
 SEED_ROOTS_ENV = "GLAEDA_CMUX_SEED_ROOTS"  # tests: os.pathsep-joined roots instead of CMUX_SEED_ROOTS
 SEED_ROOT_LOCK = ".cmux-seed-root.lock"  # owned_spm_scratch.SEED_LOCK
 SEED_ROOT_MARKER = ".cmux-seed-root"
