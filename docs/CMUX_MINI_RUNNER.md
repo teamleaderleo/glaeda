@@ -400,6 +400,13 @@ What `--apply` does:
        the note is about itself), sends it SIGTERM and waits for the lock: 15 s under the
        capacity admission lock (half of what another admission waits for it), 90 s on the
        single-runner path. Then it runs. A pid without the lock open is never signalled.
+     - The signing runner also listens through `host.lock.yield-signing`
+       (`SIGNING_PREEMPTS_THE_SLOT`). The catch-up fill writes it for its whole slot:
+       the slot yields to no ordinary job, but a trusted-next-signing job preempts it the
+       same way. Before this, cmux15's signing listener stopped for each 20 min slot
+       (2026-11-29, 02:57:40Z to 03:17:22Z), and NOW read "glaeda-trusted-next-signing
+       1 of 2". The signing gate also leaves the slot out of its waiters. Every other
+       runner still waits for the slot.
        A fresh DerivedData seed saves more PR compile time than one more main fill, which
        a quiet tick redoes from the compile cache.
      - A reservation is active.
