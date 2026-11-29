@@ -6,17 +6,17 @@
       "every_s": 600,
       "sha256": "48f1651212e3887a4dcff8d8b722ef3860a9e54b47316e81f18a8e01aae36e54",
       "source": {
-        "commit": "55610dc95814a7f1dd4c087a61423cecaf011e57",
+        "commit": "c0826d39da515e997018672ee066a314f1af320e",
         "path": "build-fleet/mini-ops/ops/console-unlock-guard.sh",
         "repository": "manaflow-ai/cmuxterm-hq"
       }
     },
     "holder-orphan-reap": {
-      "body": "#!/bin/bash\n# Installed by build-fleet/mini-ops/ops/holder-orphan-reap.sh.\nmin_age=${HOLDER_REAP_MIN_AGE_S:-120}\ngrace=${HOLDER_REAP_GRACE_S:-5}\nsecs() {  # ps etime ([[dd-]hh:]mm:ss) in seconds\n  local t=$1 d=0 h=0 m=0 s=0\n  case $t in *-*) d=${t%%-*}; t=${t#*-} ;; esac\n  IFS=: read -r a b c <<<\"$t\"\n  if [ -n \"$c\" ]; then h=$a; m=$b; s=$c; else m=$a; s=$b; fi\n  echo $(( 10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s ))\n}\nopen_ptys() { echo \"$(lsof -n /dev/ptmx 2>/dev/null | awk 'NR > 1' | wc -l | tr -d ' ')/$(sysctl -n kern.tty.ptmx_max 2>/dev/null)\"; }\norphans=()\nwhile read -r pid ppid etime cmd; do\n  case $cmd in *cmux-holder*--socket*--owner*) ;; *) continue ;; esac\n  [ \"$ppid\" = 1 ] || continue\n  owner=${cmd##*@}; owner=${owner%% *}\n  case $owner in ''|*[!0-9]*) continue ;; esac  # no owner pid to check: leave it\n  kill -0 \"$owner\" 2>/dev/null && continue  # the owner runs: its holder is live\n  [ \"$(secs \"$etime\")\" -ge \"$min_age\" ] || continue\n  orphans+=(\"$pid:$owner\")\ndone < <(ps -axo pid=,ppid=,etime=,command=)\n[ \"${#orphans[@]}\" -gt 0 ] || exit 0\nnow=$(date -u +%FT%TZ)\necho \"$now ptys before $(open_ptys); ${#orphans[@]} orphan holder(s)\"\nfor o in \"${orphans[@]}\"; do kill -TERM \"${o%%:*}\" 2>/dev/null || true; done\nsleep \"$grace\"\nfor o in \"${orphans[@]}\"; do\n  pid=${o%%:*}\n  if kill -0 \"$pid\" 2>/dev/null; then\n    kill -KILL \"$pid\" 2>/dev/null || true\n    echo \"$now holder $pid (owner ${o#*:} dead) ignored TERM: KILL\"\n  else\n    echo \"$now holder $pid (owner ${o#*:} dead) ended on TERM\"\n  fi\ndone\nsleep 1\necho \"$now ptys after $(open_ptys)\"\n",
+      "body": "#!/bin/bash\n# Installed by build-fleet/mini-ops/ops/holder-orphan-reap.sh.\nmin_age=${HOLDER_REAP_MIN_AGE_S:-120}\ngrace=${HOLDER_REAP_GRACE_S:-5}\nsecs() {  # ps etime ([[dd-]hh:]mm:ss) in seconds\n  local t=$1 d=0 h=0 m=0 s=0\n  case $t in *-*) d=${t%%-*}; t=${t#*-} ;; esac\n  IFS=: read -r a b c <<<\"$t\"\n  if [ -n \"$c\" ]; then h=$a; m=$b; s=$c; else m=$a; s=$b; fi\n  echo $(( 10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s ))\n}\nopen_ptys() { echo \"$(lsof -n /dev/ptmx 2>/dev/null | awk 'NR > 1' | wc -l | tr -d ' ')/$(sysctl -n kern.tty.ptmx_max 2>/dev/null)\"; }\nshell_min_age=${REVOKED_SHELL_MIN_AGE_S:-3600}\norphans=()\nshells=()\nwhile read -r pid ppid etime tty cmd; do\n  [ \"$ppid\" = 1 ] && [ \"$tty\" = \"??\" ] || continue\n  read -r arg0 _ <<<\"$cmd\"\n  case $arg0 in -sh|-bash|-zsh|-*/sh|-*/bash|-*/zsh) ;; *) continue ;; esac\n  [ \"$(secs \"$etime\")\" -ge \"$shell_min_age\" ] || continue\n  lsof -nP -a -p \"$pid\" -d 0 2>/dev/null | grep -q '(revoked)' || continue  # its terminal was revoked: no reader\n  shells+=(\"$pid:$etime\")\ndone < <(ps -axo pid=,ppid=,etime=,tty=,command=)\nwhile read -r pid ppid etime cmd; do\n  case $cmd in *cmux-holder*--socket*--owner*) ;; *) continue ;; esac\n  [ \"$ppid\" = 1 ] || continue\n  owner=${cmd##*@}; owner=${owner%% *}\n  case $owner in ''|*[!0-9]*) continue ;; esac  # no owner pid to check: leave it\n  kill -0 \"$owner\" 2>/dev/null && continue  # the owner runs: its holder is live\n  [ \"$(secs \"$etime\")\" -ge \"$min_age\" ] || continue\n  orphans+=(\"$pid:$owner\")\ndone < <(ps -axo pid=,ppid=,etime=,command=)\nnow=$(date -u +%FT%TZ)\nif [ \"${#shells[@]}\" -gt 0 ]; then\n  echo \"$now ${#shells[@]} login shell(s) at PPID 1 with a revoked terminal\"\n  for o in \"${shells[@]}\"; do kill -TERM \"${o%%:*}\" 2>/dev/null || true; done\n  sleep \"$grace\"\n  for o in \"${shells[@]}\"; do\n    pid=${o%%:*}\n    if kill -0 \"$pid\" 2>/dev/null; then\n      kill -KILL \"$pid\" 2>/dev/null || true\n      echo \"$now shell $pid (up ${o#*:}, tty revoked) ignored TERM: KILL\"\n    else\n      echo \"$now shell $pid (up ${o#*:}, tty revoked) ended on TERM\"\n    fi\n  done\nfi\n[ \"${#orphans[@]}\" -gt 0 ] || exit 0\necho \"$now ptys before $(open_ptys); ${#orphans[@]} orphan holder(s)\"\nfor o in \"${orphans[@]}\"; do kill -TERM \"${o%%:*}\" 2>/dev/null || true; done\nsleep \"$grace\"\nfor o in \"${orphans[@]}\"; do\n  pid=${o%%:*}\n  if kill -0 \"$pid\" 2>/dev/null; then\n    kill -KILL \"$pid\" 2>/dev/null || true\n    echo \"$now holder $pid (owner ${o#*:} dead) ignored TERM: KILL\"\n  else\n    echo \"$now holder $pid (owner ${o#*:} dead) ended on TERM\"\n  fi\ndone\nsleep 1\necho \"$now ptys after $(open_ptys)\"\n",
       "every_s": 120,
-      "sha256": "8186b05d1132c4cf6ee6e4349f73152b7989b37fb152c01e131ce651e2c6570a",
+      "sha256": "46c00e1a30ef0906486d2872058412d054ffee8301a76fa2224672ca480cae20",
       "source": {
-        "commit": "55610dc95814a7f1dd4c087a61423cecaf011e57",
+        "commit": "c0826d39da515e997018672ee066a314f1af320e",
         "path": "build-fleet/mini-ops/ops/holder-orphan-reap.sh",
         "repository": "manaflow-ai/cmuxterm-hq"
       }
@@ -26,7 +26,7 @@
       "every_s": 1800,
       "sha256": "ed0203ef7276dc722922ac226769f7899a974e947e7e5381886b908c90fb78cc",
       "source": {
-        "commit": "55610dc95814a7f1dd4c087a61423cecaf011e57",
+        "commit": "c0826d39da515e997018672ee066a314f1af320e",
         "path": "build-fleet/mini-ops/ops/indexers-off.sh",
         "repository": "manaflow-ai/cmuxterm-hq"
       }
@@ -36,7 +36,7 @@
       "every_s": 600,
       "sha256": "d653b4147170b3dd5a72c97e8f7f9d00fd9edf438dbe7eef29d523c1a5f22f3b",
       "source": {
-        "commit": "55610dc95814a7f1dd4c087a61423cecaf011e57",
+        "commit": "c0826d39da515e997018672ee066a314f1af320e",
         "path": "build-fleet/mini-ops/ops/maxfiles-floor.sh",
         "repository": "manaflow-ai/cmuxterm-hq"
       }
@@ -46,7 +46,7 @@
       "every_s": 60,
       "sha256": "a9cd621dc23c6092e23d01b5531494c4ef0e0ddd2d1c4385628e8c3c7e4a2430",
       "source": {
-        "commit": "55610dc95814a7f1dd4c087a61423cecaf011e57",
+        "commit": "c0826d39da515e997018672ee066a314f1af320e",
         "path": "build-fleet/mini-ops/ops/mem-pressure-sampler.sh",
         "repository": "manaflow-ai/cmuxterm-hq"
       }
@@ -56,7 +56,7 @@
       "every_s": 1800,
       "sha256": "604e5ba31bb063c9cd147e5928bbfab126022811d65b5dbf80be68a6e006dbdd",
       "source": {
-        "commit": "55610dc95814a7f1dd4c087a61423cecaf011e57",
+        "commit": "c0826d39da515e997018672ee066a314f1af320e",
         "path": "build-fleet/mini-ops/ops/seed-root.sh",
         "repository": "manaflow-ai/cmuxterm-hq"
       }
@@ -66,7 +66,7 @@
       "every_s": 21600,
       "sha256": "49514fb65e9caee7e307445c4e72c631afdd04bdf4807911c289b1fa9614d5c7",
       "source": {
-        "commit": "55610dc95814a7f1dd4c087a61423cecaf011e57",
+        "commit": "c0826d39da515e997018672ee066a314f1af320e",
         "path": "build-fleet/mini-ops/ops/symbol-cache-cap.sh",
         "repository": "manaflow-ai/cmuxterm-hq"
       }
@@ -76,7 +76,7 @@
       "every_s": 120,
       "sha256": "64c10a757be0b8ff50af4b29975bcd9134c1f61a3d858beb0d05edeedbd9905f",
       "source": {
-        "commit": "55610dc95814a7f1dd4c087a61423cecaf011e57",
+        "commit": "c0826d39da515e997018672ee066a314f1af320e",
         "path": "build-fleet/mini-ops/ops/worker-spawn-heal.sh",
         "repository": "manaflow-ai/cmuxterm-hq"
       }
