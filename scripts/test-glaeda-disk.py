@@ -11679,6 +11679,40 @@ class LinuxLayoutTest(unittest.TestCase):
         self.assertEqual(out.split(), [blob, "missing"])  # the readers here count it as not held locally
         self.assertEqual(sorted(p.name for p in (clone / ".git/objects/pack").iterdir()), packs)  # nothing written
 
+    def test_a_mirror_whose_own_repository_is_gone_drops_its_orphaned_worktree(self) -> None:
+        # cmux21 hot-verify: daemon-src's .git named hot-verify/cmux/.git/worktrees/daemon-src, cmux was gone
+        unit, clone, env = self.mirror_unit()
+        self.git(clone, "worktree", "add", "-q", str(unit / "daemon-src"), env=env)
+        shutil.rmtree(clone)
+        rec, _ = self.apply_mirror(unit)
+        self.assertEqual(rec["outcome"], "reclaimed")
+        self.assertFalse(unit.exists())
+
+    def test_a_checkout_below_an_orphaned_worktree_is_still_bundled(self) -> None:
+        unit, clone, env = self.mirror_unit()
+        self.git(clone, "worktree", "add", "-q", str(unit / "daemon-src"), env=env)
+        subprocess.run(["git", "clone", "-q", str(self.home / "srv"), str(unit / "daemon-src/deep/inner")],
+                       check=True, env=env)
+        inner = unit / "daemon-src/deep/inner"
+        self.git(inner, "commit", "-q", "--allow-empty", "-m", "unpushed", env=env)
+        tip = self.git(inner, "rev-parse", "HEAD")
+        shutil.rmtree(clone)
+        rec, _ = self.apply_mirror(unit)
+        self.assertEqual(rec["outcome"], "reclaimed")
+        self.assertIn(tip, self.bundle_heads().values())
+
+    def test_an_orphaned_worktree_of_a_repository_outside_the_mirror_keeps_it(self) -> None:
+        unit, _, env = self.mirror_unit()
+        other = self.home / "other"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(other)], check=True, env=env)
+        self.git(other, "commit", "-q", "--allow-empty", "-m", "c", env=env)
+        self.git(other, "worktree", "add", "-q", "-b", "wt", str(unit / "wt"), env=env)
+        shutil.rmtree(other)  # moved or on an unmounted disk: not this item's to judge
+        self.assertFalse(gd._orphaned_inside(unit / "wt/.git", os.path.realpath(unit) + "/"))
+        rec, _ = self.apply_mirror(unit)
+        self.assertNotEqual(rec["outcome"], "reclaimed")
+        self.assertTrue((unit / "wt").exists())
+
     def test_a_mirror_with_nothing_unpushed_goes_without_a_bundle(self) -> None:
         unit, _, _ = self.mirror_unit()
         rec, _ = self.apply_mirror(unit)
