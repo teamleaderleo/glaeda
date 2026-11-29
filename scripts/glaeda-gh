@@ -1561,6 +1561,13 @@ REST_PREFETCH_HELD = 24
 # first ones did not.
 LONG_WAIT_AFTER = 900
 LONG_WAIT_FACTOR = 2
+# ... except while a lane VM waits on it through this host (upstream; a HOST/ reader, downstream_waited): that lane asks
+# every UPSTREAM_EVERY and reads GitHub itself once its copy is UPSTREAM_DIRECT_AFTER old (wait_starved), and reads here
+# land on full cycles, so 2 x 60 = 120 s put every such copy past 120 s just before this host's next read (broker host
+# over REST, 2026-11-28 21:2x-22:2xZ: lane waits' copies p50 126-146 s, max 211-239 s; one lane VM alone 209 counted
+# REST of 431 sent in the hour, all "glaeda-gh wait (direct read)", ~7 GETs each; fleet "glaeda-upstream" 995 App/h).
+# Its key keeps the plain cycle (a copy at most CYCLE + UPSTREAM_EVERY + 2 TICK = 84 s old); this host's own long waits
+# keep the slow pace (CmuxWaitsRestCostTest's budget is theirs).
 REST_READ_MAX = {"pr": REST_CHECK_PAGES + REST_STATUS_PAGES + REST_RUN_PAGES + 5, "run": 2, "comment": 3,
                  "head": REST_CHECK_PAGES + REST_STATUS_PAGES + REST_RUN_PAGES + 1}
 
@@ -10153,6 +10160,13 @@ class Daemon:
         at = e.get("waitedAt")
         return isinstance(at, (int, float)) and self.now - at < WAIT_INTEREST
 
+    def downstream_waited(self, e: dict) -> bool:
+        """Whether a waiter on another host reads this key through this one (a HOST/ reader, upstream_read) lately, while
+        it is waited: that waiter reads GitHub itself once its copy is UPSTREAM_DIRECT_AFTER old (LONG_WAIT_AFTER)."""
+        # (a HOST/ reader is restamped only every READER_REFRESH while it stays the watch's latest)
+        return self.waited(e) and any("/" in r and self.now - t < READER_REFRESH + WAIT_INTEREST
+                                      for r, t in (e.get("readers") or {}).items())
+
     def last_read(self, e: dict) -> float:
         """When GitHub was last read for this entry, or a REST read of it last ended (a read that failed must move
         back too, or failing keys would hold the head of every tick): a controller-fed run's REST clock, else its
@@ -10602,7 +10616,7 @@ class Daemon:
                     continue  # the controller's issue_comment webhooks carry its new comments (merge_comments)
                 want = self.idle_interval(e, interval) if kind == "pr" and not terminal(kind, c.get("data")) else interval
                 if (kind == "pr" and path == "rest" and self.waited(e) and not terminal(kind, c.get("data"))
-                        and self.now - self.wait_start(e) >= LONG_WAIT_AFTER):
+                        and self.now - self.wait_start(e) >= LONG_WAIT_AFTER and not self.downstream_waited(e)):
                     want = max(want, interval * LONG_WAIT_FACTOR)  # a long wait over REST (a nudge still reads it)
                 if kind == "pr" and self.stream_quiet(e) and events_settled(c.get("data")):
                     # settled and its stream live and quiet since the read: a stream event nudges it (streams_tick)
@@ -33241,6 +33255,79 @@ def main_tip(runner: Callable = subprocess.run) -> str | None:
     return None
 
 
+MAIN_REFS_BODY = (b"0014command=ls-refs\n" b"0001" b"001fref-prefix refs/heads/main\n" b"0000")  # git protocol v2
+
+
+class MainRefs:
+    """main's tip from github.com's git protocol v2 `ls-refs` (one 65-byte answer), over one kept-alive HTTPS
+    connection (tunnelled through the host's https proxy when it has one), so a read every MAIN_WATCH_EVERY is one
+    request on an open connection, never a new connection or a git process per read.
+
+    Why not ls-remote: on a lane VM git rewrites https://github.com/ to the per-VM git cache (an insteadOf in
+    /run/cmux/git-cache/gitconfig), which wants the lane's credential; main_tip's anonymous ls-remote (credential.helper
+    blanked) got "Authentication failed" there on every read, so the watch backed off to 60 s and never started a run
+    (no fast-patch-start since 2026-11-26), and merges waited for fast-patch's 10 s timer instead: merge-to-live p95
+    18.44 s against the control plane's 6.16 s. Timed on that VM: ls-remote through the cache 3.7 s, ls-refs on the
+    kept connection 0.10 s (0.39 s for the first, its connect and TLS)."""
+
+    def __init__(self, repo: str = MAIN_WATCH_REPO, connect: Callable | None = None):
+        self.path = f"/{repo}.git/git-upload-pack"
+        self.connect = connect or self.dial
+        self.conn: http_client.HTTPSConnection | None = None
+        self.used = 0.0
+        self.opened = 0  # connections opened, for tests and benchmarks
+
+    @staticmethod
+    def dial() -> http_client.HTTPSConnection:
+        proxy = urllib.request.getproxies().get("https") or urllib.request.getproxies().get("all")
+        if proxy and not urllib.request.proxy_bypass("github.com"):
+            parts = urllib.parse.urlsplit(proxy if "://" in proxy else f"http://{proxy}")
+            conn = http_client.HTTPSConnection(parts.hostname or "", parts.port or 80, timeout=MAIN_WATCH_READ_BOUND,
+                                               context=ssl.create_default_context())
+            conn.set_tunnel("github.com", 443)
+            return conn
+        return http_client.HTTPSConnection("github.com", timeout=MAIN_WATCH_READ_BOUND,
+                                           context=ssl.create_default_context())
+
+    def drop(self) -> None:
+        if self.conn is not None:
+            with contextlib.suppress(Exception):
+                self.conn.close()
+        self.conn = None
+
+    def tip(self) -> str | None:
+        """main's commit, or None (unreachable, refused, or no answer); a kept connection closed under it is redialled
+        once."""
+        for attempt in range(2):
+            kept = self.conn is not None and time.monotonic() - self.used < KEEPALIVE_IDLE
+            if not kept:
+                self.drop()
+                self.conn = self.connect()
+                self.opened += 1
+            try:
+                self.conn.request("POST", self.path, body=MAIN_REFS_BODY, headers={
+                    "Content-Type": "application/x-git-upload-pack-request",
+                    "Accept": "application/x-git-upload-pack-result", "Git-Protocol": "version=2"})
+                response = self.conn.getresponse()
+                data = response.read(64 * 1024)
+            except KEEPALIVE_RETRY:
+                self.drop()
+                if kept and attempt == 0:
+                    continue
+                return None
+            except (OSError, HTTPException, ValueError):
+                self.drop()
+                return None
+            self.used = time.monotonic()
+            if response.will_close:
+                self.drop()
+            if response.status != 200:
+                return None
+            found = re.search(rb"^[0-9a-f]{4}([0-9a-f]{40}) refs/heads/main$", data, re.M)
+            return found.group(1).decode() if found else None
+        return None
+
+
 def fast_patch_runs(state: Path, commit: str, since: float) -> list[dict]:
     """fast-patch's glaeda run lines for COMMIT written at or after SINCE (epoch), oldest first."""
     try:
@@ -33288,8 +33375,10 @@ class MainWatch:
 
     def __init__(self, program: str, state: Path | None = None, runner: Callable = subprocess.run,
                  spawn: Callable = spawn_detached, clock: Callable[[], float] = time.time,
-                 resolve: Callable[[], str | None] | None = None):
+                 resolve: Callable[[], str | None] | None = None, refs: Callable[[], str | None] | None = None):
         self.program, self.state = program, state or fast_patch_state()
+        self.refs = refs  # main's tip on a kept connection (MainRefs.tip), else None: the ls-remote alone
+        self.failing = False  # the last read found no tip (logged once a streak, not every read)
         self.resolve = resolve  # main's copy of the program, read again at each run (None: PROGRAM as given)
         self.runner, self.spawn, self.clock = runner, spawn, clock
         self.every = MAIN_WATCH_EVERY
@@ -33310,10 +33399,16 @@ class MainWatch:
 
     def step(self) -> str | None:
         """One read of main and what it led to; the delay before the next is self.every."""
-        tip = main_tip(self.runner)
+        tip = (self.refs() if self.refs else None) or main_tip(self.runner)
         if tip is None:
             self.every = min(MAIN_WATCH_MAX_EVERY, self.every * 2)
+            if not self.failing:  # a watch that cannot read main is a lane VM waiting on the timer: say so
+                log({"event": "main-watch-read-failed", "nextS": self.every})
+            self.failing = True
             return None
+        if self.failing:
+            log({"event": "main-watch-read-ok"})
+        self.failing = False
         self.every = MAIN_WATCH_EVERY
         now = self.clock()
         seen_at = self.seen.setdefault(tip, now)
@@ -33355,7 +33450,7 @@ def start_main_watch() -> MainWatch | None:
     if program is None:
         return None
     shared = os.fspath(FAST_PATCH_CHECKOUT / "tools/fast-patch")
-    watch = MainWatch(program, resolve=main_fast_patch if program == shared else None)
+    watch = MainWatch(program, resolve=main_fast_patch if program == shared else None, refs=MainRefs().tip)
     threading.Thread(target=watch.run, name="glaeda-gh-main-watch", daemon=True).start()
     return watch
 
