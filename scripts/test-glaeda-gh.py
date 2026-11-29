@@ -36554,6 +36554,54 @@ class LandTest(Base):
         self.assertEqual(pool.keys(), ["pr:o/r#2", "pr:o/r#1"])  # ahead of o/r#3, queued earlier
         self.assertTrue(self.q.entries["pr:o/r#1"].get("overridePinJudged"))  # spent now that a worker took it
 
+    BROKER_RUNNING = ("refused: PR 1 does not land at " + LA[:12] + " with an override: checks still running at " + LA
+                      + ": tooling-tests. An override goes past the checks its reason or receipt names, never one still "
+                      "queued or running it does not name: wait for them, or name each stuck one with its evidence")
+
+    def test_land_override_pinned_row_refused_for_running_checks_waits_then_merges(self):
+        # manaflow-ai/cmux#67031, 2026-11-29: the broker refused the pinned override merge for checks still running
+        # it does not name, and the next judgment stopped the row pinned_override_refused; it merged by hand 6 min
+        # later. Now the row waits on those checks and sends the pinned merge again once they finish.
+        self.pr(LA, checks=[("ci", "COMPLETED", "FAILURE"), ("tooling-tests", "IN_PROGRESS", None)])
+        gg.land_request("land", "o/r#1", [], "host/lane", sha=LA, override=dict(self.OVERRIDE))
+        self.w.gh_rc["merge"] = 1
+        self.w.gh_err["merge"] = self.BROKER_RUNNING
+        wait = lambda: refusal("checks_running", LA, {"kind": "wait_pr", "sha": LA, "timeout_s": 1800})  # noqa: E731
+        e = self.run_hour(wait, seconds=1800.0, step=60.0)
+        self.assertEqual(len(self.w.gh_calls("pr", "merge")), 1, "no resend while tooling-tests still runs")
+        self.assertEqual(e["state"], "waiting", e.get("stop"))
+        self.assertEqual(e["overridePinMerge"]["running"], ["tooling-tests"])
+        self.w.gh_rc["merge"] = 0
+        self.w.gh_err["merge"] = ""
+        self.pr(LA, checks=[("ci", "COMPLETED", "FAILURE"), ("tooling-tests", "COMPLETED", "SUCCESS")])
+        e = self.run_hour(wait, seconds=2 * gg.LAND_WAIT_DEFAULT, step=60.0)
+        self.assertEqual(e["state"], "merged", e.get("stop"))
+        merges = self.w.gh_calls("pr", "merge")
+        self.assertEqual(len(merges), 2)
+        self.assertTrue(all(m[-1] == LA for m in merges), "every send is pinned to the head the override was given for")
+        took = [h for h in e["history"] if h["event"] == "override_merge"]
+        self.assertEqual([h.get("tries") for h in took], [None, 2])
+
+    def test_land_override_pinned_running_refusal_is_bounded_per_head(self):
+        # The broker keeps refusing (its read sees the check running while the cache says done): at most
+        # LAND_OVERRIDE_PIN_TRIES pinned merges at the head, then the row stops by name as before.
+        self.pr(LA, checks=[("ci", "COMPLETED", "FAILURE"), ("tooling-tests", "COMPLETED", "SUCCESS")])
+        gg.land_request("land", "o/r#1", [], "host/lane", sha=LA, override=dict(self.OVERRIDE))
+        self.w.gh_rc["merge"] = 1
+        self.w.gh_err["merge"] = self.BROKER_RUNNING
+        wait = lambda: refusal("checks_running", LA, {"kind": "wait_pr", "sha": LA, "timeout_s": 1800})  # noqa: E731
+        e = self.run_hour(wait, seconds=8 * gg.LAND_WAIT_DEFAULT, step=60.0)
+        self.assertEqual(len(self.w.gh_calls("pr", "merge")), gg.LAND_OVERRIDE_PIN_TRIES)
+        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "pinned_override_refused"))
+
+    def test_land_override_running_refusal_parses_the_brokers_names_at_the_head_only(self):
+        self.assertEqual(gg.land_override_running_refused(self.BROKER_RUNNING, LA), ["tooling-tests"])
+        self.assertIsNone(gg.land_override_running_refused(self.BROKER_RUNNING, "b" * 40))
+        many = self.BROKER_RUNNING.replace(": tooling-tests.", ": a, b / c (x), d and 3 more.")
+        self.assertEqual(gg.land_override_running_refused(many, LA), ["a", "b / c (x)", "d"])
+        red = self.BROKER_RUNNING.replace("checks still running at", "checks failed at")
+        self.assertIsNone(gg.land_override_running_refused(red, LA))
+
     def test_land_override_pinned_row_whose_merge_is_refused_stops_by_name_not_a_wait(self):
         self.pr(LA, checks=[("ci", "IN_PROGRESS", None)])
         gg.land_request("land", "o/r#1", [], "host/lane", sha=LA, override=dict(self.OVERRIDE))

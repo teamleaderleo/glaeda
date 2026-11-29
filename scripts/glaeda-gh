@@ -27591,10 +27591,18 @@ class LandQueue:
             self.do_merge(e, head, {**answer, "ok": True, "via": "override_waited",
                                     "action": {"v": 1, "kind": "merge", "sha": head}})
             return
-        if (kind in LAND_OVERRIDE_PIN_KINDS or land_train_retry(act)) and land_override_pinned(e, head):
+        pin_wait = land_override_pin_running_left(e, head, (self.cache_of(e["key"]) or {}).get("data") or {}) \
+            if (kind in LAND_OVERRIDE_PIN_KINDS or land_train_retry(act)) else None
+        if pin_wait:
+            # LAND_OVERRIDE_PIN_RUNNING's comment: the broker refused the pinned merge for checks still running that
+            # the override does not name, and some still run: this step (a wait on them) is taken as for any row
+            with self.lock:
+                self.history(e, "override_pin_waits", head=head[:12], running=land_trim(", ".join(pin_wait), 200))
+        elif (kind in LAND_OVERRIDE_PIN_KINDS or land_train_retry(act)) and land_override_pinned(e, head):
             # LAND_OVERRIDE_PIN_KINDS' and land_train_retry's comments: the pinned merge carrying the override, once per
-            # head
-            if (e.get("overridePinMerge") or {}).get("head") == head:
+            # head (again once the checks the broker named running have finished: LAND_OVERRIDE_PIN_RUNNING)
+            tried = e.get("overridePinMerge") or {}
+            if tried.get("head") == head and not land_override_pin_resend(tried):
                 with self.lock:
                     self.stop(e, "pinned_override_refused",
                               f"the pinned merge carrying the override was already tried at {head[:12]} and refused "
@@ -27604,9 +27612,10 @@ class LandQueue:
                               f"--match-head-commit {head} with LAND_JUDGE_OVERRIDE set")
                 return
             with self.lock:
-                e["overridePinMerge"] = {"head": head, "at": self.now}
+                tries = int(tried.get("tries") or 1) + 1 if tried.get("head") == head else 1
+                e["overridePinMerge"] = {"head": head, "at": self.now, "tries": tries}
                 self.history(e, "override_merge", code=str(answer.get("code") or kind), head=head[:12],
-                             carried="pinned", **land_override_history(e))
+                             carried="pinned", **({"tries": tries} if tries > 1 else {}), **land_override_history(e))
                 self.save(e)
             self.do_merge(e, head, {**answer, "ok": True, "via": "override_pinned",
                                     "action": {"v": 1, "kind": "merge", "sha": head}})
@@ -29618,6 +29627,17 @@ class LandQueue:
             return self.owner_refused(e, kind, head, out)
         if kind == "dispatch" and LAND_DISPATCH_UNLISTED.search(out) and self.broker_client():
             return self.owner_refused(e, kind, head, out, LAND_DISPATCH_UNLISTED)
+        running = land_override_running_refused(out, head) if kind == "merge" else None
+        tried = e.get("overridePinMerge") or {}
+        if running and tried.get("head") == head and land_override_pinned(e, head):
+            # LAND_OVERRIDE_PIN_RUNNING's comment: kept, waiting on the checks the broker named, never a stop
+            e["overridePinMerge"] = {**tried, "running": running, "runningAt": self.now}
+            self.history(e, "step_refused", kind=kind, head=head[:12], why="override_checks_running", n=0,
+                         running=land_trim(", ".join(running), 200))
+            self.wait(e, {"kind": "pr", "sha": head, "until": "done",
+                          "why": "the pinned override merge waits on checks still running it does not name"},
+                      LAND_WAIT_DEFAULT)
+            return None
         if LAND_STEP_QUOTA.search(out):
             self.park_quota(e, out)  # the login's state, not the PR's: parked, never counted toward a stop
             e["stepQuotaParked"] = True  # so the judgment after the reset does not count toward a stop either
@@ -30793,6 +30813,50 @@ def land_override_takes(e: dict, act: dict, head: str) -> bool:
 # A hold, BLOCK, conflict or other LAND_STOP_CLASSES stop still stops; an unpinned override still waits on a running
 # check (land_override_carries), and a head off the pin is judged as before.
 LAND_OVERRIDE_PIN_KINDS = LAND_WAIT_KINDS | {"rerun_failed"}
+
+
+# The broker (cmuxterm-hq tools/lane-gh-broker, override_running_refusal) refuses an override merge while a check
+# it does not name is still queued or running: an override excuses the checks it names, never one whose result is not
+# known yet (cmux#56361 merged that way and broke feat-cmux-next). That refusal is a wait, not an answer, but the
+# pinned merge above ran once per head, so the next judgment (still wait_pr) stopped the row pinned_override_refused
+# and the lane had to queue it again. manaflow-ai/cmux#67031, 2026-11-29: queued 07:22:30Z, merge refused 07:25:10Z
+# ("with an override: checks still running at d7bce731...: changes, egress gate ..."), stopped 07:26:54Z, merged by
+# hand 07:32Z. Broker ledger, 24 h to 07:46Z: 253 such refusals on 134 PRs, 48 heads asked again at the same sha (107
+# extra land calls), first refusal to merge p50 25 min, p90 269 min. Now that refusal keeps the row: it waits on the
+# named checks (the usual wait_pr step, bounded by LAND_WAIT_STUCK and the request's deadline) and the pinned merge is
+# sent again once none of them is unfinished in the cache, at most LAND_OVERRIDE_PIN_TRIES times per head. What the
+# override excuses is unchanged: the broker judges every resend the same way, and any other refusal still stops.
+LAND_OVERRIDE_PIN_TRIES = 4
+LAND_OVERRIDE_RUNNING_REFUSED = re.compile(
+    r"with an override: checks still running at ([0-9a-f]{40}): (.+?)\. An override goes past", re.DOTALL)
+
+
+def land_override_running_refused(out: str, head: str) -> list[str] | None:
+    """The check names the broker's override refusal in OUT says are still running at HEAD, or None (the comment
+    above). "N more" past the broker's first twelve is not a name, and is dropped: the cache's read decides then."""
+    for m in LAND_OVERRIDE_RUNNING_REFUSED.finditer(out or ""):
+        if m.group(1).lower() == str(head or "").lower():
+            names = re.sub(r" and \d+ more$", "", " ".join(m.group(2).split()))
+            got = [n.strip() for n in names.split(", ") if n.strip()]
+            return got or None
+    return None
+
+
+def land_override_pin_resend(tried: dict) -> bool:
+    """Whether TRIED (an entry's overridePinMerge at its head) may send the pinned merge again: its last refusal was
+    the broker's checks-running one and it has tries left (LAND_OVERRIDE_PIN_RUNNING's comment)."""
+    return bool(tried.get("running")) and int(tried.get("tries") or 1) < LAND_OVERRIDE_PIN_TRIES
+
+
+def land_override_pin_running_left(e: dict, head: str, data: dict) -> list[str] | None:
+    """The checks the broker named running for E's pinned override merge at HEAD that DATA (the cache) still shows
+    unfinished, when the row may resend that merge; None when it is not waiting on them (a resend or a stop decides)."""
+    tried = e.get("overridePinMerge") or {}
+    if tried.get("head") != head or not land_override_pin_resend(tried) or not land_override_pinned(e, head):
+        return None
+    unfinished = set(land_unfinished_names(data, head))
+    left = [n for n in tried["running"] if n in unfinished]
+    return left or None
 
 
 # land_judge's merge train (leo-workspace tools/land_judge/merge_train.py) replaces the update_branch step of a
