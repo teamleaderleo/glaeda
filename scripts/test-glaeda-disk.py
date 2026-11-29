@@ -6773,6 +6773,38 @@ class GlaedaDiskTest(unittest.TestCase):
             glaeda = next(f for f in fams if gd.runner_temp_runner(f).name == "actions-runner-glaeda")
             self.assertTrue(gd.runner_job_live(gd.runner_temp_runner(glaeda), gd.command_lines()))
 
+    def test_a_dedicated_runners_temp_stays_while_its_runner_has_a_job(self) -> None:
+        """A live job's read-only pinned tools sit untouched for hours (a fleet Mac's dedicated runner, 2026-11-29: the
+        probe job's $RUNNER_TEMP/job-tools went 1.8 h in, 22/22 rows tools_manifest_changed). Idle by age, they stay
+        while the dedicated runner has a Runner.Worker; once it has none they go as before."""
+        home = self.root / "home"
+        for name in ("actions-runner-glaeda-hq-fleet-route", "actions-runner-glaeda-hq-fleet-route-lan"):
+            runner = home / name
+            (runner / "glaeda-hooks").mkdir(parents=True)
+            (runner / ".runner").write_text("{}")
+            (runner / "glaeda-hooks/dedicated-admit.sh").write_text("#!/bin/sh\n")
+            make(runner / "_work/_temp/job-tools", age_hours=8)
+        with mock.patch.object(gd, "HOME", home), mock.patch.object(gd, "DARWIN", True):
+            fams = [f for f in gd.default_families() if f.id == gd.DEDICATED_RUNNER_TEMP]
+        self.assertEqual(len(fams), 2)
+        live, idle = ("actions-runner-glaeda-hq-fleet-route/_work/_temp/job-tools",
+                      "actions-runner-glaeda-hq-fleet-route-lan/_work/_temp/job-tools")
+        cmds = f"{home}/actions-runner-glaeda-hq-fleet-route/bin/Runner.Worker spawnclient 1 2\n"
+        gd.process_evidence = lambda: ([], cmds)
+        for mode in ("pressure", "sweep"):
+            with self.subTest(mode=mode), mock.patch.object(gd, "ACTIVITY_MODE", mode):
+                v = {os.fspath(Path(i.path).relative_to(home)): (i.verdict, i.reasons) for i in gd.survey(fams, 6, 0)}
+                self.assertEqual(v[live], ("in-use", ["actions-runner-glaeda-hq-fleet-route is running a job "
+                                                      "(Runner.Worker)"]))
+                self.assertEqual(v[idle][0], "reclaimable")
+        # apply: a job taken since the survey keeps it (the fresh ps before each delete)
+        with mock.patch.object(gd, "ACTIVITY_MODE", "pressure"):
+            gd.process_evidence = lambda: ([], "")
+            items = [i for i in gd.survey(fams, 6, 0) if i.verdict == "reclaimable"]
+        self.assertEqual(len(items), 2)
+        fam = next(f for f in fams if gd.runner_temp_runner(f).name == "actions-runner-glaeda-hq-fleet-route")
+        self.assertTrue(gd.runner_job_live(gd.runner_temp_runner(fam), cmds))
+
     @twelve_hour_ages
     def test_stale_runner_checkouts_go_above_the_floor_and_without_one(self) -> None:
         """Old runner work dirs go by age: a checkout no job used for DEFAULT_AGE_HOURS goes whatever the free space,
