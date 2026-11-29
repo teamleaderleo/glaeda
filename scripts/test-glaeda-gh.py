@@ -43281,6 +43281,51 @@ class LandTest(Base):
         self.tick(5)
         self.assertEqual(len(self.w.judgments()), 2)
 
+    def hand_off_onto_waiting(self, kind: str, rid: str, sha: str) -> int:
+        """A row judged checks_running, then set waiting on KIND an hour out, gets a request RID pinned at SHA: how
+        many judgments it has had two ticks later."""
+        self.pr(LA)
+        self.land()
+        self.w.answers.append(refusal("checks_running", LA, {"kind": "wait_pr", "sha": LA, "until": "done",
+                                                             "timeout_s": 3600}))
+        self.tick()
+        self.assertEqual(len(self.w.judgments()), 1)
+        e = self.q.entries[self.KEY]
+        # as the far row read: waiting, no verdict on record ("not yet judged there")
+        e.update(state="waiting", wait={"kind": kind, "why": "test"}, wakeAt=self.t + 3600, explain=None)
+        self.q.save(e)
+        if sha != LA:
+            self.pr(sha)
+        gg.land_request("land", "o/r#1", [], "host/lane", rid=rid, sha=sha)
+        self.w.answers.append(ok_answer(sha))
+        self.tick(5)
+        self.tick(5)
+        return len(self.w.judgments())
+
+    def test_a_hand_off_onto_a_waiting_row_is_judged_now(self):
+        """cmux#66283, 2026-11-29: a lane VM's hand-off met the far queue's open row waiting on something other than
+        checks (here a retry, an hour out); the row kept that wait and answered "not yet judged" for an hour."""
+        self.assertEqual(self.hand_off_onto_waiting("retry", "lane-handoff:o.r.1:" + LA, LA), 2)
+
+    def test_a_request_at_a_new_pin_onto_a_waiting_row_is_judged_now(self):
+        self.assertEqual(self.hand_off_onto_waiting("comment", "", LB), 2)
+
+    def test_a_hand_off_onto_a_quota_park_keeps_the_park(self):
+        self.assertEqual(self.hand_off_onto_waiting("quota", "lane-handoff:o.r.1:" + LA, LA), 1)
+
+    def test_land_status_reds_a_forwarded_row_its_far_host_has_not_judged(self):
+        now = 1_800_000_000.0
+        row = {"key": "pr:o/r#1", "state": gg.LAND_FORWARDED, "forwardedTo": "cmux-cp-1",
+               "handedOff": {"at": now - gg.LAND_FORWARD_UNJUDGED - 60, "host": "cmux-cp-1"},
+               "forwardHeld": {"judged": False, "state": "waiting"}}
+        self.assertEqual(gg.land_forward_unjudged([row], now),
+                         [{"key": "pr:o/r#1", "to": "cmux-cp-1", "state": "waiting",
+                           "waited": round(gg.LAND_FORWARD_UNJUDGED + 60)}])
+        judged = {**row, "forwardHeld": {"judged": True, "state": "waiting", "code": "checks_running"}}
+        young = {**row, "handedOff": {"at": now - 60}}
+        old_far = {**row, "forwardHeld": {"state": "waiting"}}  # an older far host sends no "judged": not red
+        self.assertEqual(gg.land_forward_unjudged([judged, young, old_far], now), [])
+
     def test_an_event_from_before_the_wait_verdict_or_no_feed_keeps_the_timer(self):
         """An event older than the wait's verdict was judged already; with no feed (a lane VM) feed_done says
         nothing, and the wait runs on its timer as before."""
