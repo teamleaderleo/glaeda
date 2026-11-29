@@ -15967,7 +15967,7 @@ def tree_disk_bytes(pids: list[int]) -> dict[int, tuple[int, int]]:
 JOB_SPACE_WS_EVERY_S = 60.0
 JOB_SPACE_CACHE_EVERY_S = 3 * JOB_WRITTEN_EVERY_S
 JOB_SPACE_DU_TIMEOUT_S = 120.0
-JOB_SPACE_FINAL_WAIT_S = 30.0  # the sampler is detached: this delays its record, never the job
+JOB_SPACE_FINAL_WAIT_S = 3.0  # inside finish_sampler's 5 s wait: job-completed reads the record right after
 
 
 def job_space_dirs(env: Mapping[str, str] | None = None) -> list[str]:
@@ -16017,7 +16017,7 @@ class SpaceDu:
         if self.proc is None:
             return None
         try:
-            out, _ = self.proc.communicate(timeout=max(0.0, min(wait, self.timeout - (time.monotonic() - self.started))) or 0.001)
+            out, _ = self.proc.communicate(timeout=max(0.001, min(wait, self.timeout - (time.monotonic() - self.started))))
         except subprocess.TimeoutExpired:
             if time.monotonic() - self.started >= self.timeout:
                 self.stop()
@@ -16059,16 +16059,21 @@ class JobSpace:
             self.cache_peak = size if self.cache_peak is None else max(self.cache_peak, size)
 
     def tick(self, final: bool = False) -> None:
-        """Collect finished dus and start the due ones. final: one last workspace and cache reading, waited for."""
-        self.add_ws(self.ws.poll(JOB_SPACE_FINAL_WAIT_S if final else 0.0))
-        self.add_cache(self.cache.poll(JOB_SPACE_FINAL_WAIT_S if final else 0.0))
-        now = self.clock()
+        """Collect finished dus and start the due ones. final: the running dus and one fresh cache reading, all
+        inside JOB_SPACE_FINAL_WAIT_S, since job-completed reads the record within finish_sampler's 5 s."""
         if final:
-            if self.cache0 is not None and self.cache.start(job_cache_dirs()):  # a baseline makes a last reading count
-                self.add_cache(self.cache.poll(JOB_SPACE_FINAL_WAIT_S))
+            deadline = time.monotonic() + JOB_SPACE_FINAL_WAIT_S
+            left = lambda: max(0.0, deadline - time.monotonic())  # noqa: E731
+            self.add_ws(self.ws.poll(left()))
+            self.add_cache(self.cache.poll(left()))
+            if self.cache0 is not None and left() > 0 and self.cache.start(job_cache_dirs()):
+                self.add_cache(self.cache.poll(left()))  # a slow one is killed below: the last periodic reading stands
             self.ws.stop()
             self.cache.stop()
             return
+        self.add_ws(self.ws.poll())
+        self.add_cache(self.cache.poll())
+        now = self.clock()
         # the dirs are read again each time: RUNNER_TEMP or the checkout may appear after the job's first sample
         if now >= self.next_ws and self.ws.start(job_space_dirs()):
             self.next_ws = now + self.ws_every
