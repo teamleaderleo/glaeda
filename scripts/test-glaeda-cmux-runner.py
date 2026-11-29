@@ -26142,6 +26142,21 @@ class SubmoduleShimTest(unittest.TestCase):
         self.assertTrue((self.ws / "ghostty" / "build.zig").exists())
         self.assertEqual(self.log(), ["github"])
 
+    def test_a_no_fetch_update_is_git_s_answer_and_never_a_counted_fetch(self) -> None:
+        # cmux run 46231823568 nightly-next-one: the checkout's local-only first try (https forbidden, --no-fetch)
+        # failed in the shim's mirror pass, fell to "asking github.com" and counted 1; the real update that followed
+        # came from the mirror
+        self.warm_mirror()
+        for argv in (["-c", "protocol.https.allow=never", "submodule", "update", "--init", "--force", "--no-fetch",
+                      "--recursive"], ["submodule", "update", "--init", "-N"]):
+            self.shim(*argv)
+            self.assertEqual(self.log(), [], argv)
+        done = self.shim("-c", "protocol.version=2", "submodule", "update", "--init", "--force", "--depth=1",
+                         "--recursive")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.log(), ["mirror"])
+        self.assertIn("github.com git fetches: 0", hook.git_fetch_summary(self.job_env))
+
     def test_a_submodule_already_here_sends_nothing_anywhere(self) -> None:
         self.warm_mirror()
         self.assertEqual(self.shim("submodule", "update", "--init", "--depth=1").returncode, 0)
