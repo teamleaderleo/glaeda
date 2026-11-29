@@ -29459,6 +29459,18 @@ class LandTest(Base):
         # a token pool of its own (land_own_token_pool), never the test host's files; TokenlessLaneKeepsRowsForwarded
         self.own_pool = True
         self.q = self.queue()
+        # `land` with the daemon up reads its row back (land_row_check) before it says queued; here the test's queue
+        # is that daemon: its one wait step applies the staged request, as the live daemon's next tick does. The row
+        # check's own cases: LandForwardTest.test_land_says_queued_only_once_its_row_reads_back.
+        steps = mock.patch.object(gg, "LAND_ROW_VERIFY_STEPS", (0.0,))
+        steps.start()
+        self.addCleanup(steps.stop)
+        real_check = gg.land_row_check
+        def row_check(key, rid, executor, budget=None, pause=None):  # noqa: ANN001, ANN202
+            return real_check(key, rid, executor, budget, pause or (lambda _s: self.q.ingest()))
+        check = mock.patch.object(gg, "land_row_check", row_check)
+        check.start()
+        self.addCleanup(check.stop)
 
     def queue(self) -> Any:
         return gg.LandQueue(run=self.w.run, cache_of=self.w.cache.get, watch=self.w.watched.append,
@@ -36840,9 +36852,9 @@ class LandTest(Base):
                 mock.patch.object(gg, "say_waiting", lambda *_: None), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             gg.main(["land", "o/r#1"])
-        reqs = [json.loads(p.read_text()) for p in gg.LandQueue.requests_dir().glob("*.json")]
-        self.assertEqual([r.get("override") for r in reqs],
-                         [{"reason": "the base's red is not this PR's", "receipt": gg.LAND_OVERRIDE_ENV_RECEIPT}])
+        # `land` read its row back (land_row_check), so the request is applied: the override is on the row
+        rows = [json.loads(p.read_text()) for p in gg.LandQueue.entries_dir().glob("*.json")]
+        self.assertEqual([r.get("override", {}).get("reason") for r in rows], ["the base's red is not this PR's"])
 
     def test_a_reason_is_fitted_to_one_line_and_never_cut(self):
         """2026-11-26 12:3xZ (a lane's win-wine-smoke land): reason and receipt were cut at 200 and 240, so the broker
@@ -37458,7 +37470,7 @@ class LandTest(Base):
                 contextlib.redirect_stdout(out):
             rc = gg.cmd_land("o/r#1", [], "host/lane", 0, False, LA)
         self.assertEqual(rc, gg.EXIT_OK)
-        self.assertIn("requested; the daemon takes it next tick", out.getvalue())
+        self.assertIn("o/r#1  queued  pin aaaaaaaaaaaa", out.getvalue())  # its row, read back (land_row_check)
         # The queue tells host/lane when it merges or stops, so the request's own end is handed off (acpmux drops it)
         self.assertEqual(out.getvalue().strip().splitlines()[-1], gg.LAND_HANDED_OFF)
         self.assertTrue(any("was taken as given" in line for line in said), said)
@@ -37471,7 +37483,7 @@ class LandTest(Base):
                 contextlib.redirect_stdout(out):
             rc = gg.cmd_land("o/r#1", [], "host/lane", 0, True, LA)
         doc = json.loads(out.getvalue())
-        self.assertEqual((rc, doc["ok"], doc["state"]), (gg.EXIT_OK, True, "requested"))
+        self.assertEqual((rc, doc["ok"], doc["state"], doc["rowVerified"]), (gg.EXIT_OK, True, "queued", True))
         self.assertIn("was taken as given", doc["pinUnchecked"])
         self.assertNotIn("pinReplaced", doc)
         # A pin this host *can* check says nothing extra: the cached read is the head it was judged against.
