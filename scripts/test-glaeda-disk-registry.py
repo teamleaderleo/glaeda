@@ -38,7 +38,8 @@ class LoaderTest(unittest.TestCase):
     def test_shipped_registry_parses_with_the_designs_caches(self):
         registry = reg.load(ROOT / "config" / "disk-registry.toml", host="mini-a")
         names = [c.name for c in registry.caches]
-        self.assertEqual(names, ["derived-data", "compile-cache", "simulator-runtimes", "toolchains", "git-mirror"])
+        self.assertEqual(names, ["derived-data", "compile-cache", "simulator-runtimes", "toolchains", "git-mirror",
+                                 "lan-cache-copies"])
         dd = reg.cache_by_name(registry, "derived-data")
         self.assertTrue(dd.per_stream and dd.regenerates)
         self.assertEqual(dd.budget_gib, 120)

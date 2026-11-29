@@ -15502,6 +15502,9 @@ class BuildStateUnderBudgetTest(unittest.TestCase):
         (self.fleet / "xcode/next-release/DerivedData").mkdir(parents=True)
         (self.fleet / "ci/source-packages").mkdir(parents=True)
         (self.fleet / "ci-ios-packages/source-packages").mkdir(parents=True)
+        copies = self.home / ".local/state/glaeda/lan-fetch/objects"
+        copies.mkdir(parents=True)
+        (copies / "ab12-5.obj").write_bytes(b"12345")
         home = mock.patch.object(gd, "HOME", self.home)
         home.start()
         self.addCleanup(home.stop)
@@ -15517,6 +15520,7 @@ class BuildStateUnderBudgetTest(unittest.TestCase):
             (gd.FLEET_RELEASE_DD, "fleet/xcode/next-release/DerivedData"),
             (gd.FLEET_SOURCE_PACKAGES, "fleet/ci/source-packages"),
             (gd.FLEET_SOURCE_PACKAGES, "fleet/ci-ios-packages/source-packages"),
+            (gd.LAN_CACHE_COPIES, "home/.local/state/glaeda/lan-fetch/objects/ab12-5.obj"),
             (gd.RUNNER_LEFTOVERS, "home/actions-runner-glaeda-11/bin.2.338.0"),
             (gd.RUNNER_LEFTOVERS, "home/actions-runner-glaeda-11/_work/_tool"),
             (gd.RUNNER_LEFTOVERS, "home/actions-runner-glaeda-11/_work/_update")}, found)
@@ -15524,6 +15528,9 @@ class BuildStateUnderBudgetTest(unittest.TestCase):
         for f in fams:
             self.assertIn(f.id, gd.BUDGET_FAMILY_IDS)
             self.assertEqual(f.min_idle_hours, gd.BUILD_STATE_STALE_HOURS)
+        # the compressed copy outranks the store it unpacks to: a pressure pass takes the store first
+        rank = {f.id: f.rebuild_minutes for f in fams}
+        self.assertGreater(rank[gd.LAN_CACHE_COPIES], rank[gd.FLEET_SOURCE_PACKAGES])
         for fid in ("home-scratch", "retired-runner", gd.INTERRUPTED):
             self.assertIn(fid, gd.BUDGET_FAMILY_IDS)
 
