@@ -3447,6 +3447,52 @@ esac
             self.assertIn(f"bootstrap gui/{uid} {plist}", log)
             self.assertEqual(log.count("kickstart -k"), 1)
 
+    def test_runner_hold_waits_for_a_bootout_that_is_still_in_progress(self) -> None:
+        # bootout sends SIGTERM to a listener runner_hold has frozen; it exits only after the thaw, so launchctl
+        # still prints the agent for a moment. One look right away refused "could not stop", one runner per run
+        # (cmux25 through cmux34 onboarding, 2026-11-28). The shim keeps a booted-out agent printable twice more.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            shims = home / "shims"
+            shims.mkdir()
+            (shims / "launchctl").write_text("""#!/bin/bash
+state="$HOME/loaded"; name=$(basename "${2:-}")
+case "$1" in
+  print)
+    [ -e "$state/$name" ] || exit 1
+    if [ -e "$state/$name.dying" ]; then
+      n=$(cat "$state/$name.dying"); [ "$n" -gt 0 ] || { rm -f "$state/$name" "$state/$name.dying"; exit 1; }
+      echo $((n - 1)) > "$state/$name.dying"
+    fi ;;
+  bootout) echo 2 > "$state/$name.dying"; exit 36 ;;
+  *) exit 0 ;;
+esac
+""")
+            (shims / "launchctl").chmod(0o755)
+            (shims / "python3").symlink_to(sys.executable)
+            fleet_copy = home / "glaeda-runner/scripts"
+            fleet_copy.mkdir(parents=True)
+            shutil.copy(Path(mf.FIX_LIBRARY).parent / "glaeda-cmux-runner-hook", fleet_copy)
+            (home / "loaded").mkdir()
+            agents = home / "Library/LaunchAgents"
+            agents.mkdir(parents=True)
+            for name in ("x", "y"):
+                runner = home / f"actions-runner-{name}"
+                runner.mkdir()
+                (runner / ".runner").write_text(f'{{"agentName": "mini-{name}"}}')
+                plist = agents / f"actions.runner.{name}.plist"
+                plist.write_text("")
+                (runner / ".service").write_text(f"{plist}\n")
+                (home / f"loaded/actions.runner.{name}").write_text("")
+            with mock.patch.object(mf.bootstrap, "CMUX_WORKLOAD_TOOL_PATH", f"{shims}:/usr/bin:/bin"):
+                stopped = self.call(home, "runner_hold", "60")
+            self.assertEqual(stopped.returncode, 0, stopped.stderr)
+            self.assertNotIn("could not stop", stopped.stderr)
+            for name in ("x", "y"):
+                self.assertIn(f"stopped actions.runner.{name}", stopped.stdout)
+                self.assertTrue((home / f".local/state/glaeda/mini-fleet/runner-held/actions-runner-{name}").exists())
+                self.assertFalse((home / f"loaded/actions.runner.{name}").exists())
+
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_an_unfinished_clone_is_not_built_on(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

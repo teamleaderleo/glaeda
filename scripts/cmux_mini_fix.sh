@@ -326,6 +326,16 @@ runner_thaw() {  # DIR
   pkill -CONT -f "$(runner_supervisors "$1")" 2>/dev/null || true
 }
 
+runner_gone() {  # PLIST DOMAIN/LABEL SECONDS: true once launchd no longer has the agent, looking each second up to
+  # SECONDS. bootout signals a listener runner_hold froze, and launchctl returns (36, in progress) before it exits after
+  # the thaw: one look right away saw it loaded and refused, one runner per run (cmux25-34, 2026-11-28).
+  local deadline=$(( $(date +%s) + $3 ))
+  while runner_launchctl "$1" print "$2" >/dev/null 2>&1; do
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep 1
+  done
+}
+
 runner_hold() {  # WAIT_SECONDS
   local r dir plist label domain deadline disabled
   mkdir -p "$(held_dir)"
@@ -358,7 +368,7 @@ runner_hold() {  # WAIT_SECONDS
     case "$plist" in
       /Library/LaunchDaemons/*) say "held $label; the headless listener gate remains active"; continue ;;
     esac
-    ! runner_launchctl "$plist" print "$domain/$label" >/dev/null 2>&1 || refuse "could not stop $label"
+    runner_gone "$plist" "$domain/$label" 30 || refuse "could not stop $label"
     say "stopped $label; it starts again once the node is eligible"
   done
 }
