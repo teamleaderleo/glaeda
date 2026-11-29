@@ -832,7 +832,7 @@ jobs:
   lint-macos:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
-    runs-on: macos-15
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-6vcpu-macos-15' || 'macos-15' }}
     timeout-minutes: 20
     steps:
       - name: Check out repository
@@ -1059,7 +1059,7 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - runner: "macos-15"
+          - runner: "${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-6vcpu-macos-15' || 'macos-15' }}"
             target: aarch64-apple-darwin
           - runner: "${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}"
             target: x86_64-unknown-linux-gnu
