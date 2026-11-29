@@ -16269,8 +16269,9 @@ class GateTest(unittest.TestCase):
                 self.assertIsNone(gate.host_claim(), f"{step} s into the slot")
             marker.write_text("999999\n")  # a stale marker: no such process
             hook._gate_yield_verdict.clear()
-            clock[0] = 3000.0
-            self.assertIsNone(gate.host_claim(), "the settle clock starts again")
+            for step in (0.0, 5.0, 10.0, 15.0, hook.SIGNER_LOCK_SETTLE_S - 1):  # polled every few s
+                clock[0] = 3000.0 + step
+                self.assertIsNone(gate.host_claim(), "the settle clock starts again")
             clock[0] = 3000.0 + hook.SIGNER_LOCK_SETTLE_S
             self.assertEqual(gate.host_claim(), held, "before: the slot keeps the signer off")
 
