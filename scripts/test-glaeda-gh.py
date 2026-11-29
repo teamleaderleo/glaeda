@@ -34425,6 +34425,37 @@ class LandTest(Base):
         self.assertGreaterEqual(judged[0]["took_s"], 0.0)
         self.assertIsNone(judged[0]["from"])  # its first judgment ended no wait
 
+    def test_a_red_not_excused_judgment_logs_each_unexcused_check_and_why(self):
+        # 2026-11-29: 350 red_not_excused land-judged events in 24 h on one lane VM named no check, so the share of
+        # holds on a red the base also has could not be counted (land_unexcused's comment). The judge's words, from
+        # base_red_excuse.py, one check per kind:
+        why = ("land-judge: refused: base_red_excuse.py exit 1: not excused: 'tests' is not red on main run 45841773842 "
+               "(success), so the PR's own red; not excused: 'Skill policy tests': 2 failing test(s) pass, do not run "
+               "or fail differently on each of main run 4560; not excused: 'changes': its red base verdict's log does "
+               "not map one to one onto its steps (step_owners); not excused: 'check': no main run of its workflow "
+               "has a verdict for it to compare with; not excused: 'merge-train': a status (error: not seated) with "
+               "no job; not excused: infra, not a verdict: 'mark-stale' is infra, not a verdict (job 9: rate limit)")
+        self.pr(LA, checks=[("ci", "COMPLETED", "FAILURE")])
+        self.w.answers.append(refusal("red_not_excused", LA, {"kind": "wait_run", "run": 77, "timeout_s": 3600},
+                                      reason=why))
+        self.land()
+        lines: list[dict] = []
+        with mock.patch.object(gg, "log", lines.append):
+            self.tick()
+        judged = [ln for ln in lines if ln.get("event") == "land-judged"]
+        self.assertEqual(len(judged), 1, lines)
+        self.assertEqual([(u["name"], u["kind"]) for u in judged[0].get("unexcused") or []],
+                         [("tests", "no_base_red"), ("Skill policy tests", "signature_mismatch"),
+                          ("changes", "unmapped_step"), ("check", "no_base_red"), ("merge-train", "status"),
+                          ("mark-stale", "infra")], judged[0])
+        self.assertTrue(judged[0]["unexcused"][0]["said"].startswith("is not red on main run 45841773842"))
+        self.assertNotIn("unexcusedMore", judged[0])
+        # an ok judgment and a refusal naming no check carry no field
+        self.assertEqual(gg.land_unexcused_fields({"ok": True, "reason": why}), {})
+        self.assertEqual(gg.land_unexcused_fields({"ok": False, "reason": "checks still running"}), {})
+        many = "; ".join(f"not excused: 'j{i}': no main run of its workflow has a verdict" for i in range(11))
+        self.assertEqual(gg.land_unexcused_fields({"reason": many})["unexcusedMore"], 11 - gg.LAND_UNEXCUSED_MAX)
+
     def test_a_judgment_logs_the_wait_it_ended(self):
         # "woke" alone did not say which wait's timer ran (queue host, 2026-11-22: 42 checks_running rows why=woke).
         self.pr(LA)

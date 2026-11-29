@@ -227,7 +227,9 @@ from typing import Any
 
 SCHEMA = "glaeda-mini-fleet/v1"
 # What a host is for; the target end state can give one host several.
-ROLES = ("dev-builds", "ci-runner", "nightly", "ios-simulators", "cache-host", "chromium-builds", "catch-up-writer")
+# try-host: the Mac agents try live builds on (glaeda_fleet_labels.TRY_HOST_ROLE); it never runs a GitHub runner.
+ROLES = ("dev-builds", "ci-runner", "nightly", "ios-simulators", "cache-host", "chromium-builds", "catch-up-writer",
+         "try-host")
 # Fleet compile-cache catch-up (cmuxterm-hq build-fleet README, "Filling the store"). The one writer host fills
 # the store from its own LaunchDaemon and runs no dev-build worker, so no team-submitted build runs next to its
 # signing key. The dev-build workers (dev-builds) are the readers: a read-only fleet-cas node and the released

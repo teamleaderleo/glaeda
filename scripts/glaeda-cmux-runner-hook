@@ -7973,6 +7973,15 @@ def holder_file(state_dir: Path, runner: str | None = None) -> Path:
 # main fill, which the next quiet tick redoes from the compile cache (cmux#14792 follow-up). The marker is
 # only a hint: the pid must be alive for the gate, and must hold or wait on the lock (lsof) to be signalled.
 YIELD_SUFFIX = ".yield"
+# SIGNING_PREEMPTS_THE_SLOT (Leo, 2026-11-25: "but we have cmux15, maybe 7, maybe some bit of either ultra1 or 2 which
+# can serve them"; SIGNS_FIRST, Leo 2026-11-05 "A."): the writer's slot (YIELD_TO_FLEET_BUILD) yields to no seed job,
+# by design, but it held cmux15's trusted signing listener off with it: the slot registers as a host.lock waiter, then
+# holds the lock without <host lock>.yield for up to its SLOT_MAX_HOLD, and the gate stopped the signing listener for
+# both (cmux15 2026-11-29 02:57:40-03:17:22Z, "a fleet build holds the host lock"), so NOW read
+# glaeda-trusted-next-signing at 1 of 2 online. The slot now also writes its pid to <host lock>.yield-signing for its
+# whole wait and build: a --trusted-next-signing gate keeps listening through it (its waiter and its hold), and a job
+# on that runner preempts it like a yielding build. Every other runner reads the slot as before.
+SIGNING_YIELD_SUFFIX = ".yield-signing"
 PREEMPTED_SUFFIX = ".preempted"
 PREEMPT_WAIT_S = 90.0
 # Under the admission lock the wait must end well before another admission gives up (ADMISSION_WAIT_S). A fill
@@ -7980,9 +7989,10 @@ PREEMPT_WAIT_S = 90.0
 PREEMPT_ADMISSION_WAIT_S = ADMISSION_WAIT_S / 2
 
 
-def yielding_pid(host_lock: str) -> int | None:
-    """The live pid <host_lock>.yield names, or None. Bounded and untrusted: a regular file of a few bytes."""
-    path = host_lock + YIELD_SUFFIX
+def yielding_pid(host_lock: str, suffix: str = YIELD_SUFFIX) -> int | None:
+    """The live pid <host_lock>.yield (or SUFFIX) names, or None. Bounded and untrusted: a regular file of a few
+    bytes."""
+    path = host_lock + suffix
     try:
         info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode) or info.st_size > 32:
@@ -7999,11 +8009,11 @@ def yielding_pid(host_lock: str) -> int | None:
     return pid
 
 
-def yielding_family(host_lock: str) -> set[int]:
+def yielding_family(host_lock: str, suffix: str = YIELD_SUFFIX) -> set[int]:
     """The yielding build (yielding_pid) and its descendants and their process groups: the fill passes the lock
     fd to its recipe (a new session), so the recipe, xcodebuild and the compilers all have the lock open too.
     Empty without a live marker; just the pid when ps cannot tell."""
-    pid = yielding_pid(host_lock)
+    pid = yielding_pid(host_lock, suffix)
     if pid is None:
         return set()
     try:
@@ -8021,15 +8031,15 @@ def yielding_family(host_lock: str) -> set[int]:
         family = grown
 
 
-def preemptible_pid(host_lock: str, ours: set[int]) -> int | None:
+def preemptible_pid(host_lock: str, ours: set[int], suffix: str = YIELD_SUFFIX) -> int | None:
     """The yielding build (yielding_pid) when it and its own processes (yielding_family) are the only fleet
     processes with host_lock open (lsof), else None. A stale or planted marker never names a process with the
     lock open, and a fill that only waits behind another fleet build (the worker holding the lock) is not what
     keeps the host: neither yields it."""
-    family = yielding_family(host_lock)
+    family = yielding_family(host_lock, suffix)
     if not family:
         return None
-    pid = yielding_pid(host_lock)
+    pid = yielding_pid(host_lock, suffix)
     others = set(lock_open_pids(host_lock, ours))
     return pid if pid in others and others <= family else None
 
@@ -8039,22 +8049,26 @@ def preemptible_pid(host_lock: str, ours: set[int]) -> int | None:
 _gate_yield_verdict: dict[tuple[str, int], tuple[float, bool]] = {}
 
 
-def gate_yields(host_lock: str, ours: set[int]) -> bool:
-    pid = yielding_pid(host_lock)
+def gate_yields(host_lock: str, ours: set[int], suffix: str = YIELD_SUFFIX) -> bool:
+    pid = yielding_pid(host_lock, suffix)
     if pid is None:
         return False
-    key, at = (host_lock, pid), time.monotonic()
+    key, at = (host_lock + suffix, pid), time.monotonic()
     seen = _gate_yield_verdict.get(key)
     if seen is None or at - seen[0] >= GATE_WAITER_EVERY_S:
-        _gate_yield_verdict.clear()
-        seen = _gate_yield_verdict[key] = (at, preemptible_pid(host_lock, ours) == pid)
+        for stale in [k for k in _gate_yield_verdict if k[0] == key[0]]:  # one verdict per marker file
+            del _gate_yield_verdict[stale]
+        seen = _gate_yield_verdict[key] = (at, preemptible_pid(host_lock, ours, suffix) == pid)
     return seen[1]
 
 
-def preempt_yielding(host_lock: str, job: str, ours: set[int]) -> str | None:
+def preempt_yielding(host_lock: str, job: str, ours: set[int], signing: bool = False) -> str | None:
     """Stop the yielding fleet build holding host_lock (preemptible_pid) so this job can have the host; a note
-    for the log, or None when nothing yields. The note names the pid, so the fill honors only its own."""
+    for the log, or None when nothing yields. The note names the pid, so the fill honors only its own. SIGNING: a
+    job on the trusted signing runner, which a slot that yields to signing (SIGNING_PREEMPTS_THE_SLOT) gives way to."""
     pid = preemptible_pid(host_lock, ours)
+    if pid is None and signing:
+        pid = preemptible_pid(host_lock, ours, SIGNING_YIELD_SUFFIX)
     if pid is None:
         return None
     incoming = f"{host_lock}{PREEMPTED_SUFFIX}.{os.getpid()}"
@@ -8642,7 +8656,8 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
                     break
                 except OSError:
                     if attempt == 5:
-                        preempted = preempt_yielding(host_lock, job or "a job", holder_pids(state_dir))
+                        preempted = preempt_yielding(host_lock, job or "a job", holder_pids(state_dir),
+                                                     signing=signs_first)  # SIGNING_PREEMPTS_THE_SLOT
                         if preempted is None or not wait_host_shared(fd, PREEMPT_ADMISSION_WAIT_S):
                             os.close(fd)
                             return False, ("capacity: a fleet build holds the host lock"
@@ -13189,6 +13204,10 @@ class Gate:
         # SETTLE_DEDICATED: a dedicated runner (cmux15's trusted-main, the only glaeda-trusted-std-xcode-26.6 runner)
         # settles too. 2026-11-28 03:49-03:55Z its idle listener stopped three times for host.lock holds of 6-80 s
         # and each stop cost the 60 s restart, so the census read seed signing at 0 online runners.
+        if why == FLEET_BUILD_HOLDS_HOST and scope.trusted_signing \
+                and gate_yields(self.host_lock, holder_pids(self.state_dir), SIGNING_YIELD_SUFFIX):
+            self.lock_held_since = None
+            return None  # SIGNING_PREEMPTS_THE_SLOT: its job preempts the slot at admission
         if why != FLEET_BUILD_HOLDS_HOST or not (scope.trusted_signing or scope.dedicated):
             self.lock_held_since = None
             return why
@@ -13301,6 +13320,8 @@ class Gate:
         still pass (nightly_pass_left) does not hold the gate; one whose NIGHTLY_WAITER_PASSES are spent, or whose
         pass record cannot be read, does, so a stream of nightly jobs cannot keep the build out."""
         waiting = host_waiters(self.host_lock, self.state_dir)
+        if waiting and runner_scope(self.runner_dir).trusted_signing:
+            waiting -= yielding_family(self.host_lock, SIGNING_YIELD_SUFFIX)  # SIGNING_PREEMPTS_THE_SLOT
         if self.nightly_slot:
             waiting = {pid for pid in waiting if not nightly_pass_left(self.state_dir, pid)}
         drains = waiting & drain_lock_waiters(self.host_lock) if waiting else set()

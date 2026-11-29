@@ -123,6 +123,13 @@ CACHE_NS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 CACHE_FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,250}\.tar\.(?:zst|gz)")
 CACHE_DEADLINE = 5400.0  # the host's FILL_TIMEOUT: a first fill runs at the uplink's speed
 CACHE_STALL = 120.0  # the host reports a fill's progress every 10 s and streams at LAN speed
+# A transfer, fill or stream, that moves less than CACHE_FLOOR bytes a second over a CACHE_FLOOR_WINDOW is
+# given up: the job's own download is faster. A host that kept reporting a slow fill (a LAN cache host,
+# 2026-11-28: 394 MB of a 2.18 GB archive in 15 min, about 0.4 MB/s) held two iOS restores 1111 s and
+# 1129 s, where the job's direct download takes about 3 min (12 MB/s). Each window starts over at the stream, since the fill's bytes
+# and the stream's are counted apart.
+CACHE_FLOOR = 2 << 20
+CACHE_FLOOR_WINDOW = 60.0
 CACHE_CONCURRENCY = 8  # cache requests at a time, apart from product fetches (most only wait on a fill)
 
 
@@ -595,7 +602,8 @@ def cache_transfer(config: dict, address: str, name: str, partial: int, deadline
     wait seconds).
 
     The host answers `filling BYTES` lines while it fills the object from the bucket; the ssh is killed at
-    DEADLINE, as soon as CANCEL is set, or after CACHE_STALL seconds with neither a line nor a byte.
+    DEADLINE, as soon as CANCEL is set, after CACHE_STALL seconds with neither a line nor a byte, or when a
+    CACHE_FLOOR_WINDOW moves less than CACHE_FLOOR bytes a second of the fill or of the stream.
     """
     proc = subprocess.Popen(ssh_command(config, {"name": CACHE_HOST_KEY_ALIAS, "address": address},
                                         "cache-v1 " + name.replace("/", " ")),
@@ -603,12 +611,28 @@ def cache_transfer(config: dict, address: str, name: str, partial: int, deadline
                             start_new_session=True)
     started = time.monotonic()
     done, stopped, alive = threading.Event(), [], [started]
+    # progress: [phase, bytes] the reader updates ("fill" from the host's lines, "stream" as bytes land);
+    # window: [phase, start, bytes at start] the watcher keeps.
+    progress, window = ["fill", 0], ["fill", started, 0]
+
+    def too_slow(now: float) -> bool:
+        phase, moved = progress
+        if phase != window[0]:
+            window[:] = [phase, now, moved]
+            return False
+        if now - window[1] < CACHE_FLOOR_WINDOW:
+            return False
+        if moved - window[2] < CACHE_FLOOR * (now - window[1]):
+            return True
+        window[1:] = [now, moved]
+        return False
 
     def watch() -> None:
         while not done.wait(0.2):
             now = time.monotonic()
             why = ("cancelled" if cancel.is_set() else "timed out" if now >= deadline
-                   else "stalled" if now - alive[0] >= CACHE_STALL else "")
+                   else "stalled" if now - alive[0] >= CACHE_STALL
+                   else f"under {CACHE_FLOOR >> 20} MB/s for {CACHE_FLOOR_WINDOW:.0f} s" if too_slow(now) else "")
             if why:
                 stopped.append(why)
                 with contextlib.suppress(OSError):
@@ -622,6 +646,8 @@ def cache_transfer(config: dict, address: str, name: str, partial: int, deadline
             words = header_of(proc.stdout).decode(errors="replace").split()
             alive[0] = time.monotonic()
             if len(words) == 2 and words[0] == "filling":
+                if words[1].isdecimal():
+                    progress[1] = int(words[1])
                 continue
             break
         if words == ["miss"]:
@@ -631,6 +657,7 @@ def cache_transfer(config: dict, address: str, name: str, partial: int, deadline
         size, got, wait = int(words[1]), 0, time.monotonic() - started
         os.lseek(partial, 0, os.SEEK_SET)
         os.ftruncate(partial, 0)
+        progress[:] = ["stream", 0]
         while got < size:
             chunk = proc.stdout.read(min(1 << 20, size - got))
             if not chunk:
@@ -640,6 +667,7 @@ def cache_transfer(config: dict, address: str, name: str, partial: int, deadline
             while view:
                 view = view[os.write(partial, view):]
             got += len(chunk)
+            progress[1] = got
         os.fsync(partial)
         if stopped:
             return stopped[0], got, wait

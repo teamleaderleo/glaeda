@@ -18980,6 +18980,47 @@ LAND_SIGTERM_RED = ": the test process crashed (signal 15)"  # right after the u
 # (head, run); an infra red again on that rerun stops own_red as before.
 LAND_INFRA_RED = " is infra, not a verdict"  # right after the unexcused job's quoted name
 LAND_UNRELATED_KEEP = 20  # (head, run) reruns an entry remembers
+# land_unexcused: each check a red_not_excused or own_red refusal names, with why the base excuse did not match it, on
+# the land-judged log event. 2026-11-29: 350 red_not_excused land-judged events in 24 h on one lane VM carried no check
+# name, and the 7 stop notices that named one cut the judge's words short ("failure at base f663ad167bd4 (run 46045..."),
+# so the share of holds on a red the base also has could not be counted. The kinds, first match wins, from
+# base_red_excuse.py's Refused words ("other" keeps the words for a later kind):
+LAND_UNEXCUSED_KINDS = (
+    ("infra", re.compile(r"^is infra, not a verdict|^: the test process crashed \(signal 15\)")),
+    ("setup_refused", re.compile(r"was refused at setup")),
+    ("unmapped_step", re.compile(r"does not map one to one|names no failing test|more failed tests than it names"
+                                 r"|no verdict line|names no step that reports|no test names")),
+    ("no_base_red", re.compile(r"^is not red on |^:? ?no \S+ run of its work|^is green on |not red on "
+                               r"|: passed in |failure\(s\) not on ")),
+    ("signature_mismatch", re.compile(r"failing test\(s\) pass|fail differently|fails all its failing tests"
+                                      r"|red on \S+ but ")),
+    ("status", re.compile(r"^: (?:a|pool) status ")),
+)
+LAND_UNEXCUSED_ONE = re.compile(r"\bnot excused:? (?:infra, not a verdict: )?'([^'\n]{1,200})'\s?(.*?)"
+                                r"(?=\bnot excused:? |\n|$)")
+LAND_UNEXCUSED_MAX = 8  # checks one event names; the rest are counted in unexcusedMore
+
+
+def land_unexcused(reason: str) -> tuple[list[dict], int]:
+    """Each check `reason` says is not excused, once, in order: {"name", "kind" (LAND_UNEXCUSED_KINDS or "other"),
+    "said" (the judge's words after the name, 160 chars)}, and how many more past LAND_UNEXCUSED_MAX."""
+    found: dict[str, dict] = {}
+    for m in LAND_UNEXCUSED_ONE.finditer(reason or ""):
+        name, said = m.group(1), m.group(2).strip().rstrip(";").strip()
+        if name in found:
+            continue
+        kind = next((k for k, rx in LAND_UNEXCUSED_KINDS if rx.search(said)), "other")
+        found[name] = {"name": name, "kind": kind, "said": said.lstrip(": ")[:160]}
+    rows = list(found.values())
+    return rows[:LAND_UNEXCUSED_MAX], max(0, len(rows) - LAND_UNEXCUSED_MAX)
+
+
+def land_unexcused_fields(answer: dict) -> dict:
+    """The land-judged event's unexcused (and unexcusedMore) fields: only on a refusal that names a check."""
+    if answer.get("ok"):
+        return {}
+    rows, more = land_unexcused(f"{answer.get('reason') or ''}")
+    return {"unexcused": rows, **({"unexcusedMore": more} if more else {})} if rows else {}
 
 
 def land_glob(pattern: str) -> re.Pattern:
@@ -27077,7 +27118,8 @@ class LandQueue:
                          due=True if unmoved and why in LAND_JUDGE_DUE else None, train=train)
             log({"event": "land-judged", "key": e["key"], "took_s": took, "head": head[:12],
                  "code": str(answer.get("code") or ("ok" if answer.get("ok") else "")), "step": act.get("kind"),
-                 "why": why or None, "from": judging.get("from") or None, **({"train": train} if train else {})})
+                 "why": why or None, "from": judging.get("from") or None, **({"train": train} if train else {}),
+                 **land_unexcused_fields(answer)})
             self.note_feed_verdict(e, answer, act, head, judging.get("at"))
             self.note_judge_update(e, answer, head)
             reason = str(answer.get("reason") or "")
