@@ -39219,6 +39219,58 @@ class LandTest(Base):
             self.tick(120)
         self.assertEqual(len(self.quiet_notices()), 1, self.q.entries[self.KEY]["history"][-4:])
 
+    def test_a_no_verdict_fyi_after_a_lapsed_hold_names_the_far_hosts_last_answer(self):
+        # LAND_FORWARD_LAST_HOLD: manaflow-ai/cmux#66085, 2026-11-29: the far host held it red_not_excused (step retry,
+        # merge train boarded) at 2225 s, then stopped answering; the fyi at 3605 s said only "no verdict has come back"
+        e = self.handed_off()
+        at = float(e["handedOff"]["at"])
+        self.w.outcomes = {"o/r#1": {"state": "waiting", "updated": self.t, "stop": None,
+                                     "judged": {"code": "red_not_excused", "step": "retry", "ok": False,
+                                                "head": LA[:12], "train": "boarded", "at": self.t}}}
+        while self.t - at < gg.LAND_FORWARD_QUIET + gg.LAND_FORWARD_READ_WAIT + 600:
+            self.pr(LA)
+            e = self.tick(120)
+        self.assertEqual(self.quiet_notices(), [])
+        self.w.outcomes = {}  # the far host stops answering: its hold lapses and the requester is told, once
+        for _ in range(20):
+            self.pr(LA)
+            self.tick(120)
+        [sent] = self.quiet_notices()
+        self.assertIn("its last answer (", sent[-1])
+        self.assertIn("red_not_excused (step retry, merge train boarded)", sent[-1])
+
+    def test_a_judgment_bound_take_back_tells_once_with_the_far_hosts_answer(self):
+        # LAND_FORWARD_BOUND_ANSWERED: manaflow-ai/cmux#66085, 2026-11-29: the far host answered red_not_excused on
+        # every ask, 600 s before the 1 h judgment bound; the requester got "no verdict has come back" at 3605 s
+        e = self.handed_off()
+        with self.q.lock:
+            e = self.q.entries[self.KEY]
+            e["handedOff"] = {**(e.get("handedOff") or {}), "kind": "judgment"}
+            self.q.save(e)
+        at = float(e["handedOff"]["at"])
+        told = len(self.w.sent())
+        while self.t - at < gg.LAND_FORWARD_JUDGMENT_BOUND + 3 * gg.LAND_FORWARD_ASK_EVERY:
+            self.w.outcomes = {"o/r#1": {"state": "waiting", "updated": self.t, "stop": None,
+                                         "judged": {"code": "red_not_excused", "step": "retry", "ok": False,
+                                                    "head": LA[:12], "train": "boarded", "at": self.t}}}
+            self.pr(LA)
+            e = self.tick(120)
+        self.assertIn("forwardTakenBack", e)
+        self.assertEqual(self.quiet_notices(), [])
+        bound = [c for c in self.w.sent()[told:] if "1 h bound" in c[-1]]
+        self.assertEqual(len(bound), 1)
+        self.assertIn("red_not_excused (step retry, merge train boarded)", bound[0][-1])
+        self.assertNotIn("with no verdict", bound[0][-1])
+
+    def test_a_no_verdict_fyi_with_no_hold_on_record_names_no_last_answer(self):
+        self.handed_off()
+        self.tick(gg.LAND_FORWARD_QUIET + 10)
+        for _ in range(10):
+            self.pr(LA)
+            self.tick(120)
+        [sent] = self.quiet_notices()
+        self.assertNotIn("its last answer", sent[-1])
+
     def test_a_held_forward_whose_head_someone_else_moved_still_tells_with_the_live_sha(self):
         # the land pinned at the old head cannot merge, held or not: the requester re-pins (LAND_FORWARD_QUIET_HELD)
         self.fresh_head = LB
