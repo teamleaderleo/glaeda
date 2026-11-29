@@ -15381,14 +15381,15 @@ def parse_netstat_ibn(text: str) -> dict[str, int] | None:
         return None
     head = lines[0].split()
     try:
-        ib, ob = head.index("Ibytes"), head.index("Obytes")
+        # counted from the row's end: an interface with no address (utun, bridge) has one column fewer before them
+        ib, ob = head.index("Ibytes") - len(head), head.index("Obytes") - len(head)
     except ValueError:
         return None
     rx = tx = 0
     seen: set[str] = set()
     for line in lines[1:]:
         f = line.split()
-        if len(f) <= max(ib, ob) or not f[2].startswith("<Link") or f[0].startswith("lo") or f[0] in seen:
+        if len(f) < max(3, -min(ib, ob)) or not f[2].startswith("<Link") or f[0].startswith("lo") or f[0] in seen:
             continue
         seen.add(f[0])
         try:
