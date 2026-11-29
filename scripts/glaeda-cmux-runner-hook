@@ -6834,6 +6834,10 @@ if [ "$sub" = submodule ]; then
   # whose pin the mirror pass holds is cloned from file://<its mirror> (-c reaches git's own submodule clone and
   # fetch, which never run this shim); a pin it lacks goes to github.com and is counted.
   case " $* " in *" update "*) ;; *) exec "$real" "${orig[@]}" ;; esac
+  # `update --no-fetch` (or https forbidden, as scripts/ci/nightly-source's local-only first try) can reach no network:
+  # git, not the shim, answers it, so a pin it lacks is the caller's miss, never a counted github.com fetch (cmux run
+  # 46231823568 nightly-next-one: one such try counted 1 while every byte came from the mirror).
+  case " ${orig[*]} " in *" --no-fetch "*|*" -N "*|*" protocol.https.allow=never "*) exec "$real" "${orig[@]}" ;; esac
   top=$("$real" "${globals[@]}" rev-parse --show-toplevel 2>/dev/null) || exec "$real" "${orig[@]}"
   gd=$("$real" "${globals[@]}" rev-parse --absolute-git-dir 2>/dev/null) || exec "$real" "${orig[@]}"
   targets=(); dd=; skip=; seen=
