@@ -1472,6 +1472,57 @@ class ControllerTest(Base):
         self.assertLess(took, gg.CONTROLLER_CONNECT_TIMEOUT + 0.5)
         self.assertLess(took, gg.CONTROLLER_READ_TIMEOUT)  # the read deadline is not what an absent host costs
 
+    def gzip_controller(self, body: bytes, gzip_it: bool = True) -> tuple[Any, dict]:
+        """A controller that answers BODY on every path, gzipped when the request accepts gzip (and GZIP_IT), the way
+        build-fleet's controller does (github_events.go). seen: the last request's Accept-Encoding."""
+        import gzip as gzip_mod
+        import http.server
+        seen: dict = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                seen["accept"] = self.headers.get("Accept-Encoding")
+                out = body
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if gzip_it and "gzip" in (seen["accept"] or ""):
+                    out = gzip_mod.compress(body)
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return gg.Controller(f"http://127.0.0.1:{server.server_address[1]}", None), seen
+
+    def test_a_rollup_read_asks_for_gzip_and_decodes_it(self) -> None:
+        # 2026-11-29: a 205 KB rollup took 0.9-2.3 s to cross a 180 ms path plain, past CONTROLLER_ROLLUP_TIMEOUT
+        # 2.0 s, so the land gate served 0 heads; gzipped it is 24 KB and the read took 0.76 s.
+        rollup = {"sha": "a" * 40, "complete": True, "checks": [{"name": f"job {i}", "conclusion": "success",
+                                                                  "details": "x" * 200} for i in range(800)]}
+        raw = json.dumps(rollup).encode()
+        ctl, seen = self.gzip_controller(raw)
+        self.assertEqual(ctl.get(f"/v1/github/commits/{'a' * 40}/rollup?repo=o/r", timeout=2.0), rollup)
+        self.assertIn("gzip", seen["accept"])
+        plain, _ = self.gzip_controller(raw, gzip_it=False)  # an older controller that ignores the ask
+        self.assertEqual(plain.get("/v1/github/commits/x/rollup", timeout=2.0), rollup)
+
+    def test_a_gzip_answer_past_max_body_once_decoded_is_refused(self) -> None:
+        big = json.dumps({"pad": "0" * (gg.MAX_BODY + 10)}).encode()  # compresses to a few KB, decodes past the cap
+        ctl, _ = self.gzip_controller(big)
+        with self.assertRaises(gg.WatchError):
+            ctl.get("/v1/github/commits/x/rollup", timeout=5.0)
+        with self.assertRaises(ValueError):
+            gg.controller_gunzip(b"\x1f\x8b not gzip")
+
     def test_a_slow_but_alive_controller_is_served_locally_and_spends_no_rest(self) -> None:
         # The defect: an answer slower than the old 3 s timeout was given up on, and every run read it would have
         # served went to the shared REST quota instead. It is now waited out, so no quota is spent.
@@ -4872,6 +4923,33 @@ class BalanceTest(Base):
         self.assertTrue(data["checksTruncated"])
         self.assertEqual(data["checkState"], "PENDING")
         self.assertIsNone(gg.verdict("pr", data))
+    def test_a_cancel_whose_newer_run_is_past_the_rest_pages_is_superseded(self) -> None:
+        """manaflow-ai/cmux#65652 at 209ff05d (CANCELS_BY_NAME): the concurrency group's cancel sat on the page read and
+        the newer green run of its workflow past it, so a truncated REST read failed the head on a cancel. A shown cancel
+        is read by name: its newer run supersedes it, and the head reads pending (truncated), never failed."""
+        cancelled = {**workflow_check("check", 10, workflow="Lint", conclusion="CANCELLED"), "databaseId": 1}
+        checks = ([cancelled] + [workflow_check(f"job-{i}", 5) for i in range(149)]
+                  + [{**workflow_check("check", 11, workflow="Lint"), "databaseId": 10_000}])
+        self.gh.prs[("o", "r", 3)] = pr_node(3, checks=checks)
+        self.budgets(rest=(4000, 1800), graphql=(300, 3000))
+        gg.register("pr:o/r#3")
+        with mock.patch.object(gg, "REST_CHECK_PAGES", 1):
+            self.daemon.tick(NOW)
+        data = gg.read_cache("pr:o/r#3")["data"]
+        self.assertEqual(self.gh.named_calls, ["check"])
+        self.assertTrue(data["checksTruncated"])
+        shown = {c["name"]: c["conclusion"] for c in data["checks"]}
+        self.assertEqual(shown["check"], "SUCCESS")
+        self.assertIn("check", [c["name"] for c in data["superseded"]])
+        self.assertEqual(gg.classify(data)["failed"], [])
+        self.assertIsNone(gg.verdict("pr", data))
+        # a real failure on the page read still fails the head: only a cancel or stale run is read by name
+        checks[1] = workflow_check("job-0", 5, conclusion="FAILURE")
+        self.gh.named_calls.clear()
+        with mock.patch.object(gg, "REST_CHECK_PAGES", 1):
+            self.daemon.tick(NOW + gg.CYCLE + gg.PR_REST_FULL_EVERY)
+        data = gg.read_cache("pr:o/r#3")["data"]
+        self.assertEqual([c["name"] for c in gg.classify(data)["failed"]], ["job-0"])
 
     def test_status_pr_follows_graphql_rollup_pages_for_required_checks(self) -> None:
         """The cached PR read must not strand a required check after GraphQL's first 100 contexts."""
@@ -38114,6 +38192,37 @@ class LandTest(Base):
         self.assertIn("merge the base into o/r#1 by hand", e["stop"]["next"])
         self.assertNotIn("none", e["stop"]["next"])
         self.assertEqual(self.origin_git("rev-parse", "refs/heads/lane/x"), head)
+
+    def test_a_github_conflict_whose_broker_is_busy_or_blob_unread_keeps_backing_off_not_conflict(self):
+        """glaeda#2567, 2026-11-29: a conflict only in the hook-pin block (LAND_HOOK_PIN settles it) stopped `conflict`
+        for a hand merge after a `git merge-tree` "unable to read blob" and two "busy ... standby" broker answers, none
+        a fetch that ran. Those back off (LAND_RETRY_STREAK_STOP's count); only fetches that ran count to
+        LAND_CONFLICT_FETCH_STOP, and two of those still stop `conflict` (cmux#56666)."""
+        head, _ = self.union_origin()
+        busy = ("the fetch of main and lane/x failed: lane-gh: fetch o/r: busy: this standby leaves history fetches "
+                "to the primary broker on cmux-cp-2; nothing was started")
+        whys = iter(["git merge-tree failed: fatal: unable to read blob object 5270e512", busy, busy, busy,
+                     "the fetch of main and lane/x failed: timed out after 300 s",
+                     "the fetch of main and lane/x failed: timed out after 300 s"])
+
+        def plan(q, e, h):
+            e.setdefault("unionMerge", {})["retry"] = True
+            return "", "", "", next(whys)
+        with mock.patch.object(gg.LandQueue, "union_plan", plan):
+            e = self.judge_conflict_tick(head)
+            for n in range(2, 6):
+                self.assertEqual((e["state"], e["wait"]["kind"]), ("waiting", "retry"), (n, e.get("stop")))
+                self.judge_conflict_refusal(head)
+                e = self.tick(gg.LAND_STEP_BACKOFF_MAX + 1)
+            self.assertEqual(e["stepTransient"]["fetchFailed"], 1)
+            self.assertEqual((e["state"], e["wait"]["kind"]), ("waiting", "retry"), e.get("stop"))
+            self.judge_conflict_refusal(head)
+            e = self.tick(gg.LAND_STEP_BACKOFF_MAX + 1)
+        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "conflict"))
+        self.assertIn("could not be fetched here 2 times", e["stop"]["reason"])
+        self.assertTrue(gg.land_fetch_ran("the fetch of main and lane/x failed: timed out"))
+        self.assertFalse(gg.land_fetch_ran(busy))
+        self.assertFalse(gg.land_fetch_ran("git merge-tree failed: fatal: unable to read blob object 5270e512"))
 
     def test_a_base_merge_that_keeps_failing_doubles_its_backoff_and_stops_transient_never_conflict(self):
         """Where GitHub has read no conflict (LAND_CONFLICT_FETCH_STOP's KINDS), failures stay transient."""
