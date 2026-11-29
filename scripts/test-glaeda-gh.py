@@ -39204,6 +39204,29 @@ class LandTest(Base):
         self.assertIn("its last answer (", sent[-1])
         self.assertIn("red_not_excused (step retry, merge train boarded)", sent[-1])
 
+    def test_a_judgment_bound_take_back_tells_once_with_the_far_hosts_answer(self):
+        # LAND_FORWARD_BOUND_ANSWERED: manaflow-ai/cmux#66085, 2026-11-29: the far host answered red_not_excused on
+        # every ask, 600 s before the 1 h judgment bound; the requester got "no verdict has come back" at 3605 s
+        e = self.handed_off()
+        with self.q.lock:
+            e = self.q.entries[self.KEY]
+            e["handedOff"] = {**(e.get("handedOff") or {}), "kind": "judgment"}
+            self.q.save(e)
+        at = float(e["handedOff"]["at"])
+        told = len(self.w.sent())
+        while self.t - at < gg.LAND_FORWARD_JUDGMENT_BOUND + 3 * gg.LAND_FORWARD_ASK_EVERY:
+            self.w.outcomes = {"o/r#1": {"state": "waiting", "updated": self.t, "stop": None,
+                                         "judged": {"code": "red_not_excused", "step": "retry", "ok": False,
+                                                    "head": LA[:12], "train": "boarded", "at": self.t}}}
+            self.pr(LA)
+            e = self.tick(120)
+        self.assertIn("forwardTakenBack", e)
+        self.assertEqual(self.quiet_notices(), [])
+        bound = [c for c in self.w.sent()[told:] if "1 h bound" in c[-1]]
+        self.assertEqual(len(bound), 1)
+        self.assertIn("red_not_excused (step retry, merge train boarded)", bound[0][-1])
+        self.assertNotIn("with no verdict", bound[0][-1])
+
     def test_a_no_verdict_fyi_with_no_hold_on_record_names_no_last_answer(self):
         self.handed_off()
         self.tick(gg.LAND_FORWARD_QUIET + 10)
