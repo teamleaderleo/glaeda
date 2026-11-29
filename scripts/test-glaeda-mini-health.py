@@ -93,6 +93,10 @@ class FakeMini(health.Mini):
         self.fleet_res = ""
         self.drain_jobs = ""
         self.drain_write = ""  # why start_drain fails, "" when it writes
+        # maxfiles_low: launchd raised by the fleet op, each runner LaunchAgent at RUNNER_NOFILE
+        self.maxfiles: tuple[int, str] | None = (health.MAXFILES_FLOOR, "unlimited")
+        self.agent_limits: list[tuple[str, int | None]] = [(a[0], health.MAXFILES_FLOOR) for a in self.agents]
+        self.daemon_labels: set[str] = set()
 
     def host_reservation(self):
         return self.marker
@@ -188,6 +192,15 @@ class FakeMini(health.Mini):
 
     def runner_agents(self):
         return self.agents
+
+    def launchd_maxfiles(self):
+        return self.maxfiles
+
+    def runner_agent_limits(self):
+        return self.agent_limits
+
+    def runner_daemons(self):
+        return self.daemon_labels
 
     def recycle_testmanagerd(self):
         self.did.append("recycle")
@@ -488,6 +501,65 @@ class Base(unittest.TestCase):
 
     def ids(self, report: dict) -> list[str]:
         return [f["id"] for f in report["findings"]]
+
+
+class MaxfilesLow(Base):
+    """maxfiles_low: cmux24, 2026-11-29 04:56Z: launchd's stock soft limit of 256 made the shutdown monitor log
+    "Unable to spawn heap: 24 (Too many open files)" for every process it sampled, so the reboot that killed a job
+    mid-step left no diagnosis, and no detector said the host ran at 256."""
+
+    def test_the_stock_256_on_launchd_and_a_runner_without_a_limit_are_errors(self) -> None:
+        self.mini.maxfiles = (256, "unlimited")  # what cmux24 read after its 04:56Z boot
+        self.mini.agent_limits = [("com.teamleaderleo.glaeda.cmux-runner", None),
+                                  ("com.teamleaderleo.glaeda.cmux-runner.1", 256)]
+        report = self.run_once()
+        self.assertEqual(self.ids(report), ["maxfiles_low:launchd", "maxfiles_low:0", "maxfiles_low:1"])
+        self.assertTrue(all((f["severity"], f["auto_fix"]) == ("error", "impossible") for f in report["findings"]))
+        self.assertIn("is 256 (hard unlimited)", report["findings"][0]["evidence"])
+        self.assertIn("maxfiles-floor", report["findings"][0]["note"])
+        self.assertIn("no NumberOfFiles", report["findings"][1]["evidence"])
+        self.assertIn("NumberOfFiles 256", report["findings"][2]["evidence"])
+        self.assertEqual(self.mini.did, [])  # reported only
+
+    def test_quiet_at_the_floor_and_when_launchctl_does_not_answer(self) -> None:
+        self.assertEqual(self.ids(self.run_once()), [])
+        self.mini.maxfiles = None  # no answer is not a low limit
+        self.assertEqual(self.ids(self.run_once(NOW + 120)), [])
+
+    def test_a_daemon_only_host_is_judged_on_launchds_limit(self) -> None:
+        self.mini.agent_limits = []
+        self.mini.daemon_labels = {"com.teamleaderleo.glaeda.cmux-runner.3"}
+        self.mini.maxfiles = (256, "unlimited")
+        self.assertEqual(self.ids(self.run_once()), ["maxfiles_low:launchd"])
+
+    def test_a_host_with_no_runner_is_not_judged(self) -> None:
+        self.mini.agent_limits, self.mini.maxfiles = [], (256, "unlimited")
+        self.assertEqual(self.ids(self.run_once()), [])
+
+    def test_reads_launchctl_limit_and_the_runner_plists(self) -> None:
+        mini = health.Mini(Path(self.tmp.name))
+        with mock.patch.object(health, "sh", return_value=(0, "\tmaxfiles    256            unlimited      \n")):
+            self.assertEqual(mini.launchd_maxfiles(), (256, "unlimited"))
+        with mock.patch.object(health, "sh", return_value=(127, "")):
+            self.assertIsNone(mini.launchd_maxfiles())
+        agents = Path(self.tmp.name) / "LaunchAgents"
+        agents.mkdir()
+        label = "com.teamleaderleo.glaeda.cmux-runner"
+        (agents / f"{label}.plist").write_bytes(plistlib.dumps({"Label": label}))
+        (agents / f"{label}.2.plist").write_bytes(
+            plistlib.dumps({"Label": f"{label}.2", "SoftResourceLimits": {"NumberOfFiles": 10240}}))
+        (agents / f"{label}.3.plist").write_bytes(plistlib.dumps({"Label": f"{label}.3"}))
+        (agents / f"{label}.watch.plist").write_bytes(plistlib.dumps({"Label": f"{label}.watch"}))
+        with mock.patch.object(health, "AGENTS", agents), \
+                mock.patch.object(health.Mini, "runner_daemons", return_value={f"{label}.3"}):
+            self.assertEqual(mini.runner_agent_limits(), [(f"{label}.2", 10240), (label, None)])
+
+    def test_the_floor_is_the_runner_installers_limit(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("glaeda_cmux_runner_nofile", os.fspath(ROOT / "scripts/glaeda-cmux-runner"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cr = importlib.util.module_from_spec(spec)
+        loader.exec_module(cr)
+        self.assertEqual(health.MAXFILES_FLOOR, cr.RUNNER_NOFILE)
 
 
 class Detection(Base):

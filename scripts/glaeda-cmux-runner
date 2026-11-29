@@ -180,6 +180,13 @@ HEADLESS_HELPER = (b"#!/bin/sh\nset -eu\nrunner=\"$1\"\n"
                    b"exec \"$runner/glaeda-hooks/listen.sh\"\n")
 ONLINE_WAIT_S = 90
 WORKLOAD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# The open files a runner and every job under it may hold (its LaunchAgent's or LaunchDaemon's SoftResourceLimits). A
+# launchd job without one gets launchd's stock soft limit, 256 on macOS, which a build or test that opens many files
+# or spawns many tools (xcodebuild, a simulator, a sampler) runs out of: cmux24, 2026-11-29, logged
+# "Unable to spawn heap: 24 (Too many open files)" for every process it tried to sample. 10240 is OPEN_MAX, under
+# every Mac's kern.maxfilesperproc, so setrlimit never refuses it; the hard limit stays launchd's (unlimited).
+# glaeda-mini-health's maxfiles_low reads it back from each runner LaunchAgent and from launchd's own limit.
+RUNNER_NOFILE = 10240
 PUBLIC_API = "https://api.github.com/"
 TOKEN_RE = r"[A-Za-z0-9_.\-]+"
 LISTENING = "Listening for Jobs"
@@ -1084,6 +1091,11 @@ def agent_plist(ctx: Context) -> dict[str, Any]:
     }
     if ctx.headless:
         del plist["StandardOutPath"], plist["StandardErrorPath"]  # HEADLESS_HELPER opens them as the user
+    else:
+        # RUNNER_NOFILE, not launchd's stock 256. A LaunchAgent only: a LaunchDaemon's plist is the root step's
+        # (glaeda-runner-daemon-root accepts no other key), so a new key there would fail every headless host's apply
+        # on ROOT STEP NEEDED; it inherits launchd's own limit, which the fleet op maxfiles-floor raises.
+        plist["SoftResourceLimits"] = {"NumberOfFiles": RUNNER_NOFILE}
     if not console_session_runner(ctx):
         plist["SessionCreate"] = True
     if pool_user_of(ctx):
