@@ -3150,6 +3150,12 @@ class HookTest(unittest.TestCase):
         self.assertEqual(hook.job_class("release-compile-fast", "manaflow-ai/cmux", workflow="cmux-next.yml")[0], "light")
         self.assertEqual(hook.job_class("tooling-tests", "manaflow-ai/cmux", workflow="cmux-next-guards.yml"),
                          ("light", False))
+        # the kit's owned-Mac pool submit only waits on the Linux pool's verdict (run 46194270445 waited 60 min as
+        # a compile); its simulator-step sibling kit-tests keeps its class
+        self.assertEqual(hook.job_class("kit-sim-pool-mac", "manaflow-ai/cmux", workflow="cmux-next-ios-kit.yml"),
+                         ("light", False))
+        self.assertEqual(hook.job_class("kit-tests", "manaflow-ai/cmux", workflow="cmux-next-ios-kit.yml")[0],
+                         "simulator-step")
 
     def test_capacity_admits_by_weight_and_refuses_fast_when_full(self) -> None:
         self.fleet()

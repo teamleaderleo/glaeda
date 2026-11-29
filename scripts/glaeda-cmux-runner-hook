@@ -596,6 +596,12 @@ WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds
                         # cmux-next-ios kit tests: swift test on the Mac, then xcodebuild test in one booted
                         # simulator; the picker sends it to the sim-first runner too.
                         ("cmux-next-ios-kit.yml", "kit-tests"): "simulator-step",
+                        # kit-sim-pool-mac (owned Mac submit) is a sparse scripts/ci checkout that runs
+                        # `kit_sim_fleet.sh pool`: it submits the simulator tests to the Linux pool and waits for the
+                        # verdict, with no build here. As an unknown job it was a compile (5 units) and waited its
+                        # whole 60 min for capacity (cmux run 46194270445 job 141138916717, 2026-11-28 22:31Z), so the
+                        # Linux pool never ran when the Linux runner had no route to the controller.
+                        ("cmux-next-ios-kit.yml", "kit-sim-pool-mac"): "light",
                         # cmux's step table (pr-pipeline.yml, run by `ci/run`) is a reusable workflow, so its jobs
                         # are keyed by the caller, pr-router.yml. `mac` (the fast tier's Swift suites in an
                         # owned_spm_scratch lease) and `mac-fallback` (swift build of the canary targets in the
