@@ -14515,6 +14515,42 @@ class GateTest(unittest.TestCase):
             gate.step()  # the job ended
         self.assertEqual(stops, ["draining for a relabel to a,b"])
 
+    def test_a_host_lock_taken_during_a_job_stops_the_listener_as_the_job_ends(self) -> None:
+        """JOB_END_HOST_HELD, a replay of cmux-austin-mini-0's glaeda-runner-8.log, 2026-11-29:
+            01:55:30Z Running job: dogfood                     (the host was free)
+            -- a measurement takes host.lock exclusively, no yield marker --
+            02:05:41Z gate: the job's end froze the listener (pid 99933) before its Worker exited: looking now
+            02:05:42Z Running job: screen-share-linux-chevron-nightly   (thawed: taken 1 s after the freeze)
+            02:15:46Z refused: capacity: a fleet build holds the host lock   (run 46208895421, 600 s later)
+        The look at the job's end read drains, waiters and reservations but not the lock, so it thawed the listener
+        into a job job-started could only refuse. It stops the frozen listener now."""
+        def replay(worker: int) -> list:
+            gate, stops = self.gate([None] * 3, busy=[True, True])
+            gate.reservation = os.fspath(self.tmp / "reservation.json")  # none made
+            gate.worker_pids = lambda: [worker]
+            with mock.patch.object(hook, "host_waiters", return_value=set()):
+                gate.step()  # dogfood runs on a free host
+                self.assertIsNone(gate.still_held())
+                fd = hook.lock_file(self.lock, fcntl.LOCK_EX)  # the measurement takes the host
+                try:
+                    gate.job_end_marker().parent.mkdir(parents=True, exist_ok=True)
+                    gate.job_end_marker().touch()  # job-completed (02:05:41Z)
+                    gate.step()
+                    self.assertTrue(gate.job_ending, "the gate watches the Worker until it exits")
+                    self.assertEqual((stops, gate.watching), ([], (worker,)), "never stopped under its job")
+                    gate.step()  # the Worker exited, the listener frozen: the look
+                finally:
+                    os.close(fd)
+            self.assertFalse(gate.job_end_marker().exists(), "the look consumes the marker")
+            return stops
+
+        self.assertEqual(replay(4343), [hook.FLEET_BUILD_HOLDS_HOST], "stopped frozen, never thawed into the next job")
+
+        # A dedicated runner never yields to the pool's lock (claimed), at a job's end either.
+        write_hook(self.runner, "exec python3 /hook job-started --allowed-repo manaflow-ai/cmux --dedicated-admit /x/a.sh\n")
+        gate = hook.Gate(self.runner, os.fspath(self.lock), os.fspath(self.tmp / "reservation.json"), self.state)
+        self.assertIsNone(gate.still_held())
+
     def test_a_signing_claim_seen_during_a_job_stops_a_yielding_listener_as_the_job_ends(self) -> None:
         """cmux15, 2026-11-12: a nightly-only runner finished a job while a signing job waited for the mini to drain,
         took the label's next job within a second and held it in job-started for the whole signing (12.5 min for

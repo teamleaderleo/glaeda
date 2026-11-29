@@ -29534,7 +29534,11 @@ class LandTest(Base):
         self.tick()
         sent = self.w.sent()[-1]
         message = f"glaeda land: {self.q.url(self.q.entries[self.KEY])} merged at {'f' * 40}"
-        self.assertEqual(sent[-2:], [message, message])
+        self.assertEqual(sent[-1], message)
+        # host/lane is a far requester here: its title carries when and where it was written, and its supersede key
+        # sits between the title and the body (LAND_FAR_NOTICE_SUPERSEDE)
+        self.assertEqual(sent[sent.index("--title") + 1], message + gg.land_notice_stamp(self.t))
+        self.assertEqual(sent[-5:-1], ["--supersede", f"{gg.LAND_NOTICE_SUPERSEDE}:{self.KEY}", "--pr", "1"])
 
     def test_an_own_merge_writes_merged_into_the_pr_cache_entry(self):
         # LAND_MERGE_SETTLES_CACHE (hq#37725, 2026-11-28): the queue's own merge tells the cache, so the entry read
@@ -39346,6 +39350,55 @@ class LandTest(Base):
         self.assertNotIn("--pr", got)
         self.assertEqual(got[got.index("--class") + 1], "fyi")
         self.assertEqual(got[-1], "glaeda land: an fyi")
+
+    def test_a_far_land_notice_supersedes_its_queued_word_and_says_when_it_was_written(self):
+        # LAND_FAR_NOTICE_SUPERSEDE: cmux-cp-1 to gcp-agent-lane-17, 2026-11-28 20:56Z..11-29 02:12Z: 36 glaeda-land
+        # notices (stops then merges of the same PRs) sat in cp-1's outbox and arrived FIFO at 02:24-02:38Z, 27-329 min
+        # late, each a block or result with no date. Replayed: before, every one reached the lead (36); after, a PR's
+        # newest word supersedes the ones still queued, and each that is delivered says when it was written.
+        written = [  # (PR, minutes after 20:56Z, word) as cp-1 wrote them; the outbox held all of them
+            (64548, 0, "stopped: head moved"), (65255, 0, "stopped: own_red"), (65478, 82, "stopped: own_red"),
+            (65478, 111, "stopped: own_red"), (65743, 112, "stopped: conflicts"), (65804, 171, "merged"),
+            (65599, 190, "stopped: stale_teammate"), (65460, 208, "merged"), (65704, 208, "merged"),
+            (65255, 209, "merged"), (65738, 216, "merged"), (65925, 241, "merged"), (65478, 254, "merged")]
+        outbox: dict[str, list[str]] = {}  # acpmux's outbox while the peer link is down: --supersede KEY replaces
+        replay = {"before": 0, "after": 0}
+        with mock.patch.object(gg, "policy_host", lambda: "cmux-cp-1"):
+            e = self.handed_off()
+            self.assertTrue(gg.land_notify_far("host/lane"))
+            self.assertFalse(gg.land_notify_far("cmux-cp-1/lane"), "a session here is no far word")
+            self.assertFalse(gg.land_notify_far("lane"))
+            base = self.t
+            for n, minutes, word in written:
+                self.t = base + minutes * 60
+                self.q.now = self.t
+                sent = len(self.w.sent())
+                row = {**e, "key": f"o/r#{n}", "number": n}
+                self.q.notify(row, "host/lane", f"glaeda land: https://github.com/o/r/pull/{n} {word}")
+                [argv] = self.w.sent()[sent:]
+                key = argv[argv.index("--supersede") + 1]
+                self.assertEqual(key, f"{gg.LAND_NOTICE_SUPERSEDE}:o/r#{n}")
+                self.assertEqual(argv[argv.index("--pr") + 1], str(n))
+                title = argv[argv.index("--title") + 1]
+                self.assertTrue(title.endswith(f"{gg.land_notice_stamp(self.t)}"), title)
+                self.assertIn(" (as of ", title)
+                self.assertLessEqual(len(title), 200)
+                outbox.setdefault(key, []).append(argv[-1])
+                replay["before"] += 1
+            replay["after"] = len(outbox)  # one word per PR is left queued: its newest
+        self.assertEqual(outbox[f"{gg.LAND_NOTICE_SUPERSEDE}:o/r#65478"][-1].endswith(" merged"), True)
+        self.assertEqual(replay, {"before": 13, "after": 10})
+        # a near notice keeps its shape: no stamp, and only an fyi supersedes
+        with mock.patch.object(gg, "policy_host", lambda: "host"):
+            sent = len(self.w.sent())
+            self.q.notify(e, "host/lane", "glaeda land: a stop")
+            [near] = self.w.sent()[sent:]
+            self.assertNotIn("--supersede", near)
+            self.assertEqual(near[near.index("--title") + 1], "glaeda land: a stop")
+        # the delivery state acpmux printed is logged, so a held link is counted from glaeda-gh's own log
+        self.assertEqual(gg.land_notify_handed("sent queued id=0199aaaa to=host/lane\n", True),
+                         {"state": "queued", "id": "0199aaaa", "far": True})
+        self.assertEqual(gg.land_notify_handed("", False), {})
 
     def test_a_forward_told_it_had_no_verdict_gives_up_with_no_second_notice(self):
         e = self.handed_off()

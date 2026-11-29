@@ -11453,7 +11453,8 @@ def host_held(host_lock: str, reservation: str, now: float, state_dir: Path | No
     """Why the fleet, not a PR job, holds this host right now, or None. Our own jobs hold the host lock
     shared, so only an exclusive holder or a reservation counts. Microseconds: one non-blocking flock.
     nightly_slot: the mini's nightly slot, which a NIGHTLY_SIGNING reservation does not hold off (reservation_refusal)."""
-    why = reservation_refusal(reservation, now, nightly_slot=nightly_slot)
+    # no reservation path (a gate built without one) is no reservation, as still_reserved reads it, not a directory
+    why = reservation_refusal(reservation, now, nightly_slot=nightly_slot) if reservation else None
     if why or not os.path.exists(host_lock):
         return why
     try:
@@ -13746,6 +13747,21 @@ class Gate:
             return None
         return reservation_refusal(self.reservation, time.time(), nightly_slot=scope.nightly) if self.reservation else None
 
+    def still_held(self) -> str | None:
+        """JOB_END_HOST_HELD: the host lock (or a reservation), read afresh at a job's end, as claimed() reads it every
+        poll: why it holds this pool runner, or None. A dedicated runner never yields to it (claimed).
+
+        cmux-austin-mini-0-glaeda-8, 2026-11-29: a measurement took host.lock during a dogfood job and marked no
+        yield. The job's end froze the listener (02:05:41Z "the job's end froze the listener (pid 99933) before its
+        Worker exited: looking now"), this look found no reason (it read drains, waiters and reservations, not the
+        lock), so it thawed the listener, whose poll took screen-share-linux-chevron-nightly at 02:05:42Z; job-started
+        waited its 600 s capacity bound and refused it ("a fleet build holds the host lock", run 46208895421). The
+        listener is still frozen and not Online here, so the stop cancels no open message poll and strands no job
+        (POST_JOB_POLL's hq#12960 concern only applies once it went Online)."""
+        if runner_scope(self.runner_dir).dedicated:
+            return None
+        return self.host_claim()
+
     def runner_jobs_hold_edge(self, path: str, hold: bool, crowded: tuple[str, float] | None) -> None:
         """RUNNER_JOBS_HOLD's countable log: one "RUNNER_JOBS_HOLD start" line when a hold begins and one
         "RUNNER_JOBS_HOLD end ... held_s=S" when it clears, whichever way low_disk() leaves it (the jobs fit again,
@@ -14931,7 +14947,7 @@ class Gate:
                 self.watching, self.job_waited, self.freeze_at_exit, self.job_request = (), False, False, None
                 ending = self.job_end() if self.job_ending else None
                 if (why := self.draining() or self.low_disk() or self.suite_first() or self.still_waiting() or self.still_reserved()
-                        or self.exclusive_yield() or self.fleet_build_yield() or self.nightly_alone(fresh=True) or ending):
+                        or self.still_held() or self.exclusive_yield() or self.fleet_build_yield() or self.nightly_alone(fresh=True) or ending):
                     if not listener_went_online(self.runner_dir) or eligibility_hold(ending):  # INELIGIBLE_STOPS_NOW
                         self.unclaim()
                         self.stop(why, finished)
