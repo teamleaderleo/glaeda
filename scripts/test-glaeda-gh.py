@@ -53976,6 +53976,27 @@ class SuitesPastOnePagePaged(unittest.TestCase):
         d.page_more_suites("o/r", commit)
         self.assertEqual(d.asked, [])
 
+    def test_a_later_page_names_its_owner_so_an_app_can_answer_it(self):
+        # 2026-11-29, the land host: every suites-more page went on the login as graphql-no-owner (its variables say
+        # "owner", which only o0, o1, ... matched), 239 of 264 login-fallback rows in half an hour.
+        pool = gg.AppPool.__new__(gg.AppPool)
+        pool.spares, pool.clock = [], lambda: 0.0
+        pool.owners_at = (frozenset({"manaflow-ai"}), 1e18)
+        body = {"query": gg.SUITES_MORE, "variables": {"owner": "manaflow-ai", "name": "cmux", "oid": "a" * 40,
+                                                      "after": "C1"}}
+        self.assertEqual(pool.owner_why("POST", "/graphql", body), ("manaflow-ai", ""))
+
+    def test_every_daemon_query_with_an_owner_variable_routes_by_it(self):
+        # The detector for the class: a module-level query that declares a $owner-like variable must have it read by
+        # owner_why, or the query silently stays on the login.
+        declared = set()
+        for value in vars(gg).values():
+            if isinstance(value, str) and value.lstrip().startswith("query("):
+                declared.update(re.findall(r"\$(o\d*|owner\w*)\s*:", value))
+        self.assertTrue(declared, "no query with an owner variable found: the scan is stale")
+        for name in declared:
+            self.assertTrue(gg.APP_POOL_GRAPHQL_OWNER.fullmatch(name if name != "o" else "o0"), name)
+
 
 class HeadReadsSizedByMeasuredCost(unittest.TestCase):
     """The land host, 2026-11-26 02:47-07:02Z: head batches of 6 to 13 cmux heads were cut by GitHub at 10.6-32.4 s
