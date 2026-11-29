@@ -155,6 +155,18 @@ class ManifestTests(unittest.TestCase):
                                     "--observed", os.fspath(obs)])
                 self.assertEqual(code, 2, text)
 
+    def test_a_try_host_loads_and_is_never_a_runner_member(self) -> None:
+        """TRY_HOST: try-host is a known role, and member_labels refuses the host even beside ci-runner."""
+        data = copy.deepcopy(self.manifest)
+        data["hosts"]["build-mini-1"]["roles"] = ["ci-runner", "try-host"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.json"
+            path.write_text(json.dumps(data))
+            merged = mf.load_manifest(path)
+        summary, why = mf.labels.member_labels(merged, "build-mini-1", lambda app: True)
+        self.assertIsNone(summary)
+        self.assertIn("try-host", why)
+
     def test_unknown_role_is_refused(self) -> None:
         data = copy.deepcopy(self.manifest)
         data["hosts"]["build-mini-1"]["roles"] = ["dev-builds", "coffee"]

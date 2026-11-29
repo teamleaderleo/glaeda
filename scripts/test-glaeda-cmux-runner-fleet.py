@@ -451,6 +451,55 @@ class FleetTest(unittest.TestCase):
         self.assertIn("kept: instances 0-5 did not all apply", kept[0]["state"])
         self.assertEqual(json.loads((self.dir / "calls.jsonl.receipts.mini-a").read_text()), list(range(10)))
 
+    def try_host_manifest(self, extra_roles: tuple[str, ...] = ()) -> None:
+        manifest = json.loads(json.dumps(MANIFEST))
+        manifest["hosts"]["mini-a"]["roles"] = [*extra_roles, "try-host"]
+        self.manifest.write_text(json.dumps(manifest))
+
+    def test_a_try_host_is_never_a_member_even_with_ci_runner(self) -> None:
+        """TRY_HOST (Leo, 2026-11-29: "...ONE OF THE NEW M5 PROS FROM 25-34 ANY TO USE AS A DE FACTO REMOTE MACHINE
+        THAT WE HAVE ACCESS TO AND YOU GUYS JUST TRY STUFF ON..."): a try host never gets a runner, so an apply stages
+        and registers nothing there, even when its roles still say ci-runner."""
+        self.try_host_manifest(("ci-runner",))
+        result = self.fleet("--apply", "--hosts", "mini-a", FAKE_RECEIPTS="mini-a=")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        row = json.loads(result.stdout)["members"][0]
+        self.assertTrue(row["tryHost"])
+        self.assertEqual(row["action"], "no runners")
+        remotes = [c["remote"] for c in self.calls() if c["tool"] == "ssh"]
+        self.assertFalse([r for r in remotes if "--instance" in r or "--dedicated" in r], remotes)
+        self.assertFalse([c for c in self.calls() if c["tool"] == "scp"], "nothing is staged on a try host")
+        tokens = [c for c in self.calls() if c["tool"] == "gh" and "registration-token" in " ".join(c["argv"])]
+        self.assertEqual(tokens, [])
+
+    def test_a_try_hosts_leftover_runners_are_listed_then_retired(self) -> None:
+        """TRY_HOST_RETIRE: the plan lists a try host's pool instances and changes nothing; --apply retires each one by
+        its receipt (a remove token on stdin), so the host ends with no runner."""
+        self.try_host_manifest()
+        plan = self.fleet("--hosts", "mini-a", FAKE_RECEIPTS="mini-a=0:1:2")
+        self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
+        row = json.loads(plan.stdout)["members"][0]
+        self.assertEqual(row["retire"], [0, 1, 2])
+        self.assertIn("would retire", row["action"])
+        self.assertFalse([c for c in self.calls() if c["tool"] == "ssh" and "--uninstall --apply" in c["remote"]])
+        result = self.fleet("--apply", "--hosts", "mini-a", FAKE_RECEIPTS="mini-a=0:1:2")
+        row = json.loads(result.stdout)["members"][0]
+        self.assertEqual(sorted(i["instance"] for i in row["instances"]), [0, 1, 2])
+        uninstalls = [c for c in self.calls() if c["tool"] == "ssh" and "--uninstall --apply" in c["remote"]]
+        self.assertEqual(len(uninstalls), 3, "one retire per leftover instance")
+
+    def test_a_try_hosts_busy_runner_drains_and_retires_on_a_later_run(self) -> None:
+        """TRY_HOST_RETIRE: a runner with a job is never stopped: its retire is deferred (it drains), the apply does not
+        fail, and the idle ones retire."""
+        self.try_host_manifest()
+        result = self.fleet("--apply", "--hosts", "mini-a", FAKE_RECEIPTS="mini-a=0:1", FAKE_BUSY="mini-a:1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        row = json.loads(result.stdout)["members"][0]
+        by = {i["instance"]: i for i in row["instances"]}
+        self.assertEqual(by[0]["state"], "retired")
+        self.assertTrue(by[1].get("deferred"), by[1])
+        self.assertEqual(row["action"], "retiring")
+
     def test_an_unregistered_surplus_instance_retires_with_no_token(self) -> None:
         """A surplus instance with no registration (an interrupted install) is removed without a remove token."""
         result = self.fleet("--apply", "--hosts", "mini-a", FAKE_RECEIPTS="mini-a=0:1:2:3:4",

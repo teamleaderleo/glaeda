@@ -23,6 +23,11 @@ first deregisters each instance's repo-scoped runner (a remove token for that re
 it at org scope; it runs one member at a time so the others keep serving the old scope's jobs meanwhile, and the
 group must already allow that repository.
 
+Try hosts. A manifest host with the try-host role (glaeda_fleet_labels.TRY_HOST_ROLE: the Mac agents try live builds,
+GUI checks and Cloud starts on) is never a member, even with ci-runner. Each run lists its leftover pool instances;
+--apply retires them, each only while idle: a busy one drains (it takes no new job once its job ends) and the next
+run retires it (TRY_HOST_RETIRE).
+
 Run from an operator machine with gh logged in as an admin of --repo and SSH to every member. The members are
 the manifest's hosts with the ci-runner role in a runner class (glaeda_fleet_labels.member_labels); each gets
 runner.classes.<class>.runners instances of glaeda-cmux-runner (docs/CMUX_MINI_RUNNER.md 2d).
@@ -1273,6 +1278,50 @@ def retire_own_pool(member: str, pool_user: str) -> list[dict[str, Any]]:
     return results
 
 
+def try_hosts(manifest: dict[str, Any], only: list[str] | None, exclude: list[str]) -> list[str]:
+    """TRY_HOST_RETIRE: the manifest's hosts with the try-host role (or only these), which take no runner: every pool
+    instance one still has is retired."""
+    hosts = manifest.get("hosts") if isinstance(manifest.get("hosts"), dict) else {}
+    role = load_labels().TRY_HOST_ROLE
+    return [name for name in (only or sorted(hosts)) if name not in exclude and HOST_RE.fullmatch(name)
+            and isinstance(hosts.get(name), dict) and role in (hosts[name].get("roles") or [])]
+
+
+def retire_try_host(member: str, apply: bool) -> dict[str, Any]:
+    """TRY_HOST_RETIRE: deregister and remove every pool instance a try host has, each only while idle. A busy one
+    drains (glaeda-cmux-runner's uninstall marks it draining, so it takes no new job once its job ends) and is
+    reported "retire when idle"; the next run retires it. The plan only lists them. Its row reads like a member's,
+    with 0 runners, so the fleet total and the render stay as they are."""
+    row: dict[str, Any] = {"member": member, "class": "try", "runners": 0, "gatewayRunners": 0, "simRunners": 0,
+                           "smallRunners": 0, "capacityUnits": 0, "eligible": False, "tryHost": True,
+                           "gate": "try host: takes no runner"}
+    installed, why = installed_pool_instances(member)
+    if installed is None:
+        # unreachable or unknown state: the apply fails (an operator looks), the plan only says so
+        row["action"] = "unreachable" if "cannot list" in str(why) else "failed"
+        row["gate"] = f"try host: {why}"
+        return row
+    row["retire"] = installed
+    if not installed:
+        row["action"] = "no runners"
+        return row
+    if not apply:
+        row["action"] = f"would retire pool instances {installed} (each when idle)"
+        return row
+    results = []
+    for k in installed:
+        result = retire_instance(member, k, held="a try host takes no runner")
+        if result["exit"] != 0 and SURPLUS_BUSY in str(result.get("state")):
+            result["deferred"] = True
+            result["state"] = f"retire when idle (a try host takes no runner): {result['state']}"
+        results.append(result)
+    row["instances"] = results
+    left = [r["instance"] for r in results if r["exit"] != 0]
+    row["action"] = "retired" if not left else (
+        "retiring" if all(r.get("deferred") for r in results if r["exit"] != 0) else "failed")
+    return row
+
+
 def member_instance_count(row: dict[str, Any]) -> int:
     """A member row's instances: its pool runners, then its gateway, sim-first and small runners."""
     return (row["runners"] + row["gatewayRunners"] + row["simRunners"] + int(row.get("smallRunners") or 0))
@@ -1537,6 +1586,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"glaeda-cmux-runner-fleet: not in the manifest: {', '.join(unknown)}", file=sys.stderr)
         return 2
     chosen, skipped = members(manifest, load_labels(), only, [h for h in args.exclude.split(",") if h])
+    trying = try_hosts(manifest, only, [h for h in args.exclude.split(",") if h])
+    for name in trying:
+        skipped.pop(name, None)
     args.guard = guard = source_guard(sorted(chosen), args.jobs if not args.migrate_from_repo else 16)
     if args.allow_downgrade is not None:
         guard["allowDowngrade"] = args.allow_downgrade
@@ -1560,6 +1612,7 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="glaeda-runner-fleet-") as tmp, \
             concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         futures = {pool.submit(one_member, m, s, args, manifest, Path(tmp)): m for m, s in chosen.items()}
+        futures.update({pool.submit(retire_try_host, m, args.apply): m for m in trying})
         rows = [f.result() for f in concurrent.futures.as_completed(futures)]
     rows.sort(key=lambda r: r["member"])
     if args.output == "json":
