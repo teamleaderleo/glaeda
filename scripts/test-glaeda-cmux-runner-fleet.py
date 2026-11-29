@@ -450,6 +450,52 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual(json.loads((self.dir / "calls.jsonl.receipts.mini-a").read_text()), [0, 1, 2, 3, 4, 5])
 
+    def test_a_host_that_left_the_runner_role_retires_its_idle_pool_instances(self) -> None:
+        """LEFT_THE_ROLE: cmux11s-mac-mini went macosJobs status out on 2026-11-27 for the Slack cmux bot and still had
+        ~20 shared glaeda runners online on 2026-11-28, since the apply skipped non-members. A host whose entry says
+        status out is surplus with count 0: the plan names its pool instances read-only, the apply retires each idle
+        one and defers a busy one; a host skipped for any other reason (cache) is never reached."""
+        manifest = json.loads(json.dumps(MANIFEST))
+        manifest["hosts"]["bot-mini"] = {"class": "std", "availability": "dedicated", "roles": [],
+                                         "hardware": "m4pro-48", "macosJobs": {"via": "none", "status": "out"}}
+        self.manifest.write_text(json.dumps(manifest))
+        seeds = {"FAKE_RECEIPTS": "bot-mini=0:1:2,cache=0", "FAKE_BUSY": "bot-mini:2"}
+        plan = self.fleet("--hosts", "bot-mini,cache", **seeds)
+        self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
+        doc = json.loads(plan.stdout)
+        row = {r["member"]: r for r in doc["members"]}["bot-mini"]
+        self.assertEqual(row["retire"], [0, 1, 2])
+        self.assertIn("left the runner role", row["action"])
+        self.assertIn("cache", doc["skipped"])
+        self.assertNotIn("bot-mini", doc["skipped"])
+        self.assertFalse(any("--uninstall --apply" in c.get("remote", "") for c in self.calls()), "plan is read-only")
+        self.assertFalse(any(c.get("host") == "cache" for c in self.calls()), "no other skipped host is reached")
+        result = self.fleet("--apply", "--hosts", "bot-mini,cache", **seeds)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        row = {r["member"]: r for r in json.loads(result.stdout)["members"]}["bot-mini"]
+        self.assertEqual(row["action"], "retire when idle")
+        states = {i["instance"]: i for i in row["instances"]}
+        self.assertEqual([states[k]["state"] for k in (0, 1)], ["retired"] * 2)
+        self.assertTrue(states[2]["deferred"])
+        self.assertFalse(any(c.get("host") == "cache" for c in self.calls()))
+        self.assertEqual(json.loads((self.dir / "calls.jsonl.receipts.bot-mini").read_text()), [2])
+        again = self.fleet("--apply", "--hosts", "bot-mini", FAKE_BUSY="")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(json.loads(again.stdout)["members"][0]["action"], "retired")
+        self.assertEqual(json.loads((self.dir / "calls.jsonl.receipts.bot-mini").read_text()), [])
+
+    def test_a_never_touch_host_that_left_the_role_is_left_alone(self) -> None:
+        """LEFT_THE_ROLE never reaches a never_touch host, even one whose entry says status out."""
+        manifest = json.loads(json.dumps(MANIFEST))
+        manifest["hosts"]["bot-mini"] = {"class": "std", "roles": [], "hardware": "m4pro-48",
+                                         "macosJobs": {"status": "out"}}
+        manifest["never_touch"] = ["bot-mini"]
+        self.manifest.write_text(json.dumps(manifest))
+        result = self.fleet("--apply", "--hosts", "bot-mini", FAKE_RECEIPTS="bot-mini=0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("bot-mini", json.loads(result.stdout)["skipped"])
+        self.assertFalse(any(c.get("host") == "bot-mini" for c in self.calls()))
+
     def test_a_failed_declared_apply_keeps_the_surplus_listeners(self) -> None:
         """SURPLUS_AFTER_DECLARED: a surplus instance is retired only once every declared instance applied. On a light mini
         (2026-11-16) instances 12 and 13 were the only live listeners and the plan named them for retirement; an apply

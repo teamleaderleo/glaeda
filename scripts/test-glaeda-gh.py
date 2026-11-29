@@ -34860,6 +34860,25 @@ class LandTest(Base):
         self.assertEqual(e["wait"].get("until"), "merged")
         self.assertLessEqual(len(self.w.gh_calls("pr", "merge")), 6)  # one per ~41 min wait, not one per backoff
 
+    def test_a_merge_racing_a_base_merge_is_transient_and_never_counted(self):
+        # 2026-11-29 (ask-8e527a01f9): cmux#68034 waited "backoff 960 s" on a counted refusal that was only
+        # GitHub's base-moved race on a busy base.
+        self.pr(LA)
+        self.land()
+        self.w.gh_rc["merge"] = 1
+        self.w.gh_err["merge"] = ("GraphQL: Base branch was modified. Review and try the merge again. "
+                                  "(mergePullRequest)")
+        e = self.run_hour(lambda: ok_answer(LA))
+        self.assertGreaterEqual(len(self.w.gh_calls("pr", "merge")), gg.LAND_STEP_STOP)
+        self.assertNotEqual(e.get("state"), "stopped", (e.get("stop") or {}).get("reason"))
+        self.assertFalse([h for h in e["history"] if h["event"] == "step_refused" and h.get("n")])
+        self.assertEqual(e["stepTransient"]["kind"], "merge")
+        # the race clears: the next try merges
+        self.w.gh_rc["merge"] = 0
+        self.w.gh_err["merge"] = ""
+        e = self.run_hour(lambda: ok_answer(LA))
+        self.assertNotEqual(e.get("state"), "stopped", (e.get("stop") or {}).get("reason"))
+
     REVIEW_REFUSED = ("land-judge (pass): ok: may merge at " + LA + "\nGitHub refused o/r#1 for its base-branch "
                       "policy (not land-judge): every required check at " + LA[:12] + " has passed, so another rule "
                       "holds it (a required review, a ruleset's other rule, a stale branch): see the PR's merge box")
@@ -38755,8 +38774,9 @@ class LandTest(Base):
                          ("waiting", 2), e.get("stop"))
 
     def test_a_retryable_update_branch_refusal_still_backs_off_and_stops_at_the_streak(self):
-        # Unchanged by the conflict stop: a refusal GitHub can answer differently next time keeps its backoff and its
-        # LAND_STEP_STOP-th-refusal stop ("Base branch was modified" clears when the base settles).
+        # Unchanged by the conflict stop: a refusal GitHub can answer differently next time keeps its backoff and a
+        # bounded stop. "Base branch was modified" clears when the base settles: it is transient (LAND_STEP_TRANSIENT's
+        # comment), so it backs off on stepTransient and stops update_branch_transient at LAND_RETRY_STREAK_STOP.
         said = "gh: GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest) (HTTP 405)"
         self.assertIsNone(gg.LAND_STEP_CONFLICT.search(said))
         self.pr(LA)
@@ -38766,11 +38786,12 @@ class LandTest(Base):
         answer = lambda: refusal("stale_green", LA, {"kind": "update_branch", "expected_head_sha": LA})  # noqa: E731
         self.w.answers.append(answer())
         e = self.tick()
-        self.assertEqual((e["state"], e["stepFail"]["count"], e["stepFail"]["kind"]),
+        self.assertEqual((e["state"], e["stepTransient"]["count"], e["stepTransient"]["kind"]),
                          ("waiting", 1, "update_branch"), e.get("stop"))
+        self.assertNotIn("stepFail", e)
         e = self.run_hour(answer, seconds=4 * 3600)
-        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "update_branch_refused"), e.get("stop"))
-        self.assertEqual(e["stepFail"]["count"], gg.LAND_STEP_STOP)
+        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "update_branch_transient"), e.get("stop"))
+        self.assertEqual(e["stepTransient"]["count"], gg.LAND_RETRY_STREAK_STOP)
 
     def test_a_requester_on_another_host_is_not_named_to_the_broker(self):
         # The broker takes only a session on the calling VM; with none named it tells the VM's lane.

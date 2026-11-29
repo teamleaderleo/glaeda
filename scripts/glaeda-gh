@@ -18285,9 +18285,14 @@ LAND_STEP_STOP = 6  # 60+120+240+480+960 s of backoff (~31 min) before the 6th i
 # toward LAND_STEP_STOP. It backs off on its own count (e["stepTransient"], per head) and stops "<kind>_transient" only
 # after LAND_RETRY_STREAK_STOP in a row, a stop LAND_REARM_CODES re-arms. cmux#46145, 2026-11-19: five broker refusals
 # and one "timed out after 120s" stopped it update_branch_refused, the timeout counted as the sixth.
+# GitHub's "Base branch was modified. Review and try the merge again." is the same kind: the merge raced another merge
+# into the base, which says nothing about the head, and the next try usually goes through. It matched neither this nor
+# LAND_STEP_RETRYABLE ("try the merge again" is not "try again"), so each race on a busy base counted toward the stop
+# with its full backoff. 2026-11-29 (ask-8e527a01f9): manaflow-ai/cmux#68034, green and judged ok/merge from 16:37Z,
+# was the land pool's oldest green row at 2357 s, waiting out "backoff 960 s" for this refusal.
 LAND_STEP_TRANSIENT = re.compile(r"\btimed out after \d+s\b|\bHTTP 5\d\d\b|\b5\d\d (?:Bad Gateway|Service Unavailable"
-                                 r"|Gateway Time-?out|Internal Server Error)\b|\bconnection (?:reset|timed out)\b",
-                                 re.I)
+                                 r"|Gateway Time-?out|Internal Server Error)\b|\bconnection (?:reset|timed out)\b"
+                                 r"|\bbase branch was modified\b", re.I)
 # A refusal whose step is an update-branch (land_judge's action kind "update_branch", any code: tip_merge, stale_green,
 # ws_check_stale_base, startup_failure, red_not_excused with --needs-newer-base) is taken, not counted. Before, the
 # judgment counted it toward LAND_STREAK_STOP before the step ran, so an update refused once or twice at a head (or

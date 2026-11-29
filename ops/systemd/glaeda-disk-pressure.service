@@ -15,6 +15,9 @@ Type=oneshot
 # %% is systemd's escape for a literal percent sign.
 ExecStart=%h/.local/bin/cmux-disk --role @GLAEDA_ROLE@ --pressure --apply --top 0 --low 30%% --target 40%%
 Environment=PYTHONUNBUFFERED=1
+# The pass stops starting walks and deletes 60 s before now + GLAEDA_DISK_PASS_S (HYGIENE_RUN_DEADLINE), well
+# inside TimeoutStartSec: without it a slow walk ran into the timeout and was killed before deleting anything.
+Environment=GLAEDA_DISK_PASS_S=1500
 Nice=19
 IOSchedulingClass=idle
 TimeoutStartSec=30min
