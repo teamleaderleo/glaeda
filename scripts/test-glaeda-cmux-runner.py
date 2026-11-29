@@ -3190,25 +3190,25 @@ class HookTest(unittest.TestCase):
         return fds
 
     def test_an_isolated_job_whose_need_fills_the_mini_is_refused_at_its_bound(self) -> None:
-        """ISOLATED_WAIT end to end: generated-files (isolated, 6 units) on a 6-unit mini with 2 units held needs every
+        """ISOLATED_WAIT end to end: daemon-test (isolated, 5 units) on a 5-unit mini with 2 units held needs every
         unit, so it waits its bound, not the explicit longer --gui-wait, then is refused and drops its waiter marker.
-        On a 7-unit mini its 6 do not fill it and it keeps the wait it was given; with the switch off too."""
+        On a 6-unit mini its 5 do not fill it and it keeps the wait it was given; with the switch off too."""
         self.fleet()
         self.take_units(2)
         flow = {"GITHUB_WORKFLOW_REF": "manaflow-ai/cmux/.github/workflows/cmux-next.yml@refs/heads/x"}
         began = time.monotonic()
-        bounded = self.job("generated-files", "g0", 6, None, "--gui-wait", "600",
+        bounded = self.job("daemon-test", "g0", 5, None, "--gui-wait", "600",
                            env={**flow, hook.ISOLATED_WAIT_ENV: "2"})
         self.assertLess(time.monotonic() - began, 60, "the bound, not --gui-wait 600")
         self.assertEqual(bounded.returncode, 1, bounded.stdout)
-        self.assertIn("an isolated job whose need fills this mini (6 of 6 units) waits 2 s at most", bounded.stdout)
-        self.assertIn("refused: capacity: 4 of 6 units free, generated-files (isolated) needs 6", bounded.stdout)
+        self.assertIn("an isolated job whose need fills this mini (5 of 5 units) waits 2 s at most", bounded.stdout)
+        self.assertIn("refused: capacity: 3 of 5 units free, daemon-test (isolated) needs 5", bounded.stdout)
         self.assertEqual(list((self.dir / "capacity").glob(f"{hook.ADMIT_WANT}*")), [])
-        smaller = self.job("generated-files", "g1", 7, None, "--gui-wait", "3", env={**flow, hook.ISOLATED_WAIT_ENV: "1"})
+        smaller = self.job("daemon-test", "g1", 6, None, "--gui-wait", "3", env={**flow, hook.ISOLATED_WAIT_ENV: "1"})
         self.assertEqual(smaller.returncode, 1, smaller.stdout)
-        self.assertIn("5 of 7 units free, generated-files (isolated) needs 6", smaller.stdout)
-        self.assertNotIn("ISOLATED_WAIT", smaller.stdout, "6 of 7 units fit beside running work: no bound")
-        off = self.job("generated-files", "g2", 6, None, "--gui-wait", "1", env={**flow, hook.ISOLATED_WAIT_ENV: "off"})
+        self.assertIn("4 of 6 units free, daemon-test (isolated) needs 5", smaller.stdout)
+        self.assertNotIn("ISOLATED_WAIT", smaller.stdout, "5 of 6 units fit beside running work: no bound")
+        off = self.job("daemon-test", "g2", 5, None, "--gui-wait", "1", env={**flow, hook.ISOLATED_WAIT_ENV: "off"})
         self.assertEqual(off.returncode, 1, off.stdout)
         self.assertNotIn("ISOLATED_WAIT", off.stdout)
         for runner in ("g0", "g1", "g2"):
