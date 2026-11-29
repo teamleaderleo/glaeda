@@ -19434,6 +19434,24 @@ LAND_OWN_MERGE_HOWS = frozenset({"merged pinned", "the read after its merge show
 LAND_FAR_HEAD_MOVED_FYI = True
 
 
+# A stop or held stop notice whose PR state went unread (a quota park, a failed read, a stopReadAt kept from an unread
+# pass) and whose requester is a session on another host goes as an inbox fyi, never a wake (LAND_STOP_SETTLE could
+# not rule out a merged PR). The far row is usually an orphan: the requester's own host took the land back
+# (forward_reland) and nothing cancels the copy this host still judges. manaflow-ai/cmux#65427, 2026-11-28: handed
+# off, taken back at its pin and merged at c548df24 at home; the broker host's orphaned row kept judging old heads,
+# and 4 stops reached the requester after its merge notice, each a wake with nothing to act on (24 h of transcripts,
+# 4 of ~423 stops). Leo: "not getting swamped by our own wake-ups, our own tool calls".
+LAND_FAR_UNREAD_STOP_FYI = True
+
+
+def land_far_unread_cls(e: dict, cls: str | None) -> str | None:
+    """CLS for a stop notice of E sent with its PR state unread: an inbox fyi when E's requester is far
+    (LAND_FAR_UNREAD_STOP_FYI), else CLS unchanged."""
+    if LAND_FAR_UNREAD_STOP_FYI and land_requester_far(e):
+        return LAND_FORWARD_FYI_CLASS
+    return cls
+
+
 def land_requester_far(e: dict) -> bool:
     """Whether E's requester is a session on a known other host (land_session_host), never for an unknown one."""
     host, _ = land_session_host(str(e.get("requester") or ""))
@@ -23793,11 +23811,15 @@ class LandQueue:
         log({"event": "land-notice-held", "key": e["key"], "kind": held.get("kind"),
              "code": str((e.get("stop") or {}).get("code") or "")})
 
-    def send_held(self, e: dict, held: dict) -> None:
-        """Under the lock. Send a stop's held notice, its PR read and not over (or unreadable)."""
+    def send_held(self, e: dict, held: dict, unread: bool = False) -> None:
+        """Under the lock. Send a stop's held notice, its PR read and not over (or UNREAD: unreadable, as a far
+        requester's fyi, land_far_unread_cls)."""
         e.pop("stopNotice", None)
         self.save(e)
-        self.notify(e, e.get("requester") or "", str(held.get("msg") or ""), cls=held.get("cls") or None)
+        cls = held.get("cls") or None
+        if unread:
+            cls = land_far_unread_cls(e, cls)
+        self.notify(e, e.get("requester") or "", str(held.get("msg") or ""), cls=cls)
 
     def stop_settle_due(self, e: dict) -> bool:
         """Under the lock. Whether stopped E's PR state is read now (stops_settle): a notice waits on it, or the row
@@ -23837,7 +23859,7 @@ class LandQueue:
                             self.save(e)
                     elif parked:
                         if e.get("stopNotice"):  # sent unread: a park may outlast any wait for its read
-                            self.send_held(e, e["stopNotice"])
+                            self.send_held(e, e["stopNotice"], unread=True)
                     else:
                         due.append(key)
             except Exception as error:  # noqa: BLE001  one bad entry must not stop the others
@@ -23886,7 +23908,7 @@ class LandQueue:
             log({"event": "land-stop-state-unread", "key": e["key"], "why": land_trim(why, 160)})
         held = e.get("stopNotice")
         if held:
-            self.send_held(e, held)
+            self.send_held(e, held, unread=not state)
         else:
             self.save(e)
 
@@ -30253,6 +30275,8 @@ class LandQueue:
             if over is None and self.now - float(e.get("stopReadAt") or 0) > LAND_STOP_STATE_FRESH:
                 self.hold_notice(e, {"msg": msg, "kind": "stop", "cls": cls})
                 return
+            if over is None:  # its state unread since the last pass: a far requester gets an fyi
+                cls = land_far_unread_cls(e, cls)
             e["stopReadAt"] = self.now
             self.save(e)
         self.notify(e, e.get("requester") or "", msg, wake=wake, cls=cls)
