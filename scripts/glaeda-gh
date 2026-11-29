@@ -19498,6 +19498,12 @@ LAND_PEER_SILENT_HOLD = 7200.0
 LAND_FORWARD_STATE_READS = 20
 LAND_FORWARD_STATE_TRIES = 3
 LAND_FORWARD_FYI_CLASS = "fyi"
+# A forwarded land this queue took back past its bound and landed again here tells its requester nothing it acts on:
+# the queue already did the one thing to do, and its merge or its stop (forward_no_outcome) is the next word, sent as
+# usual. Sent as an inbox fyi, each one still woke its idle requester: one host, 2026-11-28 20Z-11-29 08Z, 32 of 318
+# land wake-ups were this line alone, every one followed by no action. `glaeda-gh land status` still says "taken
+# back" (land_line); the line is logged land-notice-quiet. Leo: "not getting swamped by our own wake-ups".
+LAND_FORWARD_RELANDED_TELLS = False
 # The merged() HOWs of this queue's own merge (LAND_MERGED_ELSEWHERE_FYI): every other merge was read from a copy.
 LAND_OWN_MERGE_HOWS = frozenset({"merged pinned", "the read after its merge shows it merged"})
 
@@ -23311,7 +23317,7 @@ class LandQueue:
                         f"of a forwarded land: taken back and landed again, pinned at {head[:12]}. `glaeda-gh land "
                         f"status {key_name(e['key'])}` follows it; if it again gets no verdict within "
                         f"{LAND_FORWARD_GIVE_UP / 3600:.0f} h it stops forward_no_outcome",
-                        cls=LAND_FORWARD_FYI_CLASS)  # an inbox fyi, never a blocker (notice-flood.md rule 1)
+                        cls=LAND_FORWARD_FYI_CLASS, wake=LAND_FORWARD_RELANDED_TELLS)
 
     def forward_give_up(self, e: dict, state: str, host: str, executor: bool, why: str) -> None:
         """Under the lock. A forwarded E nothing could end or land again (forward_settle) stops forward_no_outcome,

@@ -46581,9 +46581,8 @@ class LandForwardTest(Base):
         self.assertEqual(len(self.sent_batches), 2)
         self.assertNotEqual(self.sent_batches[-1]["requests"][0]["id"], first)
         self.assertEqual(self.sent_batches[-1]["requests"][0]["sha"], LA)
-        [fyi] = self.w.sent()[told:]
-        self.assertIn("16 h bound", fyi[-1])
-        self.assertEqual(fyi[fyi.index("--class") + 1], "fyi")
+        # LAND_FORWARD_RELANDED_TELLS: the take-back wakes nobody; the queue's next word is its merge or its stop
+        self.assertFalse([c for c in self.w.sent()[told:] if "taken back" in c[-1]])
         self.assertIn("taken back", gg.land_line(e, self.t))
         e = self.hold_forwarded_for(gg.LAND_FORWARD_GIVE_UP / 2)  # the take-back once, not every tick
         self.assertEqual((e["state"], len(self.sent_batches)), ("forwarded", 2))
