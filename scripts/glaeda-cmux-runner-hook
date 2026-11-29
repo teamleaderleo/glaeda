@@ -596,6 +596,12 @@ WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds
                         # cmux-next-ios kit tests: swift test on the Mac, then xcodebuild test in one booted
                         # simulator; the picker sends it to the sim-first runner too.
                         ("cmux-next-ios-kit.yml", "kit-tests"): "simulator-step",
+                        # kit-sim-pool-mac (owned Mac submit) is a sparse scripts/ci checkout that runs
+                        # `kit_sim_fleet.sh pool`: it submits the simulator tests to the Linux pool and waits for the
+                        # verdict, with no build here. As an unknown job it was a compile (5 units) and waited its
+                        # whole 60 min for capacity (cmux run 46194270445 job 141138916717, 2026-11-28 22:31Z), so the
+                        # Linux pool never ran when the Linux runner had no route to the controller.
+                        ("cmux-next-ios-kit.yml", "kit-sim-pool-mac"): "light",
                         # cmux's step table (pr-pipeline.yml, run by `ci/run`) is a reusable workflow, so its jobs
                         # are keyed by the caller, pr-router.yml. `mac` (the fast tier's Swift suites in an
                         # owned_spm_scratch lease) and `mac-fallback` (swift build of the canary targets in the
@@ -11162,6 +11168,19 @@ MEMORY_CAP_MAX_WAIT_LIMIT_MIN = 60.0  # a longer maxWaitMin is not a setting: no
 MEMORY_CAP_STAGGER_S = float(os.environ.get("GLAEDA_RUNNER_MEMORY_CAP_STAGGER_S") or 90.0)
 MEMORY_CAP_START_FILE = "mem-cap-start"
 MEMORY_CAPPED = "a new job will not fit in this mini's memory"
+# SWAP_HOLD (2026-11-21, Leo 11-17: "don't pull back just add more"; 11-19: "stretch everything till it's at like...
+# 90% cpu/ram"): a 48 GiB mini (14 listeners) hit load 527 with 20.5 of 23.5 GB of swap used, then 21.8 of
+# 23.5 GB, and macOS's out-of-application-memory alert wedged the GUI. Pressure level and reclaimable pages did not
+# say so in time. So the memory cap also holds a new job while swap USED is SWAP_USED_PCT of the swap total or more
+# (and at least SWAP_MIN_GIB, so a small swap file at idle never holds), and listens again below SWAP_RESUME_PCT.
+# It changes no capacity (listeners, the 90%/95% targets); it only defers new starts, exactly as the memory cap does
+# (same exemptions, same maxWaitMin). Unreadable swap holds nothing. memoryCap swapUsedPct (0 is off),
+# resumeSwapUsedPct and swapMinGiB set it; GLAEDA_RUNNER_SWAP_USED_PCT (a percent, or off) in the runner's
+# environment wins.
+SWAP_HOLD_ENV = "GLAEDA_RUNNER_SWAP_USED_PCT"
+SWAP_USED_PCT = 50.0
+SWAP_RESUME_PCT = 35.0
+SWAP_MIN_GIB = 2.0
 # Speculative pages are file-backed pages already in vm.page_pageable_external_count, so they are not added again.
 # The file-backed count also holds running compiles' mapped executables, so this is an upper bound: it leans toward
 # admitting, and the memory-pressure level backs it.
@@ -11172,6 +11191,24 @@ class MemoryCap(NamedTuple):
     need_mib: int
     resume_mib: int
     max_wait_s: float
+    swap_pct: float = SWAP_USED_PCT  # 0: the swap hold is off
+    swap_resume_pct: float = SWAP_RESUME_PCT
+    swap_min_mib: int = int(SWAP_MIN_GIB * 1024)
+
+
+def _swap_marks(value: dict[str, Any] | None) -> tuple[float, float, int] | None:
+    """(swapUsedPct, resumeSwapUsedPct, swapMinGiB in MiB) of a memoryCap dict, each defaulting to the code mark; None
+    when one is not a number or the marks are out of order (resume above the hold mark, a pct over 100, a negative)."""
+    value = value or {}
+    try:
+        pct = float(value.get("swapUsedPct", SWAP_USED_PCT))
+        resume = float(value.get("resumeSwapUsedPct", min(SWAP_RESUME_PCT, pct)))
+        floor = float(value.get("swapMinGiB", SWAP_MIN_GIB))
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= pct <= 100 and 0 <= resume <= pct and 0 <= floor < 1e6):
+        return None
+    return pct, resume, int(floor * 1024)
 
 
 def _memory_cap(value: Any, ram_mib: int | None = None) -> MemoryCap | None | bool:
@@ -11206,7 +11243,10 @@ def _memory_cap(value: Any, ram_mib: int | None = None) -> MemoryCap | None | bo
             return False
     else:
         return False
-    return MemoryCap(int(need), int(resume), wait * 60.0)
+    marks = _swap_marks(value if isinstance(value, dict) else None)
+    if marks is None:
+        return False
+    return MemoryCap(int(need), int(resume), wait * 60.0, *marks)
 
 
 def gate_memory_cap(doc: dict[str, Any] | None, host: str, now: float, raw: str | None = None,
@@ -11228,6 +11268,14 @@ def gate_memory_cap(doc: dict[str, Any] | None, host: str, now: float, raw: str 
     if isinstance(entry, dict) and "memoryCap" in entry and _live_entry(entry, now) \
             and (got := _memory_cap(entry["memoryCap"], ram)) is not False:
         cap = got  # type: ignore[assignment]
+    swap_env = os.environ.get(SWAP_HOLD_ENV, "").strip().lower()
+    if cap is not None and swap_env:
+        try:
+            pct = 0.0 if swap_env in ("off", "false", "no", "disabled") else float(swap_env)
+        except ValueError:
+            pct = None
+        if pct is not None and 0 <= pct <= 100:
+            cap = cap._replace(swap_pct=pct, swap_resume_pct=min(cap.swap_resume_pct, pct))
     return cap
 
 
@@ -11255,10 +11303,25 @@ def reclaimable_mib() -> int | None:
     return parse_reclaimable(out.stdout) if out.returncode == 0 else None
 
 
-def memory_short(cap: MemoryCap | None, held: bool, reclaimable: int | None, pressure: int | None) -> str | None:
+def swap_short(cap: MemoryCap, held: bool, swap: tuple[int, int] | None) -> str | None:
+    """Why swap is too full for a new job, or None: swap used (bytes, of the total) at the cap's swap_pct of the total
+    or more and at least its floor, or, once `held`, still at its resume mark or more (hysteresis). Off at 0;
+    unreadable or empty swap holds nothing."""
+    if cap.swap_pct <= 0 or swap is None or swap[1] <= 0:
+        return None
+    used, total = swap
+    mark = cap.swap_resume_pct if held else cap.swap_pct
+    if used >= cap.swap_min_mib * (1 << 20) and used * 100.0 >= total * mark:
+        return f"swap {used / (1 << 30):.1f} of {total / (1 << 30):.1f} GiB used ({used * 100.0 / total:.0f}%, " \
+               f"{'listens again under' if held else 'holds at'} {mark:g}%)"
+    return None
+
+
+def memory_short(cap: MemoryCap | None, held: bool, reclaimable: int | None, pressure: int | None,
+                 swap: tuple[int, int] | None = None) -> str | None:
     """Why a new job will not fit in memory now, or None: memory pressure at GATE_MEMORY_PRESSURE_HOLD or more, or
-    reclaimable memory under the cap's need (its resume mark once `held`, so it does not flap). Unreadable
-    readings hold nothing."""
+    reclaimable memory under the cap's need (its resume mark once `held`, so it does not flap), or swap used high
+    (swap_short). Unreadable readings hold nothing."""
     if cap is None:
         return None
     if pressure is not None and pressure >= GATE_MEMORY_PRESSURE_HOLD:
@@ -11267,7 +11330,7 @@ def memory_short(cap: MemoryCap | None, held: bool, reclaimable: int | None, pre
     mark = cap.resume_mib if held else cap.need_mib
     if reclaimable is not None and reclaimable < mark:
         return f"{reclaimable / 1024:.1f} GiB reclaimable, under {mark / 1024:g} GiB"
-    return None
+    return swap_short(cap, held, swap)
 
 
 def mean_load_per_core(samples: list[tuple[float, float]], cores: int | None, now: float) -> float | None:
@@ -12216,6 +12279,22 @@ LISTENER_DONE = ("Skipping message Job.", "Caught exception from acquiring job m
                  # every other dispatcher exit (cancelled before or while the Worker starts, a lost first renew)
                  "JobDispatcher] Stop renew job request for job", "JobDispatcher] Unable to renew job request for job",
                  "Runner execution has finished")
+# ACK_BEFORE_DONE: GitHub hands a queued job to a runner the moment its last job completes, before that job's Worker
+# exits, so the listener acknowledges the next request before it logs the last job's end. cmux27 glaeda-1,
+# 2026-11-28 22:05:56Z (cmux job 141133057128, label cmux-mac): "Acknowledging runner request '3e3531b2-...'", then
+# "Finished process ... exit code 100", "Worker finished for job b2476520-...". A done line naming another job closed
+# the new request, the gate read the listener as idle and stopped it ("Best-effort acknowledge failed"), and every
+# attempt GitHub made met another job end's stop the same way (cmux30 22:07:11Z, cmux25 22:07:41Z): "not acquired by
+# Runner of type self-hosted even after multiple attempts". A done line that names a job ends only that job's span.
+LISTENER_DONE_JOB = re.compile(r"JobDispatcher\] (?:Worker finished for job|finish job request for job|"
+                               r"Stop renew job request for job|Unable to renew job request for job) ([0-9A-Fa-f-]+)")
+# LOST_ACK: the listener's own trace of a request it acknowledged as it was stopped. Logged by the gate once per
+# request, so a stop that still loses a job is named in the gate log, not found minutes later as a cancelled job.
+LISTENER_ACK_FAILED = re.compile(r"Best-effort acknowledge failed for request '([^']+)'")
+# JOB_END_SETTLE: a stop at a job's end waits until the listener has logged that job's end (LISTENER_DONE_JOB), since a
+# request handed at the job's completion is acknowledged before that line (ACK_BEFORE_DONE); a listener that logs no
+# end within this many seconds of the first look is stopped as before.
+GATE_JOB_END_SETTLE_S = float(os.environ.get("GLAEDA_RUNNER_GATE_JOB_END_SETTLE_S") or 10.0)
 
 
 def runner_worker(runner_dir: Path, command: str, program: str = "Worker") -> bool:
@@ -12333,8 +12412,38 @@ def listener_request_at(runner_dir: Path) -> tuple[str | None, float | None]:
                             tzinfo=datetime.timezone.utc).timestamp()
             request = taken.group(1) or taken.group(2)
         elif request is not None and any(done in line for done in LISTENER_DONE):
+            named = LISTENER_DONE_JOB.search(line)
+            if named is not None and named.group(1) != request:
+                continue  # ACK_BEFORE_DONE: the last job's end, logged after the next request's acknowledge
             request, at = None, None
     return request, at
+
+
+def listener_job_ended(runner_dir: Path, request: str) -> bool:
+    """JOB_END_SETTLE: the listener's trace has logged the end of REQUEST's job (a done line naming it, or the
+    listener's own exit). An unreadable or missing diag is True: nothing is left to wait for."""
+    try:
+        text = runner_diag_tail(runner_dir)
+    except OSError:
+        return True
+    if text is None:
+        return True
+    for line in text.splitlines():
+        if "Runner execution has finished" in line:
+            return True
+        named = LISTENER_DONE_JOB.search(line)
+        if named is not None and named.group(1) == request:
+            return True
+    return False
+
+
+def listener_lost_acks(runner_dir: Path) -> list[str]:
+    """LOST_ACK: the requests the newest listener trace acknowledged and then failed to (it was stopped)."""
+    try:
+        text = runner_diag_tail(runner_dir)
+    except OSError:
+        return []
+    return LISTENER_ACK_FAILED.findall(text or "")
 
 
 # POST_JOB_POLL: a listener's job status events (BrokerMessageListener). Busy while its job runs; Online once the job
@@ -12550,6 +12659,8 @@ class Gate:
         self.waiter_seen = waiter_seen_stamp(state_dir)  # the last job-started waiter refusal this gate acted on
         self.worker_noted = False
         self.defer_noted = False  # stop() said once that it kept a listener taking a job
+        self.settle_since: float | None = None  # JOB_END_SETTLE: first look at a job end not yet in the trace
+        self.lost_noted: set[str] = set()  # LOST_ACK requests already logged
         # stuck_acquire(): a request the listener acknowledged and never ran (GATE_ACQUIRE_STUCK_S) is given up, so
         # busy() and stop() no longer keep the listener for it; first_taken is when this gate first saw the request
         # without a Worker (time.monotonic), the bound when its _diag line has no stamp
@@ -12642,7 +12753,7 @@ class Gate:
         # holds and since when (monotonic)
         self.mem_cap: MemoryCap | None = gate_memory_cap(None, "", 0.0)
         self.mem_at = -GATE_CPU_EVERY_S
-        self.mem_reading: tuple[int | None, int | None] = (None, None)
+        self.mem_reading: tuple[int | None, int | None, tuple[int, int] | None] = (None, None, None)
         self.mem_why: str | None = None
         self.mem_since: float | None = None
         self.mem_waived = False  # a hold ran past maxWaitMin; ignored until a new job fits again
@@ -13112,7 +13223,8 @@ class Gate:
         if now - self.mem_at >= GATE_CPU_EVERY_S:
             fresh = now - self.memory_at < GATE_CPU_EVERY_S  # saturated() just read the level
             level = self.memory_pressure if fresh else memory_pressure_level()
-            self.mem_reading, self.mem_at = (reclaimable_mib(), level), now
+            swap = swap_usage() if self.mem_cap.swap_pct > 0 else None
+            self.mem_reading, self.mem_at = (reclaimable_mib(), level, swap), now
             if self.mem_reading[0] is None and sys.platform == "darwin" and not self.mem_unread_noted:
                 gate_log("the memory cap cannot read reclaimable memory (sysctl); only memory pressure applies")
                 self.mem_unread_noted = True
@@ -14573,8 +14685,18 @@ class Gate:
                     frozen.append(pid)
             if listeners:
                 request, worker = self.taking(), self.worker()
+                if request is not None and request == finished and not worker and not self.terminating \
+                        and not listener_job_ended(self.runner_dir, request):
+                    # JOB_END_SETTLE: the listener has not logged this job's end, and a request handed at the job's
+                    # completion is acknowledged before that line (ACK_BEFORE_DONE): look again once it has
+                    now = time.monotonic()
+                    self.settle_since = self.settle_since if self.settle_since is not None else now
+                    if now - self.settle_since < GATE_JOB_END_SETTLE_S:
+                        self.streak = 0
+                        return False
                 if request is not None and request in (finished, self.lost_request) and not worker:
                     request = None
+                self.settle_since = None
                 if (worker and not self.terminating) or (request is not None and not worker):
                     if not self.defer_noted:
                         gate_log(f"not stopping the listener ({why}): it is taking job request {request}"
@@ -14713,6 +14835,12 @@ class Gate:
                 if self.stop_deadline is None or self.terminating:
                     return code  # the runner exited on its own: launchd's KeepAlive decides, as before
                 self.stop_deadline, self.stopped_one = None, True
+                for lost in listener_lost_acks(self.runner_dir):
+                    if lost not in self.lost_noted:
+                        self.lost_noted.add(lost)
+                        gate_log(f"LOST_ACK: the stop ({self.held}) cancelled job request {lost} as the listener "
+                                 "acknowledged it; GitHub offers it again, and fails it 'not acquired' if every "
+                                 "attempt meets a stop")
                 gate_log(f"holding the listener off: {self.held}")
                 return None
             self.registration_ok()
