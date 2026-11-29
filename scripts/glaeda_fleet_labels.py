@@ -33,6 +33,12 @@ RUNNER_CLASSES = ("xl", "std", "light")
 MEMBER_CLASSES = RUNNER_CLASSES + ("dev", "borrowed")
 AVAILABILITY = ("dedicated", "opportunistic")
 RUNNER_ROLE = "ci-runner"
+# TRY_HOST: a host agents try live builds on (cmux app try, GUI checks, computer use, Cloud starts) never runs a GitHub
+# runner, whatever else its roles say: CI jobs on it would move every measurement and GUI check made there. Leo,
+# 2026-11-29: "WE EITHER DEFER 16 TO CI OR WE PICK ONE OF THE NEW M5 PROS FROM 25-34 ANY TO USE AS A DE FACTO REMOTE
+# MACHINE THAT WE HAVE ACCESS TO AND YOU GUYS JUST TRY STUFF ON OR WE HAVE BOTH". glaeda-cmux-runner-fleet retires
+# every pool instance a try host still has (TRY_HOST_RETIRE).
+TRY_HOST_ROLE = "try-host"
 VERSION_RE = r"[0-9][0-9.]*"
 # Runners per member and the weighted capacity units they share (glaeda-cmux-runner-hook): units are cores, so
 # capacityUnits is the member's core count and a job costs the cores it is estimated to use (a compile 5, an
@@ -545,6 +551,8 @@ def member_labels(manifest: Any, member: str, xcode_ok: Callable[[dict[str, Any]
         return None, f"{member} is class {klass}, which never runs a GitHub runner on the host"
     if availability not in AVAILABILITY:
         return None, f"{member} availability {availability!r} is not one of {', '.join(AVAILABILITY)}"
+    if TRY_HOST_ROLE in roles:
+        return None, f"{member} is a {TRY_HOST_ROLE} (agents try live builds there), which never runs a GitHub runner"
     if RUNNER_ROLE not in roles:
         return None, f"{member} roles do not include {RUNNER_ROLE}"
     hardware = host.get("hardware")

@@ -141,6 +141,7 @@ import math
 import os
 import platform
 import plistlib
+import pwd
 import re
 import select
 import shlex
@@ -276,7 +277,7 @@ def disk_low_turn(capacity_dir: Path, worker: int, lock_wait_s: float | None = N
     try:
         capacity_dir.mkdir(parents=True, exist_ok=True)
         share_fleet_path(capacity_dir)
-        lock = os.open(capacity_dir / f"{DISK_LOW}.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        lock = open_ledger(capacity_dir / f"{DISK_LOW}.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     except OSError as error:
         return f"cannot open the disk ledger ({type(error).__name__})"
     try:
@@ -414,6 +415,204 @@ def share_fleet_fd(fd: int, path: Path | str) -> bool:
         return True
     except OSError:
         return False
+
+
+# LEDGER_SELF_HEAL (manaflow-ai/cmuxterm-hq#16180): a second account can create one
+# capacity file before the runner does.  Waiting cannot repair EACCES/EPERM, but the
+# runner can safely replace a regular file when its directory is ours.  The old inode
+# is kept as a hard link so an operator can inspect it; the named path is replaced by
+# one atomic rename and is never absent.  This is deliberately a narrow helper: it
+# never follows links, changes a directory, or guesses that another account's tool is
+# idle.
+LEDGER_SELF_HEAL_MARK = "(LEDGER_SELF_HEAL)"
+LEDGER_SELF_HEAL_GUARD = ".glaeda-ledger-self-heal.lock"
+LEDGER_SELF_HEAL_ERRNOS = frozenset({errno.EACCES, errno.EPERM})
+LEDGER_SELF_HEAL_TOOLS = ("glaeda", "with-host-lock", "runner-hook")
+
+
+def _ledger_path(path: Path | str) -> tuple[Path, Path] | None:
+    """Return (path, parent) only for a non-symlink path below FLEET_DIR."""
+    candidate = Path(path)
+    try:
+        # Check the spelling before resolving it: realpath() would otherwise hide a
+        # symlinked parent and let a path escape the runner-owned fleet tree.
+        if candidate.is_symlink() or candidate.parent.is_symlink():
+            return None
+        fleet = Path(os.path.realpath(FLEET_DIR))
+        parent = Path(os.path.realpath(candidate.parent))
+        if parent != fleet and fleet not in parent.parents:
+            return None
+        if not parent.is_dir():
+            return None
+        return candidate, parent
+    except OSError:
+        return None
+
+
+def _ledger_owner(st: os.stat_result) -> str:
+    try:
+        return pwd.getpwuid(st.st_uid).pw_name
+    except (KeyError, OSError):
+        return f"uid{st.st_uid}"
+
+
+def _ledger_other_tool() -> str | None:
+    """Return a reason when ps cannot be trusted or another account has a fleet tool running."""
+    try:
+        table = subprocess.run([PS, "-Aww", "-o", "pid=,uid=,command="], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return "ps could not be read"
+    if table.returncode != 0 or not table.stdout.strip():
+        return "ps could not be read"
+    uid = os.getuid()
+    for line in table.stdout.splitlines():
+        fields = line.strip().split(None, 2)
+        if len(fields) < 3:
+            continue
+        try:
+            pid, owner = int(fields[0]), int(fields[1])
+        except ValueError:
+            continue
+        if pid == os.getpid() or owner == uid:
+            continue
+        command = fields[2]
+        if any(tool in command for tool in LEDGER_SELF_HEAL_TOOLS):
+            return f"another account's fleet tool is running (pid {pid})"
+    return None
+
+
+def _ledger_acl(path: Path) -> tuple[bool, list[str]]:
+    """Read explicit macOS ACL entries; Linux has no ls -le ACL stream to preserve."""
+    if sys.platform != "darwin":
+        return True, []
+    try:
+        listing = subprocess.run(["/bin/ls", "-led", os.fspath(path)], stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False, []
+    lines = listing.stdout.splitlines()
+    if listing.returncode != 0 or not lines:
+        return False, []
+    if "+" not in lines[0].split(None, 1)[0]:
+        return True, []
+    entries = [line.split(": ", 1)[1] for line in lines[1:] if ": " in line]
+    return (bool(entries), entries)
+
+
+def heal_ledger_file(path: Path | str, error: OSError | None = None) -> bool:
+    """Swap one runner-owned replacement for an inaccessible foreign ledger file.
+
+    True means the named path was replaced and the caller may retry once. False means
+    the refusal is intentional (or another runner already healed it).
+    """
+    candidate = _ledger_path(path)
+    if error is not None and error.errno not in LEDGER_SELF_HEAL_ERRNOS:
+        return False
+    if candidate is None:
+        return False
+    target, parent = candidate
+    reason = _ledger_other_tool()
+    if reason:
+        print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: {reason}", file=sys.stderr)
+        return False
+    try:
+        guard = os.open(parent / LEDGER_SELF_HEAL_GUARD, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: cannot lock directory ({type(exc).__name__})",
+              file=sys.stderr)
+        return False
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        try:
+            st = os.lstat(target)
+            parent_st = os.stat(parent, follow_symlinks=False)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid == os.getuid():
+            return False  # another runner healed it, or the path is not safe to replace
+        if parent_st.st_uid != os.getuid() or not stat.S_ISDIR(parent_st.st_mode):
+            print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: runner does not own its directory",
+                  file=sys.stderr)
+            return False
+        acl_ok, acl_entries = _ledger_acl(target)
+        if not acl_ok:
+            print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: ACL could not be read",
+                  file=sys.stderr)
+            return False
+        aside_base = parent / f"{target.name}.{_ledger_owner(st)}-owned.{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}"
+        aside = aside_base
+        for suffix in range(100):
+            if not aside.exists():
+                break
+            aside = parent / f"{aside_base.name}.{suffix + 1}"
+        else:
+            return False
+        try:
+            os.link(target, aside, follow_symlinks=False)
+        except OSError as exc:
+            print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: cannot keep aside ({type(exc).__name__})",
+                  file=sys.stderr)
+            return False
+        temporary: Path | None = None
+        try:
+            fd, name = tempfile.mkstemp(prefix=f".{target.name}.self-heal-", dir=os.fspath(parent))
+            temporary = Path(name)
+            # Lock files normally have no payload; preserve bytes when the caller can read them.
+            try:
+                with open(target, "rb") as source, os.fdopen(fd, "wb") as dest:
+                    shutil.copyfileobj(source, dest)
+            except OSError:
+                os.close(fd)
+            os.chmod(temporary, stat.S_IMODE(st.st_mode), follow_symlinks=False)
+            try:
+                os.chown(temporary, os.getuid(), st.st_gid, follow_symlinks=False)
+            except OSError:
+                # A shared group is part of the protocol; do not silently drop it.
+                raise
+            for entry in acl_entries:
+                applied = subprocess.run(["/bin/chmod", "+a", entry, os.fspath(temporary)],
+                                         stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                         timeout=3, check=False)
+                if applied.returncode != 0:
+                    raise OSError(errno.EPERM, "cannot copy ACL")
+            # Review follow-up on #2633 (F1): the check above ran before this guard was taken, so a fleet tool of
+            # another account started since (during the guard wait, the link or the copy) would have the inode it
+            # locks swapped out from under it. Read ps again under the guard, right before the one atomic step.
+            reason = _ledger_other_tool()
+            if reason:
+                temporary.unlink()
+                temporary = None
+                with contextlib.suppress(OSError):
+                    aside.unlink()
+                print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: {reason} (under the guard)",
+                      file=sys.stderr)
+                return False
+            os.replace(temporary, target)
+            temporary = None
+        except OSError as exc:
+            if temporary is not None:
+                with contextlib.suppress(OSError):
+                    temporary.unlink()
+            print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: {type(exc).__name__}", file=sys.stderr)
+            return False
+        print(f"{PREFIX}: healed the ledger file {target} {LEDGER_SELF_HEAL_MARK}: it was {_ledger_owner(st)}'s, not this runner's, so it is now {aside}",
+              flush=True)
+        return True
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(guard, fcntl.LOCK_UN)
+        os.close(guard)
+
+
+def open_ledger(path: Path | str, flags: int, mode: int = 0o644) -> int:
+    """Open a ledger path, healing one safe foreign-owner EACCES/EPERM case and retrying once."""
+    try:
+        return os.open(path, flags, mode)
+    except OSError as error:
+        if error.errno not in LEDGER_SELF_HEAL_ERRNOS or not heal_ledger_file(path, error):
+            raise
+        return os.open(path, flags, mode)
 
 
 RESERVATION = f"{FLEET_DIR}/reservation.json"
@@ -7790,6 +7989,15 @@ def holder_file(state_dir: Path, runner: str | None = None) -> Path:
 # main fill, which the next quiet tick redoes from the compile cache (cmux#14792 follow-up). The marker is
 # only a hint: the pid must be alive for the gate, and must hold or wait on the lock (lsof) to be signalled.
 YIELD_SUFFIX = ".yield"
+# SIGNING_PREEMPTS_THE_SLOT (Leo, 2026-11-25: "but we have cmux15, maybe 7, maybe some bit of either ultra1 or 2 which
+# can serve them"; SIGNS_FIRST, Leo 2026-11-05 "A."): the writer's slot (YIELD_TO_FLEET_BUILD) yields to no seed job,
+# by design, but it held cmux15's trusted signing listener off with it: the slot registers as a host.lock waiter, then
+# holds the lock without <host lock>.yield for up to its SLOT_MAX_HOLD, and the gate stopped the signing listener for
+# both (cmux15 2026-11-29 02:57:40-03:17:22Z, "a fleet build holds the host lock"), so NOW read
+# glaeda-trusted-next-signing at 1 of 2 online. The slot now also writes its pid to <host lock>.yield-signing for its
+# whole wait and build: a --trusted-next-signing gate keeps listening through it (its waiter and its hold), and a job
+# on that runner preempts it like a yielding build. Every other runner reads the slot as before.
+SIGNING_YIELD_SUFFIX = ".yield-signing"
 PREEMPTED_SUFFIX = ".preempted"
 PREEMPT_WAIT_S = 90.0
 # Under the admission lock the wait must end well before another admission gives up (ADMISSION_WAIT_S). A fill
@@ -7797,9 +8005,10 @@ PREEMPT_WAIT_S = 90.0
 PREEMPT_ADMISSION_WAIT_S = ADMISSION_WAIT_S / 2
 
 
-def yielding_pid(host_lock: str) -> int | None:
-    """The live pid <host_lock>.yield names, or None. Bounded and untrusted: a regular file of a few bytes."""
-    path = host_lock + YIELD_SUFFIX
+def yielding_pid(host_lock: str, suffix: str = YIELD_SUFFIX) -> int | None:
+    """The live pid <host_lock>.yield (or SUFFIX) names, or None. Bounded and untrusted: a regular file of a few
+    bytes."""
+    path = host_lock + suffix
     try:
         info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode) or info.st_size > 32:
@@ -7816,11 +8025,11 @@ def yielding_pid(host_lock: str) -> int | None:
     return pid
 
 
-def yielding_family(host_lock: str) -> set[int]:
+def yielding_family(host_lock: str, suffix: str = YIELD_SUFFIX) -> set[int]:
     """The yielding build (yielding_pid) and its descendants and their process groups: the fill passes the lock
     fd to its recipe (a new session), so the recipe, xcodebuild and the compilers all have the lock open too.
     Empty without a live marker; just the pid when ps cannot tell."""
-    pid = yielding_pid(host_lock)
+    pid = yielding_pid(host_lock, suffix)
     if pid is None:
         return set()
     try:
@@ -7838,15 +8047,15 @@ def yielding_family(host_lock: str) -> set[int]:
         family = grown
 
 
-def preemptible_pid(host_lock: str, ours: set[int]) -> int | None:
+def preemptible_pid(host_lock: str, ours: set[int], suffix: str = YIELD_SUFFIX) -> int | None:
     """The yielding build (yielding_pid) when it and its own processes (yielding_family) are the only fleet
     processes with host_lock open (lsof), else None. A stale or planted marker never names a process with the
     lock open, and a fill that only waits behind another fleet build (the worker holding the lock) is not what
     keeps the host: neither yields it."""
-    family = yielding_family(host_lock)
+    family = yielding_family(host_lock, suffix)
     if not family:
         return None
-    pid = yielding_pid(host_lock)
+    pid = yielding_pid(host_lock, suffix)
     others = set(lock_open_pids(host_lock, ours))
     return pid if pid in others and others <= family else None
 
@@ -7856,22 +8065,26 @@ def preemptible_pid(host_lock: str, ours: set[int]) -> int | None:
 _gate_yield_verdict: dict[tuple[str, int], tuple[float, bool]] = {}
 
 
-def gate_yields(host_lock: str, ours: set[int]) -> bool:
-    pid = yielding_pid(host_lock)
+def gate_yields(host_lock: str, ours: set[int], suffix: str = YIELD_SUFFIX) -> bool:
+    pid = yielding_pid(host_lock, suffix)
     if pid is None:
         return False
-    key, at = (host_lock, pid), time.monotonic()
+    key, at = (host_lock + suffix, pid), time.monotonic()
     seen = _gate_yield_verdict.get(key)
     if seen is None or at - seen[0] >= GATE_WAITER_EVERY_S:
-        _gate_yield_verdict.clear()
-        seen = _gate_yield_verdict[key] = (at, preemptible_pid(host_lock, ours) == pid)
+        for stale in [k for k in _gate_yield_verdict if k[0] == key[0]]:  # one verdict per marker file
+            del _gate_yield_verdict[stale]
+        seen = _gate_yield_verdict[key] = (at, preemptible_pid(host_lock, ours, suffix) == pid)
     return seen[1]
 
 
-def preempt_yielding(host_lock: str, job: str, ours: set[int]) -> str | None:
+def preempt_yielding(host_lock: str, job: str, ours: set[int], signing: bool = False) -> str | None:
     """Stop the yielding fleet build holding host_lock (preemptible_pid) so this job can have the host; a note
-    for the log, or None when nothing yields. The note names the pid, so the fill honors only its own."""
+    for the log, or None when nothing yields. The note names the pid, so the fill honors only its own. SIGNING: a
+    job on the trusted signing runner, which a slot that yields to signing (SIGNING_PREEMPTS_THE_SLOT) gives way to."""
     pid = preemptible_pid(host_lock, ours)
+    if pid is None and signing:
+        pid = preemptible_pid(host_lock, ours, SIGNING_YIELD_SUFFIX)
     if pid is None:
         return None
     incoming = f"{host_lock}{PREEMPTED_SUFFIX}.{os.getpid()}"
@@ -7916,7 +8129,7 @@ def take_host_lock(path: str, watch_pid: int | JobOwner, state_dir: Path) -> tup
     if not os.path.exists(path):
         return True, "no fleet host lock on this machine"
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)  # flock needs no write access
+        fd = open_ledger(path, os.O_RDONLY | os.O_NOFOLLOW)  # flock needs no write access
     except OSError as error:
         return False, f"cannot open the fleet host lock ({type(error).__name__})"
     try:
@@ -7943,7 +8156,7 @@ def take_host_lock(path: str, watch_pid: int | JobOwner, state_dir: Path) -> tup
 
 def lock_file(path: Path, mode: int) -> int | None:
     """An fd holding flock `mode` (with LOCK_NB) on path, created if missing, or None when it is taken."""
-    fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    fd = open_ledger(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     try:
         fcntl.flock(fd, mode | fcntl.LOCK_NB)
     except OSError:
@@ -8407,7 +8620,7 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
     try:
         capacity_dir.mkdir(parents=True, exist_ok=True)
         share_fleet_path(capacity_dir)
-        admission = os.open(capacity_dir / "admission.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        admission = open_ledger(capacity_dir / "admission.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     except OSError as error:
         return False, f"cannot open the capacity ledger ({type(error).__name__})"
     fds: list[int] = []
@@ -8451,7 +8664,7 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
         # its step often needs this very mini (cmuxterm-hq#13078).
         if klass != GATEWAY_CLASS and os.path.isdir(os.path.dirname(host_lock)):
             # created if missing, so a worker that starts later still has to wait for this job
-            fd = os.open(host_lock, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o660)
+            fd = open_ledger(host_lock, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o660)
             share_fleet_fd(fd, host_lock)  # SHARED_FLEET: the other account's job-completed opens it O_RDWR
             for attempt in range(6):  # a fleet probe takes it exclusively for microseconds; a build keeps it
                 try:
@@ -8459,7 +8672,8 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
                     break
                 except OSError:
                     if attempt == 5:
-                        preempted = preempt_yielding(host_lock, job or "a job", holder_pids(state_dir))
+                        preempted = preempt_yielding(host_lock, job or "a job", holder_pids(state_dir),
+                                                     signing=signs_first)  # SIGNING_PREEMPTS_THE_SLOT
                         if preempted is None or not wait_host_shared(fd, PREEMPT_ADMISSION_WAIT_S):
                             os.close(fd)
                             return False, ("capacity: a fleet build holds the host lock"
@@ -8908,7 +9122,7 @@ def step_fits(capacity_dir: Path, total: int, compile_slots: int, roots: int, ho
             or host_waiters(host_lock, state_dir):
         return []
     try:
-        admission: int | None = os.open(capacity_dir / "admission.lock", os.O_RDONLY | os.O_NOFOLLOW)
+        admission: int | None = open_ledger(capacity_dir / "admission.lock", os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
         admission = None  # no admission has run on this mini yet, so nothing is taken
     try:
@@ -10086,7 +10300,7 @@ def mini_full(capacity_dir: Path | None, total: int, scope: RunnerScope | None =
     if capacity_dir is None or total <= 0:
         return None
     try:
-        admission = os.open(capacity_dir / "admission.lock", os.O_RDONLY | os.O_NOFOLLOW)
+        admission = open_ledger(capacity_dir / "admission.lock", os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
         return None  # no admission has run on this mini yet, so no unit is taken
     try:
@@ -11474,7 +11688,7 @@ def host_held(host_lock: str, reservation: str, now: float, state_dir: Path | No
     if why or not os.path.exists(host_lock):
         return why
     try:
-        fd = os.open(host_lock, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = open_ledger(host_lock, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
         return None  # job-started decides what an unreadable lock means
     try:
@@ -11649,7 +11863,7 @@ def capture_lease_holding(host_lock: str) -> bool:
     if not fresh:
         return False
     try:
-        fd = os.open(host_lock, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = open_ledger(host_lock, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
         return True
     try:
@@ -13006,6 +13220,10 @@ class Gate:
         # SETTLE_DEDICATED: a dedicated runner (cmux15's trusted-main, the only glaeda-trusted-std-xcode-26.6 runner)
         # settles too. 2026-11-28 03:49-03:55Z its idle listener stopped three times for host.lock holds of 6-80 s
         # and each stop cost the 60 s restart, so the census read seed signing at 0 online runners.
+        if why == FLEET_BUILD_HOLDS_HOST and scope.trusted_signing \
+                and gate_yields(self.host_lock, holder_pids(self.state_dir), SIGNING_YIELD_SUFFIX):
+            self.lock_held_since = None
+            return None  # SIGNING_PREEMPTS_THE_SLOT: its job preempts the slot at admission
         if why != FLEET_BUILD_HOLDS_HOST or not (scope.trusted_signing or scope.dedicated):
             self.lock_held_since = None
             return why
@@ -13118,6 +13336,8 @@ class Gate:
         still pass (nightly_pass_left) does not hold the gate; one whose NIGHTLY_WAITER_PASSES are spent, or whose
         pass record cannot be read, does, so a stream of nightly jobs cannot keep the build out."""
         waiting = host_waiters(self.host_lock, self.state_dir)
+        if waiting and runner_scope(self.runner_dir).trusted_signing:
+            waiting -= yielding_family(self.host_lock, SIGNING_YIELD_SUFFIX)  # SIGNING_PREEMPTS_THE_SLOT
         if self.nightly_slot:
             waiting = {pid for pid in waiting if not nightly_pass_left(self.state_dir, pid)}
         drains = waiting & drain_lock_waiters(self.host_lock) if waiting else set()
@@ -14327,7 +14547,7 @@ class Gate:
         assert self.capacity_dir is not None
         need = listen_need(scope, fit)
         try:
-            lock = os.open(self.capacity_dir / LISTEN_LOCK, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+            lock = open_ledger(self.capacity_dir / LISTEN_LOCK, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
         except OSError:
             return mini_full(self.capacity_dir, scope.units, scope, fit)
         try:
@@ -16696,7 +16916,7 @@ def cleanup_leaked_media_apps(ignored_workers: set[int] | None = None, host_lock
         return []  # job-owned cleanup runs as the build user, never as root
     host_lock = host_lock or HOST_LOCK
     try:
-        fd = os.open(host_lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = open_ledger(host_lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return []
     try:

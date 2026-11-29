@@ -18876,6 +18876,20 @@ LAND_FORWARD_QUIET = LAND_DUE_LATE
 # One value, set once: it was set here to 300.0 and again below to 900.0, so 900.0 ruled both uses and this line's
 # 300 was never in force.
 LAND_FORWARD_READ_WAIT = 900.0
+# LAND_FORWARD_LAST_HOLD: a no-verdict fyi sent once the far host's hold lapses names that host's last answer and its
+# age (forward_last_hold), so the requester reads why the row sat. 24 h to 2026-11-29 03:00Z on one lane VM: 28
+# forward_quiet events on 24 PRs (median 1630 s); 17 had a forward_quiet_held on record first (8 checks_running, 2
+# cancelled_rerun, 1 red_not_excused with the merge train boarded). manaflow-ai/cmux#66085: the far host held it
+# red_not_excused at 2225 s on a red its base also had, then stopped answering, and the fyi at 3605 s said only "no
+# verdict has come back". Detector: test-glaeda-gh.py
+# test_a_no_verdict_fyi_after_a_lapsed_hold_names_the_far_hosts_last_answer.
+# LAND_FORWARD_BOUND_ANSWERED: the far host still answering past a forwarded row's bound is no silence. On the three
+# longest forward_quiet rows above every ask got a held answer up to the notice (manaflow-ai/cmux#66085: answered
+# red_not_excused 600 s before it), and each notice fired at the 1 h judgment bound (3604-3605 s), where forward_over
+# ended the hold: "no verdict has come back", then forward_settle's take-back fyi "holds it open (waiting) with no
+# verdict". Now a fresh hold past the bound sends no quiet notice (forward_hold_fresh), and the take-back's fyi names
+# the far host's last answer (land_far_hold_words). Detector: test-glaeda-gh.py
+# test_a_judgment_bound_take_back_tells_once_with_the_far_hosts_answer.
 LAND_FORWARD_READS = 8  # one-off reads a pass asks for these rows at most (a deploy over 73 old forwards: 10 passes)
 # A cached read that never lands was the end of it: forward_quiet read=False told=False, and the row sat until the
 # give-up. 2026-11-27, two lands: manaflow-ai/cmux#60557 (53 min) and one in a private repo (~45 min) ended
@@ -18980,6 +18994,47 @@ LAND_SIGTERM_RED = ": the test process crashed (signal 15)"  # right after the u
 # (head, run); an infra red again on that rerun stops own_red as before.
 LAND_INFRA_RED = " is infra, not a verdict"  # right after the unexcused job's quoted name
 LAND_UNRELATED_KEEP = 20  # (head, run) reruns an entry remembers
+# land_unexcused: each check a red_not_excused or own_red refusal names, with why the base excuse did not match it, on
+# the land-judged log event. 2026-11-29: 350 red_not_excused land-judged events in 24 h on one lane VM carried no check
+# name, and the 7 stop notices that named one cut the judge's words short ("failure at base f663ad167bd4 (run 46045..."),
+# so the share of holds on a red the base also has could not be counted. The kinds, first match wins, from
+# base_red_excuse.py's Refused words ("other" keeps the words for a later kind):
+LAND_UNEXCUSED_KINDS = (
+    ("infra", re.compile(r"^is infra, not a verdict|^: the test process crashed \(signal 15\)")),
+    ("setup_refused", re.compile(r"was refused at setup")),
+    ("unmapped_step", re.compile(r"does not map one to one|names no failing test|more failed tests than it names"
+                                 r"|no verdict line|names no step that reports|no test names")),
+    ("no_base_red", re.compile(r"^is not red on |^:? ?no \S+ run of its work|^is green on |not red on "
+                               r"|: passed in |failure\(s\) not on ")),
+    ("signature_mismatch", re.compile(r"failing test\(s\) pass|fail differently|fails all its failing tests"
+                                      r"|red on \S+ but ")),
+    ("status", re.compile(r"^: (?:a|pool) status ")),
+)
+LAND_UNEXCUSED_ONE = re.compile(r"\bnot excused:? (?:infra, not a verdict: )?'([^'\n]{1,200})'\s?(.*?)"
+                                r"(?=\bnot excused:? |\n|$)")
+LAND_UNEXCUSED_MAX = 8  # checks one event names; the rest are counted in unexcusedMore
+
+
+def land_unexcused(reason: str) -> tuple[list[dict], int]:
+    """Each check `reason` says is not excused, once, in order: {"name", "kind" (LAND_UNEXCUSED_KINDS or "other"),
+    "said" (the judge's words after the name, 160 chars)}, and how many more past LAND_UNEXCUSED_MAX."""
+    found: dict[str, dict] = {}
+    for m in LAND_UNEXCUSED_ONE.finditer(reason or ""):
+        name, said = m.group(1), m.group(2).strip().rstrip(";").strip()
+        if name in found:
+            continue
+        kind = next((k for k, rx in LAND_UNEXCUSED_KINDS if rx.search(said)), "other")
+        found[name] = {"name": name, "kind": kind, "said": said.lstrip(": ")[:160]}
+    rows = list(found.values())
+    return rows[:LAND_UNEXCUSED_MAX], max(0, len(rows) - LAND_UNEXCUSED_MAX)
+
+
+def land_unexcused_fields(answer: dict) -> dict:
+    """The land-judged event's unexcused (and unexcusedMore) fields: only on a refusal that names a check."""
+    if answer.get("ok"):
+        return {}
+    rows, more = land_unexcused(f"{answer.get('reason') or ''}")
+    return {"unexcused": rows, **({"unexcusedMore": more} if more else {})} if rows else {}
 
 
 def land_glob(pattern: str) -> re.Pattern:
@@ -22161,9 +22216,23 @@ class LandQueue:
         """Under the lock. Whether the far host's last answer holds forwarded E open (forwardHeld, one of
         LAND_FORWARD_OPEN) since its newest hand-off, fresh within the ask bound forward_follow trusts, and E is not
         past its own bound (forward_over): that queue's bounds end it and it tells the requester (LAND_FORWARD_QUIET_HELD)."""
+        return self.forward_hold_fresh(e) and not self.forward_over(e)
+
+    def forward_hold_fresh(self, e: dict) -> bool:
+        """Under the lock. Whether the far host answered forwarded E held open (forwardHeld) since its newest hand-off,
+        within the ask bound forward_follow trusts, past E's own bound or not."""
         held = float((e.get("forwardHeld") or {}).get("at") or 0)
-        return held > 0 and held >= self.forwarded_since(e) and not self.forward_over(e) \
+        return held > 0 and held >= self.forwarded_since(e) \
             and self.now - held <= 2 * LAND_FORWARD_ASK_EVERY + LAND_FORWARD_LOOK_EVERY
+
+    def forward_last_hold(self, e: dict, since: float, to: str) -> str:
+        """Under the lock. ", its last answer (N min ago): held at HOST: CODE (...)" when the far host answered forwarded
+        E held open since its newest hand-off and has stopped answering (LAND_FORWARD_LAST_HOLD), else ""."""
+        held = e.get("forwardHeld") if isinstance(e.get("forwardHeld"), dict) else {}
+        at = float(held.get("at") or 0)
+        if not held or at < since:
+            return ""
+        return f", its last answer ({round((self.now - at) / 60)} min ago): {land_far_hold_words(held, to)}"
 
     def forward_pin(self, e: dict) -> str:
         """The head E was handed off at (its pin), lowercased."""
@@ -22360,6 +22429,8 @@ class LandQueue:
                 log({"event": "land-forward-quiet-held", "key": key, "to": to, "waited": round(self.now - since),
                      "held": (e.get("forwardHeld") or {}).get("state")})
             return
+        if not moved and self.forward_hold_fresh(e) and self.forward_over(e):
+            return  # LAND_FORWARD_BOUND_ANSWERED: still answered, past its bound: forward_settle's take-back tells
         seen = f"the PR still reads open at {live[:12]}" if live else "the PR still reads open"
         nxt = f"glaeda-gh land {e['repo']}#{e['number']}" + (f" --sha {live}" if SHA40.fullmatch(live) else "")
         e["forwardQuiet"] = {"since": since, "at": self.now, "to": to, "head": head, "read": bool(read),
@@ -22380,7 +22451,8 @@ class LandQueue:
                     f"come back: {why}: {nxt}")
         else:
             text = (f"glaeda land: {self.url(e)} was handed to {to} {mins} min ago"
-                    + (f" at {head[:12]}" if head else "") + f" and no verdict has come back ({seen}); "
+                    + (f" at {head[:12]}" if head else "") + f" and no verdict has come back ({seen})"
+                    + self.forward_last_hold(e, since, to) + "; "
                     f"`glaeda-gh land status` on {to} says where it is, or queue it again: {nxt}")
         self.notify(e, e.get("requester") or "", text,
                     cls=LAND_FORWARD_FYI_CLASS)  # an inbox fyi, never a blocker (notice-flood.md rule 1)
@@ -23173,6 +23245,9 @@ class LandQueue:
         bound_s = self.forward_bound_s(e)  # before handedOff is dropped below
         held_s = round(self.now - float(b.get("at") or self.now))
         far = str(b.get("far") or (e.get("forwardHeld") or {}).get("state") or "no answer")
+        last = dict(e.get("forwardHeld") or {}) if isinstance(e.get("forwardHeld"), dict) else {}
+        said = land_far_hold_words(last, host) if last.get("code") or last.get("mergeable") \
+            else f"{host} still holds it open ({far}) with no verdict"  # LAND_FORWARD_BOUND_ANSWERED
         n = int((e.get("forwardRelanded") or {}).get("n") or 0) + 1
         # the row's gen in the id: a re-land after a repair that cleared forwardRelanded (n back to 1) is a new request,
         # never the id an earlier re-land used. cosmic-gray, 2026-11-25 08:15Z: 20 reopened rows re-landed under their
@@ -23205,8 +23280,8 @@ class LandQueue:
              "executor": executor, **({"bound": True, "far": far, "held": held_s} if bound else {})})
         if bound:
             self.notify(e, e.get("requester") or "",
-                        f"glaeda land: {self.url(e)} was handed to {host} {held_s / 3600:.1f} h ago and {host} still "
-                        f"holds it open ({far}) with no verdict, past the {bound_s / 3600:.0f} h bound "
+                        f"glaeda land: {self.url(e)} was handed to {host} {held_s / 3600:.1f} h ago and {said}, "
+                        f"past the {bound_s / 3600:.0f} h bound "
                         f"of a forwarded land: taken back and landed again, pinned at {head[:12]}. `glaeda-gh land "
                         f"status {key_name(e['key'])}` follows it; if it again gets no verdict within "
                         f"{LAND_FORWARD_GIVE_UP / 3600:.0f} h it stops forward_no_outcome",
@@ -27077,7 +27152,8 @@ class LandQueue:
                          due=True if unmoved and why in LAND_JUDGE_DUE else None, train=train)
             log({"event": "land-judged", "key": e["key"], "took_s": took, "head": head[:12],
                  "code": str(answer.get("code") or ("ok" if answer.get("ok") else "")), "step": act.get("kind"),
-                 "why": why or None, "from": judging.get("from") or None, **({"train": train} if train else {})})
+                 "why": why or None, "from": judging.get("from") or None, **({"train": train} if train else {}),
+                 **land_unexcused_fields(answer)})
             self.note_feed_verdict(e, answer, act, head, judging.get("at"))
             self.note_judge_update(e, answer, head)
             reason = str(answer.get("reason") or "")

@@ -8681,6 +8681,61 @@ def fake_clt(base: Path, sdk: str = "27.0") -> Path:
     return path
 
 
+class LedgerSelfHealTest(unittest.TestCase):
+    """The runner may repair only a foreign regular ledger file in its own directory."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="ledger-self-heal-"))
+        self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))
+        self.capacity = self.root / "capacity"
+        self.capacity.mkdir()
+        self.target = self.capacity / "host.lock"
+        self.target.write_bytes(b"old ledger\n")
+        self.target.chmod(0o640)
+        self.fleet = hook.FLEET_DIR
+        hook.FLEET_DIR = os.fspath(self.root)
+        self.addCleanup(setattr, hook, "FLEET_DIR", self.fleet)
+
+    def test_swap_keeps_mode_group_and_old_inode_aside(self) -> None:
+        real_lstat = os.lstat
+        original = real_lstat(self.target)
+        foreign = mock.Mock(st_mode=stat.S_IFREG | 0o640, st_uid=4242, st_gid=original.st_gid)
+        with mock.patch.object(hook, "_ledger_path", return_value=(self.target, self.capacity)), \
+                mock.patch.object(hook, "_ledger_other_tool", return_value=None), \
+                mock.patch.object(hook.os, "lstat", side_effect=[foreign, real_lstat(self.target)]):
+            self.assertTrue(hook.heal_ledger_file(self.target, PermissionError(errno.EACCES, "denied")))
+        self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), 0o640)
+        self.assertEqual(self.target.read_bytes(), b"old ledger\n")
+        aside = list(self.capacity.glob("host.lock.uid4242-owned.*"))
+        self.assertEqual(len(aside), 1)
+        self.assertEqual(aside[0].read_bytes(), b"old ledger\n")
+        self.assertFalse(hook.heal_ledger_file(self.target, PermissionError(errno.EACCES, "denied")),
+                         "a second runner sees the runner-owned replacement")
+
+    def test_symlinks_and_other_account_tools_are_never_healed(self) -> None:
+        link = self.capacity / "link.lock"
+        link.symlink_to(self.target)
+        self.assertFalse(hook.heal_ledger_file(link, PermissionError(errno.EACCES, "denied")))
+        with mock.patch.object(hook, "_ledger_other_tool", return_value="another account's fleet tool is running"):
+            self.assertFalse(hook.heal_ledger_file(self.target, PermissionError(errno.EACCES, "denied")))
+        self.assertEqual(link.readlink(), self.target)
+
+    def test_an_other_account_tool_started_before_the_swap_is_seen_under_the_guard(self) -> None:
+        # Review follow-up on #2633 (F1): ps is read again under the directory guard, right before os.replace.
+        real_lstat = os.lstat
+        original = real_lstat(self.target)
+        foreign = mock.Mock(st_mode=stat.S_IFREG | 0o640, st_uid=4242, st_gid=original.st_gid)
+        checks = mock.Mock(side_effect=[None, "another account's fleet tool is running (pid 7)"])
+        with mock.patch.object(hook, "_ledger_path", return_value=(self.target, self.capacity)), \
+                mock.patch.object(hook, "_ledger_other_tool", checks), \
+                mock.patch.object(hook.os, "lstat", side_effect=[foreign]):
+            self.assertFalse(hook.heal_ledger_file(self.target, PermissionError(errno.EACCES, "denied")))
+        self.assertEqual(checks.call_count, 2)
+        self.assertEqual(real_lstat(self.target).st_ino, original.st_ino, "the locked inode stays in place")
+        self.assertEqual(sorted(p.name for p in self.capacity.iterdir() if p.name != hook.LEDGER_SELF_HEAL_GUARD),
+                         ["host.lock"], "no aside link or temporary is left")
+
+
 class MirrorBorrowTest(unittest.TestCase):
     """A cmux runner checkout borrows the mini's git mirror at job-completed and drops its local copies; at
     job-started a borrower whose mirror is gone or was rebuilt loses its .git, so checkout clones it whole."""
@@ -16240,6 +16295,80 @@ class GateTest(unittest.TestCase):
             clock[0] = 1000.0 + hook.SIGNER_LOCK_SETTLE_S
             self.assertEqual(gate.host_claim(), held, "a hold that lasts does stop it")
         fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def test_the_signing_listener_stays_up_through_a_catch_up_slot_that_yields_to_signing(self) -> None:
+        """SIGNING_PREEMPTS_THE_SLOT, replaying cmux15's gate log of 2026-11-29: "02:57:40Z stopping the idle
+        listener: a fleet build holds the host lock", again 03:06:48Z, then "03:17:22Z the host is free", while the
+        catch-up fill's slot (hq#16890) held host.lock with no .yield for its SLOT_MAX_HOLD and NOW read
+        "glaeda-trusted-next-signing 1 of 2". A slot that writes .yield-signing leaves the signer listening past
+        SIGNER_LOCK_SETTLE_S (its job preempts the slot); an ordinary runner still stops, and with no marker, or a
+        stale one, the signer stands down as before."""
+        script = self.runner / hook.RUNNER_HOOK_SCRIPT
+        script.parent.mkdir(parents=True, exist_ok=True)
+        base = "#!/bin/bash\nexec /usr/bin/python3 /hook job-started --allowed-repo manaflow-ai/cmux --capacity-units 30"
+        capacity = self.units(0)
+        held = "a fleet build holds the host lock"
+        self.addCleanup(hook._gate_yield_verdict.clear)
+        self.hold(fcntl.LOCK_EX)  # this process is the slot: it holds the lock and names itself in the marker
+        marker = self.tmp / ("host.lock" + hook.SIGNING_YIELD_SUFFIX)
+        marker.write_text(f"{os.getpid()}\n")
+        script.write_text(base + " --instance 0\n")
+        self.assertEqual(self.full_gate(capacity).host_claim(), held, "an ordinary runner stops at once")
+        self.assertEqual(self.held(), held, ".yield-signing is not .yield: seed jobs still wait")
+        script.write_text(base + " --instance 0 --trusted-next-signing\n")
+        gate = self.full_gate(capacity)
+        clock = [1000.0]
+        with mock.patch.object(hook.time, "monotonic", side_effect=lambda: clock[0]):
+            for step in (0.0, hook.SIGNER_LOCK_SETTLE_S, 600.0, 1200.0):  # the whole 20-min slot
+                clock[0] = 1000.0 + step
+                self.assertIsNone(gate.host_claim(), f"{step} s into the slot")
+            marker.write_text("999999\n")  # a stale marker: no such process
+            hook._gate_yield_verdict.clear()
+            for step in (0.0, 5.0, 10.0, 15.0, hook.SIGNER_LOCK_SETTLE_S - 1):  # polled every few s
+                clock[0] = 3000.0 + step
+                self.assertIsNone(gate.host_claim(), "the settle clock starts again")
+            clock[0] = 3000.0 + hook.SIGNER_LOCK_SETTLE_S
+            self.assertEqual(gate.host_claim(), held, "before: the slot keeps the signer off")
+
+    def test_the_signing_gate_does_not_yield_to_a_slot_that_yields_to_signing(self) -> None:
+        """The slot registers in host.lock.waiters; the signing gate leaves it out of blocking_waiters, as its job
+        preempts it. Every other gate still yields to it."""
+        script = self.runner / hook.RUNNER_HOOK_SCRIPT
+        script.parent.mkdir(parents=True, exist_ok=True)
+        base = "#!/bin/bash\nexec /usr/bin/python3 /hook job-started --allowed-repo manaflow-ai/cmux --capacity-units 30"
+        capacity = self.units(0)
+        with mock.patch.object(hook, "host_waiters", return_value={4242}), \
+                mock.patch.object(hook, "yielding_family",
+                                  side_effect=lambda lock, suffix=hook.YIELD_SUFFIX:
+                                  {4242} if suffix == hook.SIGNING_YIELD_SUFFIX else set()):
+            script.write_text(base + " --instance 0\n")
+            self.assertEqual(self.full_gate(capacity).blocking_waiters(), {4242})
+            script.write_text(base + " --instance 0 --trusted-next-signing\n")
+            self.assertEqual(self.full_gate(capacity).blocking_waiters(), set())
+
+    def test_only_a_signing_job_preempts_a_slot_that_yields_to_signing(self) -> None:
+        """SIGNING_PREEMPTS_THE_SLOT: preempt_yielding SIGTERMs a holder named in .yield-signing only for a signing
+        job; any other job leaves it alone, as before."""
+        holder = subprocess.Popen([sys.executable, "-c",
+                                   "import fcntl,os,signal,sys,time\n"
+                                   f"fd=os.open({os.fspath(self.lock)!r},os.O_RDWR)\n"
+                                   "fcntl.flock(fd,fcntl.LOCK_EX)\n"
+                                   "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+                                   "print('held',flush=True)\ntime.sleep(60)\n"],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.addCleanup(hook._gate_yield_verdict.clear)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        Path(os.fspath(self.lock) + hook.SIGNING_YIELD_SUFFIX).write_text(f"{holder.pid}\n")
+        self.assertIsNone(hook.preempt_yielding(os.fspath(self.lock), "cli-product-tests", set()))
+        self.assertIsNone(holder.poll())
+        self.assertEqual(hook.preempt_yielding(os.fspath(self.lock), "sign", set(), signing=True),
+                         f"preempted the yielding fleet build (pid {holder.pid})")
+        self.assertEqual(holder.wait(timeout=10), 0)
+        note = json.loads(Path(os.fspath(self.lock) + hook.PREEMPTED_SUFFIX).read_text())
+        self.assertEqual((note["by"], note["pid"]), ("sign", holder.pid))
 
     def test_runner_scope_reads_the_sim_runner_flag(self) -> None:
         scope = hook.runner_scope(self.sim_gate(self.units(0)).runner_dir)
