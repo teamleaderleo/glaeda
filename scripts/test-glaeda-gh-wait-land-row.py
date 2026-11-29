@@ -362,6 +362,23 @@ class MergedNoticeSkipsTheRequestersOwnWaiter(unittest.TestCase):
         # ... another session's requester still is
         self.assertEqual([c["wake"] for c in self.merge(key, "host/other")], [True])
 
+    def test_a_cache_read_merge_the_requesters_waiter_reported_is_quiet(self) -> None:
+        """LAND_MERGED_WAITER_QUIET_ANY_MERGE: a hand merge read from the cache minutes after the waiter ended on it."""
+        key = f"pr:{REPO}#42"
+        how = "the cache shows it merged"
+        self.assertEqual([c["wake"] for c in self.merge(key, "host/me", how)], [True])  # no waiter: told
+        row = write_row(42, "waiting")
+        with mock.patch.object(gg, "daemon_running", return_value=True), \
+                mock.patch.object(gg, "land_requester", return_value="host/me"), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            gg.land_row_wait(key, row, gg.Leash(60), True, sleep=lambda _: write_row(42, "merged", mergeSha="f" * 40))
+        later = time.time() + 300  # the cache read five minutes after the waiter's exit
+        with mock.patch.object(gg.time, "time", return_value=later):
+            self.assertEqual([c["wake"] for c in self.merge(key, "host/me", how)], [False])
+            self.assertEqual([c["wake"] for c in self.merge(key, "host/other", how)], [True])
+        with mock.patch.object(gg.time, "time", return_value=time.time() + gg.LAND_WAITER_GRACE + 60):
+            self.assertEqual([c["wake"] for c in self.merge(key, "host/me", how)], [True])  # past the grace
+
     def test_a_forwarded_rows_cache_read_merge_is_not_a_second_notice(self) -> None:
         key = f"pr:{REPO}#42"
         how = "forwarded to far-host: the cache shows it merged"
