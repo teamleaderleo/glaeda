@@ -22649,7 +22649,8 @@ if argv[:2] == ["-n", "-l"]:
     sys.exit(0)  # `sudo -l CMD` exits 0 for a password rule too: glaeda-cmux-runner must not read this
 if argv[:1] == ["-n"]:
     argv = argv[1:]
-if not rule:
+if not rule or (os.path.basename(argv[0]) == "launchctl" and any(a.startswith(("gui/", "user/")) for a in argv)):
+    # the root step's drop-in allows launchctl on system/<label> only: a gui/ or user/ domain asks for the password
     print("sudo: a terminal is required to read the password"); sys.exit(1)
 os.execv(argv[0], argv)
 '''
@@ -22805,6 +22806,9 @@ class RoleDaemonTest(unittest.TestCase):
         sudos = [e["argv"] for e in self.log() if e["tool"] == "sudo"]
         self.assertTrue(sudos)
         self.assertEqual([a for a in sudos if a[:1] != ["-n"]], [])
+        # 2026-11-29 cmux11s 14-19: a sudo'd `launchctl bootout gui/501/...` asked for the password, so agent-move
+        # failed as "the runner has a job" on idle runners. This user's own domains take no sudo.
+        self.assertEqual([a for a in sudos if any(x.startswith(("gui/", "user/")) for x in a)], [])
 
     def test_a_password_sudo_that_allows_all_is_no_root_write(self) -> None:
         """2026-11-29 cmux11s: `cmux ALL=(ALL) ALL` (a password rule) made `sudo -n -l CMD` exit 0, so gateway

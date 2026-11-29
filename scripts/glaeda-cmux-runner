@@ -4219,9 +4219,9 @@ def bootout_watch(ctx: Context, label: str, wait_s: float = 15.0) -> bool:
     """Unload a watch agent; True once launchd no longer has it (print exits LAUNCHCTL_NOT_FOUND), as bootout does
     for the runner. False: still loaded, or launchctl could not tell, and its plist must stay so a re-run retries."""
     domain = f"{companion_domain(ctx, label)}/{label}"
-    run(priv(ctx, [LAUNCHCTL, "bootout", domain]))
+    run(companion_launchctl(ctx, "bootout", domain))
     deadline = time.monotonic() + wait_s
-    while run(priv(ctx, [LAUNCHCTL, "print", domain]))[0] != LAUNCHCTL_NOT_FOUND:
+    while run(companion_launchctl(ctx, "print", domain))[0] != LAUNCHCTL_NOT_FOUND:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.25)
@@ -4231,7 +4231,7 @@ def bootout_watch(ctx: Context, label: str, wait_s: float = 15.0) -> bool:
 def restart_watch(ctx: Context, act: dict[str, Any]) -> None:
     """Load the watch agent's plist (after watch_unloaded). The watch loop holds no job, so it is never waited for."""
     domain = companion_domain(ctx, act["label"])
-    code, out = run(priv(ctx, [LAUNCHCTL, "bootstrap", domain, act["path"]]))
+    code, out = run(companion_launchctl(ctx, "bootstrap", domain, act["path"]))
     act["bootstrapped"] = code == 0
     if code != 0:
         act["state"], act["note"] = "failed", ("launchctl bootstrap failed: " + out)[:400]
@@ -4320,8 +4320,17 @@ def companion_domain(ctx: Any, label: str) -> str:
     return "system" if label.endswith(".relay") else agent_domain(ctx)
 
 
+def companion_launchctl(ctx: Any, verb: str, domain: str, *rest: str) -> list[str]:
+    """launchctl VERB DOMAIN: through sudo for the system domain only. This user's gui/<uid> and user/<uid> domains
+    are its own, and a host's NOPASSWD drop-in (RUNNER_SUDOERS) names system/<label> alone: a sudo'd
+    `launchctl bootout gui/501/...` asked cmux11s for its password (2026-11-29), so every agent-move of 14-19 failed
+    as "the runner has a job" on idle runners."""
+    argv = [LAUNCHCTL, verb, domain, *rest]
+    return priv(ctx, argv) if domain == "system" or domain.startswith("system/") else argv
+
+
 def companion_loaded(ctx: Any, label: str) -> bool:
-    return run(priv(ctx, [LAUNCHCTL, "print", f"{companion_domain(ctx, label)}/{label}"]))[0] == 0
+    return run(companion_launchctl(ctx, "print", f"{companion_domain(ctx, label)}/{label}"))[0] == 0
 
 
 def install_companion_file(ctx: Context, act: dict[str, Any], data: bytes, mode: int) -> None:
