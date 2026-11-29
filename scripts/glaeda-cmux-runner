@@ -55,6 +55,9 @@ Stale copies and label drift. On a host with an over-the-air release installed (
 of this script whose runner files differ from that release's and are older than it (by its
 .glaeda-source.json stamp, its release, or its git commit date; unknown counts as older) blocks: the
 plan says which copy to run instead, and the release's plan labels are compared with this copy's.
+The copy the fleet staged (~/glaeda-runner/scripts, stamped) is a reference too: a ~/glaeda checkout
+older than it (an earlier day, or that day without the staged commit in its history) blocks the same
+way, so a stale checkout never reports `register unchanged` while the staged copy would relabel.
 --allow-stale overrides. The register step lists every label drift it sees: the receipt's or GitHub's
 registered labels against what this version would register.
 
@@ -192,6 +195,7 @@ GATE_HELD = "glaeda-cmux-runner-gate: holding the listener off"  # the gate's li
 UPDATE_STATE = ".local/state/glaeda/update"
 RUNNER_FILES = ("glaeda-cmux-runner", "glaeda-cmux-runner-hook", "glaeda_fleet_labels.py", "glaeda_reservation.py")
 SOURCE_STAMP = ".glaeda-source.json"
+STAGED_DIR = "glaeda-runner/scripts"  # glaeda-cmux-runner-fleet REMOTE_DIR: where the fleet stages its copy
 NO_RELEASE_CHECK = "GLAEDA_CMUX_RUNNER_NO_RELEASE_CHECK"  # set for the release copy's own plan (no recursion)
 RELEASE_TAG_RE = r"r-(\d{4})(\d{2})(\d{2})-[0-9a-f]{12}"
 DAY_RE = r"\d{4}-\d{2}-\d{2}"
@@ -1171,6 +1175,18 @@ def daemon_plist_bytes(ctx: Context) -> bytes:
     return plistlib.dumps(agent_plist(as_daemon), sort_keys=True)
 
 
+SUDO_WANTS_PASSWORD_RE = re.compile(r"password is required|terminal is required|no tty present|askpass")
+
+
+def sudo_refusal(ctx: Context, out: str, what: str) -> str:
+    """Why a `sudo -n` step failed. Every sudo here is -n, so a host whose sudo asks for a password refuses at once
+    instead of prompting on a tty (an operator's ssh -t) or hanging an apply; that refusal names the root step, which
+    runs through fleet-sudo (the fleet password, piped, never a terminal)."""
+    if SUDO_WANTS_PASSWORD_RE.search(out or ""):
+        return root_step_note(ctx, what)
+    return out or what
+
+
 def root_step_note(ctx: Context, why: str) -> str:
     """ROLE_DAEMON: the one root step a host whose sudo asks for a password needs, and how to run it with no tty."""
     user = pwd.getpwuid(ctx.uid).pw_name
@@ -1247,7 +1263,7 @@ def start_agent(ctx: Context, act: dict[str, Any], plist: str) -> str | None:
     means to keep stopped (a hand `launchctl disable`, or a hold whose mark is gone)."""
     ctx.log_offset = ctx.log_path.stat().st_size if ctx.log_path.is_file() else 0
     domain = f"system/{ctx.label}" if ctx.headless else f"{agent_domain(ctx)}/{ctx.label}"
-    launcher = [SUDO, LAUNCHCTL] if ctx.headless else [LAUNCHCTL]
+    launcher = [SUDO, "-n", LAUNCHCTL] if ctx.headless else [LAUNCHCTL]
     if launchctl_disabled(ctx):
         code, out = run([*launcher, "enable", domain])
         act["wasDisabled"], act["enabled"] = True, code == 0
@@ -1339,20 +1355,83 @@ def installed_release(home: Path) -> dict[str, Any] | None:
     return {"tag": tag, "date": "-".join(found.groups()), "scripts": scripts}
 
 
+def staged_copy(home: Path) -> dict[str, Any] | None:
+    """The copy glaeda-cmux-runner-fleet staged here (~/glaeda-runner/scripts, its .glaeda-source.json stamp naming
+    the commit the operator's guard checked), or None: what the fleet's applies and `fleet runner relabel` run."""
+    scripts = home / STAGED_DIR
+    if not (scripts / "glaeda-cmux-runner").is_file():
+        return None
+    source = script_source(scripts)
+    if source is None or source.get("via", "").split(" ", 1)[0] != "stamp":
+        return None  # a copy with no stamp vouches for nothing newer
+    return {"date": source["date"], "source": source.get("source") or "", "scripts": scripts}
+
+
+def has_commit(checkout: Path, ancestor: str, head: str) -> bool | None:
+    """True when `head` contains `ancestor` in `checkout`'s history, False when it does not (or the checkout has
+    never fetched it), None when git cannot say."""
+    if not (re.fullmatch(r"[0-9a-f]{40}", ancestor or "") and re.fullmatch(r"[0-9a-f]{40}", head or "")):
+        return None
+    if ancestor == head:
+        return True
+    code, _ = run(["git", "-C", os.fspath(checkout), "cat-file", "-e", f"{ancestor}^{{commit}}"], timeout=20)
+    if code != 0:
+        return False  # never fetched: this checkout predates it or never saw it, so it cannot contain it
+    code, _ = run(["git", "-C", os.fspath(checkout), "merge-base", "--is-ancestor", ancestor, head], timeout=20)
+    return {0: True, 1: False}.get(code)
+
+
+def older_than_staged(own: dict[str, Any] | None, staged: dict[str, Any]) -> bool:
+    """This copy is older than the fleet's staged copy: unknown origin, an earlier day, or the same day without the
+    staged commit in its history (a ~/glaeda checkout left detached at an older commit of that day)."""
+    if own is None or own["date"] < staged["date"]:
+        return True
+    if own["date"] > staged["date"]:
+        return False
+    if own.get("source") == staged["source"]:
+        return False
+    if own.get("via") == "git":
+        return has_commit(SCRIPT_DIR.parent, staged["source"], own.get("source") or "") is not True
+    return True  # two stamps of one day naming different commits: nothing here says which is newer
+
+
 def copy_check(ctx: Context) -> dict[str, Any] | None:
-    """How this copy compares with the installed release: None when there is none, or it is this copy."""
+    """How this copy compares with the installed release and with the copy the fleet staged here: None when neither
+    exists, is this copy, or has other runner files. Stale against either blocks (preflight scriptCopy): run from an
+    old ~/glaeda checkout, a plan computed this copy's labels and said `register unchanged` while the staged copy
+    (main) would relabel (Xcode 27.2, 2026-11-29: the host-side plan disagreed with the staged one)."""
     if os.environ.get(NO_RELEASE_CHECK):
         return None
-    release = installed_release(ctx.home)
-    if release is None or os.path.realpath(release["scripts"]) == os.path.realpath(SCRIPT_DIR):
-        return None
-    if all(sha256_file(SCRIPT_DIR / name) == sha256_file(release["scripts"] / name) for name in RUNNER_FILES):
-        return None
     own = script_source(SCRIPT_DIR)
-    stale = own is None or own["date"] < release["date"] or bool(own.get("tag") and own["tag"] != release["tag"])
-    return {"state": "stale" if stale else "differs", "release": release["tag"], "copy": own,
-            "releaseScript": ctx.show(release["scripts"] / "glaeda-cmux-runner"),
-            "releaseScriptPath": os.fspath(release["scripts"] / "glaeda-cmux-runner")}
+
+    def same(scripts: Path) -> bool:
+        return os.path.realpath(scripts) == os.path.realpath(SCRIPT_DIR) or all(
+            sha256_file(SCRIPT_DIR / name) == sha256_file(scripts / name) for name in RUNNER_FILES)
+
+    release = installed_release(ctx.home)
+    if release is not None and not same(release["scripts"]):
+        stale = own is None or own["date"] < release["date"] or bool(own.get("tag") and own["tag"] != release["tag"])
+        if stale:
+            return {"state": "stale", "against": "release", "release": release["tag"], "copy": own,
+                    "releaseScript": ctx.show(release["scripts"] / "glaeda-cmux-runner"),
+                    "releaseScriptPath": os.fspath(release["scripts"] / "glaeda-cmux-runner")}
+    else:
+        release = None
+    staged = staged_copy(ctx.home)
+    if staged is not None and not same(staged["scripts"]) and older_than_staged(own, staged):
+        return {"state": "stale", "against": "staged", "release": f"staged {staged['source'][:12]} {staged['date']}",
+                "copy": own, "releaseScript": ctx.show(staged["scripts"] / "glaeda-cmux-runner"),
+                "releaseScriptPath": os.fspath(staged["scripts"] / "glaeda-cmux-runner")}
+    if release is not None:
+        return {"state": "differs", "against": "release", "release": release["tag"], "copy": own,
+                "releaseScript": ctx.show(release["scripts"] / "glaeda-cmux-runner"),
+                "releaseScriptPath": os.fspath(release["scripts"] / "glaeda-cmux-runner")}
+    return None
+
+
+def copy_ref(copy: dict[str, Any]) -> str:
+    """The copy a scriptCopy finding compares with, for a line: `release r-...` or `staged <commit> <day>`."""
+    return copy["release"] if copy.get("against") == "staged" else f"release {copy['release']}"
 
 
 def release_plan_labels(script: str, argv: list[str]) -> list[str] | None:
@@ -2145,9 +2224,9 @@ def bootout(ctx: Context, wait_s: float = 15.0) -> bool:
     launchd SIGKILLs a job 5 s after its SIGTERM, so wait_s covers that). False: still loaded, or a print that
     failed some other way (sudo refused, a timeout), and the caller must not act as if it stopped."""
     domain = f"system/{ctx.label}" if ctx.headless else f"{agent_domain(ctx)}/{ctx.label}"
-    run([SUDO, LAUNCHCTL, "bootout", domain] if ctx.headless else [LAUNCHCTL, "bootout", domain])
+    run([SUDO, "-n", LAUNCHCTL, "bootout", domain] if ctx.headless else [LAUNCHCTL, "bootout", domain])
     deadline = time.monotonic() + wait_s
-    while run(([SUDO, LAUNCHCTL, "print", domain] if ctx.headless
+    while run(([SUDO, "-n", LAUNCHCTL, "print", domain] if ctx.headless
                else [LAUNCHCTL, "print", domain]))[0] != LAUNCHCTL_NOT_FOUND:
         if time.monotonic() >= deadline:
             return False
@@ -2166,10 +2245,10 @@ def install_service_file(ctx: Context, path: Path, data: bytes, mode: int) -> No
         os.fchmod(tmp.fileno(), mode)
         staged = Path(tmp.name)
     try:
-        code, out = run([SUDO, "/usr/bin/install", "-o", "root", "-g", "wheel", "-m", oct(mode)[2:],
+        code, out = run([SUDO, "-n", "/usr/bin/install", "-o", "root", "-g", "wheel", "-m", oct(mode)[2:],
                          os.fspath(staged), os.fspath(path)])
         if code != 0:
-            raise OSError(out or f"sudo install exited {code}")
+            raise OSError(sudo_refusal(ctx, out, f"installing {path} as root (sudo install exited {code})"))
     finally:
         staged.unlink(missing_ok=True)
 
@@ -2189,13 +2268,13 @@ def ensure_headless_helper(ctx: Context) -> None:
         os.fchmod(tmp.fileno(), 0o755)
         staged = Path(tmp.name)
     try:
-        code, out = run([SUDO, "/bin/mkdir", "-p", os.fspath(SYSTEM_HELPER.parent)])
+        code, out = run([SUDO, "-n", "/bin/mkdir", "-p", os.fspath(SYSTEM_HELPER.parent)])
         if code != 0:
-            raise OSError(out or f"sudo mkdir exited {code}")
-        code, out = run([SUDO, "/usr/bin/install", "-o", "root", "-g", "wheel", "-m", "755",
+            raise OSError(sudo_refusal(ctx, out, f"creating {SYSTEM_HELPER.parent} (sudo mkdir exited {code})"))
+        code, out = run([SUDO, "-n", "/usr/bin/install", "-o", "root", "-g", "wheel", "-m", "755",
                          os.fspath(staged), os.fspath(SYSTEM_HELPER)])
         if code != 0:
-            raise OSError(out or f"sudo install exited {code}")
+            raise OSError(sudo_refusal(ctx, out, f"installing {SYSTEM_HELPER} (sudo install exited {code})"))
     finally:
         staged.unlink(missing_ok=True)
 
@@ -2525,7 +2604,7 @@ def service_may_run(ctx: Context) -> bool:
     if getattr(ctx, "sandbox", False):
         return False
     domain = f"system/{ctx.label}" if ctx.headless else f"{agent_domain(ctx)}/{ctx.label}"
-    return run([SUDO, LAUNCHCTL, "print", domain] if ctx.headless else [LAUNCHCTL, "print", domain])[0] \
+    return run([SUDO, "-n", LAUNCHCTL, "print", domain] if ctx.headless else [LAUNCHCTL, "print", domain])[0] \
         != LAUNCHCTL_NOT_FOUND
 
 
@@ -2580,9 +2659,9 @@ def apply_uninstall(ctx: Context, actions: list[dict[str, Any]]) -> None:
             continue
         if act["kind"] == "agent":
             if ctx.headless:
-                code, out = run([SUDO, "/bin/rm", "-f", act["path"]])
+                code, out = run([SUDO, "-n", "/bin/rm", "-f", act["path"]])
                 if code != 0:
-                    act["state"], act["note"] = "failed", f"sudo remove failed: {out[-300:]}"
+                    act["state"], act["note"] = "failed", sudo_refusal(ctx, out[-300:], f"removing {act['path']} (sudo rm)")[-900:]
                     continue
             else:
                 Path(act["path"]).unlink()
@@ -3378,11 +3457,11 @@ def preflight(ctx: Context) -> dict[str, Any]:
         own = copy.get("copy") or {}
         what = f"{own.get('via')} {own.get('source', '')[:12]} {own.get('date')}" if own else "unknown source"
         if copy["state"] == "stale":
-            check("scriptCopy", False, f"older than release {copy['release']} ({what})",
+            check("scriptCopy", False, f"older than {copy_ref(copy)} ({what})",
                   f"run {copy['releaseScript']} instead, stage main (fleet runner relabel), or pass --allow-stale",
                   blocking=not ctx.allow_stale)
         else:
-            check("scriptCopy", None, f"differs from release {copy['release']} ({what})", "not older; used as is")
+            check("scriptCopy", None, f"differs from {copy_ref(copy)} ({what})", "not older; used as is")
     disk = (which("cmux-disk", (os.fspath(ctx.home / ".local/bin/cmux-disk"),))
             or which("glaeda-disk", (os.fspath(ctx.home / ".local/bin/glaeda-disk"),)))
     check("glaedaDisk", disk is not None or None, disk or "not installed",
@@ -3412,10 +3491,10 @@ def render(ctx: Context, receipt: dict[str, Any]) -> str:
                          f"registered labels differ from what this version would register: {drift_text(drift)}")
     copy = receipt.get("scriptCopy")
     if copy and copy.get("labelDrift"):
-        lines.append(f"label drift (release {copy['release']}): the installed release would register "
-                     f"{drift_text(copy['labelDrift'])} against this copy")
+        lines.append(f"label drift ({copy_ref(copy)}): the {'staged copy' if copy.get('against') == 'staged' else 'installed release'} "
+                     f"would register {drift_text(copy['labelDrift'])} against this copy")
     elif copy and copy.get("releaseLabels") is None and copy["state"] == "stale":
-        lines.append(f"label drift (release {copy['release']}): unknown; its plan did not run")
+        lines.append(f"label drift ({copy_ref(copy)}): unknown; its plan did not run")
     if mode == "install":
         route = receipt["routing"]
         if route.get("note"):
@@ -4160,7 +4239,7 @@ def relay_legacy_agent_path(ctx: Context) -> Path:
 
 def priv(ctx: Any, argv: list[str]) -> list[str]:
     """argv run as root through sudo (a sandbox HOME, or root itself, runs it as is)."""
-    return argv if getattr(ctx, "sandbox", False) or os.geteuid() == 0 else [SUDO, *argv]
+    return argv if getattr(ctx, "sandbox", False) or os.geteuid() == 0 else [SUDO, "-n", *argv]
 
 
 def companion_domain(ctx: Any, label: str) -> str:
@@ -4498,7 +4577,7 @@ def install_or_uninstall(ctx: Context, args: argparse.Namespace, raw_argv: list[
         labels = release_plan_labels(ctx.copy["releaseScriptPath"], raw_argv)
         ctx.copy["releaseLabels"] = labels
         if labels is not None:
-            ctx.copy["labelDrift"] = label_drift("release", ctx.labels, labels)
+            ctx.copy["labelDrift"] = label_drift(ctx.copy.get("against", "release"), ctx.labels, labels)
     pre = preflight(ctx)
     doc: dict[str, Any] = {
         "schema": SCHEMA,
