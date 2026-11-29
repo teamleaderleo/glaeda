@@ -1472,6 +1472,57 @@ class ControllerTest(Base):
         self.assertLess(took, gg.CONTROLLER_CONNECT_TIMEOUT + 0.5)
         self.assertLess(took, gg.CONTROLLER_READ_TIMEOUT)  # the read deadline is not what an absent host costs
 
+    def gzip_controller(self, body: bytes, gzip_it: bool = True) -> tuple[Any, dict]:
+        """A controller that answers BODY on every path, gzipped when the request accepts gzip (and GZIP_IT), the way
+        build-fleet's controller does (github_events.go). seen: the last request's Accept-Encoding."""
+        import gzip as gzip_mod
+        import http.server
+        seen: dict = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                seen["accept"] = self.headers.get("Accept-Encoding")
+                out = body
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if gzip_it and "gzip" in (seen["accept"] or ""):
+                    out = gzip_mod.compress(body)
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return gg.Controller(f"http://127.0.0.1:{server.server_address[1]}", None), seen
+
+    def test_a_rollup_read_asks_for_gzip_and_decodes_it(self) -> None:
+        # 2026-11-29: a 205 KB rollup took 0.9-2.3 s to cross a 180 ms path plain, past CONTROLLER_ROLLUP_TIMEOUT
+        # 2.0 s, so the land gate served 0 heads; gzipped it is 24 KB and the read took 0.76 s.
+        rollup = {"sha": "a" * 40, "complete": True, "checks": [{"name": f"job {i}", "conclusion": "success",
+                                                                  "details": "x" * 200} for i in range(800)]}
+        raw = json.dumps(rollup).encode()
+        ctl, seen = self.gzip_controller(raw)
+        self.assertEqual(ctl.get(f"/v1/github/commits/{'a' * 40}/rollup?repo=o/r", timeout=2.0), rollup)
+        self.assertIn("gzip", seen["accept"])
+        plain, _ = self.gzip_controller(raw, gzip_it=False)  # an older controller that ignores the ask
+        self.assertEqual(plain.get("/v1/github/commits/x/rollup", timeout=2.0), rollup)
+
+    def test_a_gzip_answer_past_max_body_once_decoded_is_refused(self) -> None:
+        big = json.dumps({"pad": "0" * (gg.MAX_BODY + 10)}).encode()  # compresses to a few KB, decodes past the cap
+        ctl, _ = self.gzip_controller(big)
+        with self.assertRaises(gg.WatchError):
+            ctl.get("/v1/github/commits/x/rollup", timeout=5.0)
+        with self.assertRaises(ValueError):
+            gg.controller_gunzip(b"\x1f\x8b not gzip")
+
     def test_a_slow_but_alive_controller_is_served_locally_and_spends_no_rest(self) -> None:
         # The defect: an answer slower than the old 3 s timeout was given up on, and every run read it would have
         # served went to the shared REST quota instead. It is now waited out, so no quota is spent.
@@ -40052,6 +40103,35 @@ class LandTest(Base):
 
     def test_a_stop_whose_pr_state_is_unread_still_tells_its_requester(self):
         self.stop_read_tells("HTTP 502: Bad Gateway")  # an unread state never swallows a stop
+
+    def test_a_stop_of_another_hosts_requester_whose_pr_state_is_unread_is_an_fyi(self):
+        # LAND_FAR_UNREAD_STOP_FYI: manaflow-ai/cmux#65427, 2026-11-28, taken back home and merged there; the far
+        # host's orphaned row kept stopping on old heads with the PR's state unread, 4 wakes after its merge notice.
+        # Still sent (an unread state never swallows a stop), as an inbox fyi; a requester here is woken as before.
+        def classes(requester: str) -> list[str]:
+            self.w.calls.clear()
+            self.w.view_err = None
+            self.pr(LA, checks=[("ci", "IN_PROGRESS", None)])
+            self.land(requester=requester)
+            e = self.tick()
+            self.w.cache[self.KEY]["dataAt"] = self.t - gg.LAND_STOP_STATE_FRESH - 1
+            self.w.view_err = "HTTP 502: Bad Gateway"
+            with self.q.lock:
+                self.q.stop(e, "own_red", "ci failed", "fix it")
+            e = self.tick()  # its held notice, sent unread
+            with self.q.lock:  # a second stop inside the unread pass's stopReadAt: told at once, still unread
+                e.update(state="waiting", stop=None)
+                self.q.stop(e, "checks_failed", "ci failed again", "fix it")
+            said = [c for c in self.w.sent() if c[3] == requester and "stopped" in c[-1]]
+            self.assertEqual(len(said), 2, said)
+            out = [c[c.index("--class") + 1] for c in said]
+            with self.q.lock:
+                self.q.entries.pop(self.KEY, None)
+            return out
+
+        with mock.patch.object(gg, "policy_host", return_value="host"):
+            self.assertEqual(classes("other/lane"), [gg.LAND_FORWARD_FYI_CLASS] * 2)
+            self.assertEqual(classes("host/lane"), [gg.LAND_NOTICE_CLASS] * 2)
 
     def test_a_stop_a_fresh_copy_reads_open_tells_at_once_and_reads_nothing(self):
         e = self.stale_open_row()
