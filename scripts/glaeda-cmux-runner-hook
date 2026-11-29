@@ -18577,6 +18577,11 @@ def main(argv: list[str] | None = None) -> int:
                       + ("holding every other admission here meanwhile, then is refused so the run's Blacksmith job "
                          "signs" if drain_bound == SIGNING_DRAIN_WAIT_S else
                          "then is refused so its re-run takes Blacksmith"), flush=True)
+            if claim_class == PREBUILD_CLASS and not prebuild_reserve_units():
+                # PREBUILD_RESERVE off (R unset or 0): no signer leaves a reserve, so a guest here would hold the mini
+                # while the next nightly-next-one waits out its whole compile
+                return refused("no prebuild reserve is configured on this mini (GLAEDA_PREBUILD_UNITS or the fleet "
+                               "prebuild-units file is unset or 0), so the run's signer compiles for itself")
             if claim_class == PREBUILD_CLASS:
                 cap = bounded_wait(cap, PREBUILD_CAPACITY_WAIT_S)
                 print(f"{PREFIX}: a prebuild guest: it takes {prebuild_reserve_units() or PREBUILD_UNITS_DEFAULT} units "
