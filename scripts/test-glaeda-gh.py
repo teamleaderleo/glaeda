@@ -34843,6 +34843,25 @@ class LandTest(Base):
         self.assertEqual(e["wait"].get("until"), "merged")
         self.assertLessEqual(len(self.w.gh_calls("pr", "merge")), 6)  # one per ~41 min wait, not one per backoff
 
+    def test_a_merge_racing_a_base_merge_is_transient_and_never_counted(self):
+        # 2026-11-29 (ask-8e527a01f9): cmux#68034 waited "backoff 960 s" on a counted refusal that was only
+        # GitHub's base-moved race on a busy base.
+        self.pr(LA)
+        self.land()
+        self.w.gh_rc["merge"] = 1
+        self.w.gh_err["merge"] = ("GraphQL: Base branch was modified. Review and try the merge again. "
+                                  "(mergePullRequest)")
+        e = self.run_hour(lambda: ok_answer(LA))
+        self.assertGreaterEqual(len(self.w.gh_calls("pr", "merge")), gg.LAND_STEP_STOP)
+        self.assertNotEqual(e.get("state"), "stopped", (e.get("stop") or {}).get("reason"))
+        self.assertFalse([h for h in e["history"] if h["event"] == "step_refused" and h.get("n")])
+        self.assertEqual(e["stepTransient"]["kind"], "merge")
+        # the race clears: the next try merges
+        self.w.gh_rc["merge"] = 0
+        self.w.gh_err["merge"] = ""
+        e = self.run_hour(lambda: ok_answer(LA))
+        self.assertNotEqual(e.get("state"), "stopped", (e.get("stop") or {}).get("reason"))
+
     REVIEW_REFUSED = ("land-judge (pass): ok: may merge at " + LA + "\nGitHub refused o/r#1 for its base-branch "
                       "policy (not land-judge): every required check at " + LA[:12] + " has passed, so another rule "
                       "holds it (a required review, a ruleset's other rule, a stale branch): see the PR's merge box")
