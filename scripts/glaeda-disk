@@ -103,7 +103,9 @@ it has 40 or more, while its runner has no Runner.Worker and its git dir was qui
 into it with gc.auto=0 (cmux's nightly.yml writes it), so git never consolidates them itself.
 A runner's own _work/_temp is emptied by the runner around each job, but a job it never finished (killed, a reboot
 mid-job) leaves its scratch there: runner-temp (a pool runner) and dedicated-runner-temp take each entry once idle an
-hour, runner-temp only while its runner has no Runner.Worker; the file-command dirs and ci-derived-data's stay.
+hour, each only while its runner has no Runner.Worker (a job's pinned tools sit read-only and untouched for hours
+mid-job: a fleet Mac's dedicated runner lost $RUNNER_TEMP/job-tools 1.8 h into a probe job, 2026-11-29); the file-command
+dirs and ci-derived-data's stay.
 
 Tests leave one small scratch entry per case in the runner user's $TMPDIR (cmux-cli-socket-<uuid>,
 git-pr-<uuid>, TemporaryDirectory.<rand>, ...): tens of thousands, each under the 50 MiB item floor, so no
@@ -904,6 +906,11 @@ DEDICATED_RUNNER_TEMP = "dedicated-runner-temp"
 # once idle DEFAULT_AGE_HOURS, only while that runner has no Runner.Worker (runner_job_live), like its checkout's
 # build output.
 RUNNER_TEMP_FAMILY = "runner-temp"
+# Both keep a runner's _temp while it has a Runner.Worker: age alone cannot see a live job's scratch. The 1 h idle
+# window (#2138, 2026-11-17) made the dedicated family's old "nothing here is younger than 12 h" false, and a probe
+# job's read-only $RUNNER_TEMP/job-tools went mid-job (a fleet Mac's dedicated runner, 2026-11-29: 22/22 rows
+# tools_manifest_changed, "the manifest is unreadable").
+RUNNER_TEMP_FAMILIES = (DEDICATED_RUNNER_TEMP, RUNNER_TEMP_FAMILY)
 RUNNER_TEMP_SKIP = ("_github_home", "_github_workflow", "_runner_file_commands")
 
 
@@ -12526,9 +12533,8 @@ def job_busy(fam: Family, path: Path) -> bool:
         # slots (cmux13s, 2026-10-27: 24.4 GiB "in-use" with no tour there). Its in-use signals are the tour tag
         # lock (media_tour_tag_held) and the process, cwd and open-file evidence every item gets.
         return False
-    if fam.id == DEDICATED_RUNNER_TEMP:  # a job's scratch can be wider than the budget; a running job is seen by
-        return False                     # its processes and open files, and nothing here is younger than 12 h
-    if fam.id == RUNNER_TEMP_FAMILY:  # as above; its runner's Runner.Worker is its in-use signal
+    if fam.id in (DEDICATED_RUNNER_TEMP, RUNNER_TEMP_FAMILY):  # a job's scratch can be wider than the budget; its
+        return False                                           # runner's Runner.Worker is its in-use signal
         return False
     if fam.id == CMUX_NEXT_CI_FAMILY and (path in cmux_next_ci_state_roots(fam.root)
                                          or cmux_next_ci_host_root(fam, path) or cmux_next_ci_tui_tree(fam, path)):
@@ -13682,7 +13688,8 @@ def _survey(families, idle_hours, min_bytes, known, evidence, defer_bulk=False,
                 reasons.append(busy_reason)
         if fam.id == RUNNER_BUILD_FAMILY and not blind and (why := runner_job_live(fam.root.parent, cmds)):
             reasons.append(why)
-        if fam.id == RUNNER_TEMP_FAMILY and not blind and (why := runner_job_live(runner_temp_runner(fam), cmds)):
+        if (fam.id in RUNNER_TEMP_FAMILIES and not blind
+                and (why := runner_job_live(runner_temp_runner(fam), cmds))):
             reasons.append(why)
         if fam.id == RUNNER_ROOT_ADMISSION and not blind and (why := runner_root_job_live(path, cmds)):
             reasons.append(why)
@@ -17053,7 +17060,7 @@ def apply(items: list[Item], families: dict[str, Family], receipt: Path,
             cwds = open_index(opened)
         if fam.build_output and fam.root.is_relative_to(FLEET_CI):
             cmds = command_lines() or cmds
-        if fam.id in (RUNNER_BUILD_FAMILY, RUNNER_TEMP_FAMILY, NIGHTLY_NEXT_FAMILY) or fam.app_clones:
+        if fam.id in (RUNNER_BUILD_FAMILY, *RUNNER_TEMP_FAMILIES, NIGHTLY_NEXT_FAMILY) or fam.app_clones:
             # the runner may have taken a job since the survey (its Runner.Worker shows in a fresh ps), or an
             # app may have started from a clone: a running app names only its installed path, so ps it is
             cmds = command_lines()
@@ -17102,7 +17109,7 @@ def apply(items: list[Item], families: dict[str, Family], receipt: Path,
         elif (cmux_next_ci_busy(fam, p, cwds, cmds)
                 or (fam.id == INTERRUPTED and cmux_next_ci_aside_busy(p, cwds, cmds))
                 or (fam.id == RUNNER_BUILD_FAMILY and runner_job_live(fam.root.parent, cmds))
-                or (fam.id == RUNNER_TEMP_FAMILY and runner_job_live(runner_temp_runner(fam), cmds))
+                or (fam.id in RUNNER_TEMP_FAMILIES and runner_job_live(runner_temp_runner(fam), cmds))
                 or (fam.id == RUNNER_ROOT_ADMISSION and runner_root_job_live(p, cmds))
                 or (fam.id == NIGHTLY_NEXT_FAMILY and nightly_next_runner_busy(p, cmds))
                 or (fam.app_clones and app_clone_running(p, cmds))
