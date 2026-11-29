@@ -4346,6 +4346,20 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(calls_to(calls, ENROLL), [])
         self.assertIn("ok: already on 3809eed51fdd", out)
 
+    def test_upgrade_wait_drains_a_busy_host_and_ends_the_drain(self) -> None:
+        # UPGRADE_DRAINS: --wait hands gate_hosts a drains table (as onboard does) and closes it after.
+        seen: list[dict] = []
+        def gate(manifest, targets, wait, drains=None, **_):
+            self.assertIsInstance(drains, dict)
+            drains["build-mini-1"] = "drain"
+            seen.append(drains)
+            return {}
+        with mock.patch.object(mf, "gate_hosts", side_effect=gate), \
+                mock.patch.object(mf, "close_drains") as close:
+            self.upgrade(self.fleet(), "--yes", "--wait")
+        self.assertEqual(len(seen), 1)
+        close.assert_called_once_with(seen[0])
+
     def test_upgrade_relinks_a_current_node_missing_the_class_link(self) -> None:
         # A prior local acceptance can leave the enrollment eligible while the class receipt
         # link required by every runner hook is absent. Upgrade must repair that link instead
