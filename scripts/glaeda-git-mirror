@@ -58,6 +58,7 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -116,6 +117,10 @@ BACKOFF = (10, 30)
 # Passes run every minute and a job tolerates a mirror minutes old, so the next pass asks the proxy again; GitHub only
 # once the mirror is PROXY_HOLD_S stale, well inside glaeda-mini-health's 30-minute git_mirror_stale.
 PROXY_HOLD_S = 600
+# A proxy this host cannot reach (its tailnet route down) cost every pass git's 75 s connect timeout before the GitHub
+# fallback, and a nightly job's 90 s mirror wait ran out first (2026-11-28: one signing Mac's mirror 31 h stale, each
+# of its nightly jobs fetched github.com). A TCP connect under PROXY_CONNECT_S says whether to ask it at all.
+PROXY_CONNECT_S = 5
 # A first seed runs at the uplink's speed: 2.2 GB at 0.4-0.9 MB/s (2026-10-27) is 40-90 minutes.
 DOWNLOAD_TIMEOUT = 10800
 DOWNLOAD_TRIES = 4
@@ -395,13 +400,30 @@ def proxied(url: str, home: Path | None = None) -> str | None:
     return f"{base}/v1/git/{match.group(1)}.git" if base else None
 
 
+def proxy_unreachable(proxy: str, timeout: float = PROXY_CONNECT_S) -> str | None:
+    """None when a TCP connect to `proxy`'s host and port succeeds within `timeout`, else why it did not."""
+    match = re.match(r"https?://([^/:]+)(?::(\d+))?", proxy)
+    if not match:
+        return None
+    port = int(match.group(2) or (443 if proxy.startswith("https") else 80))
+    try:
+        socket.create_connection((match.group(1), port), timeout=timeout).close()
+        return None
+    except OSError as error:
+        return f"proxy unreachable: no TCP connect to {match.group(1)}:{port} in {timeout:.0f} s ({type(error).__name__})"
+
+
 def fetch_via_proxy(mirror: Path, url: str, *, proxy: str | None, fetched_age: float | None = None,
-                    **kwargs) -> dict:
+                    probe: Callable[[str], str | None] | None = None, **kwargs) -> dict:
     """fetch() from the controller proxy (one try), then, only if that fails, from `url` itself. `fetched_age` (seconds
     since this mirror's last good fetch, None when unknown) under PROXY_HOLD_S holds the GitHub fallback: the pass
-    fails and the next one asks the proxy again."""
+    fails and the next one asks the proxy again. `probe` (default proxy_unreachable, none with a test runner) skips a
+    proxy that takes no TCP connect, so the fallback starts in seconds, not after git's connect timeout."""
+    if probe is None and "runner" not in kwargs:
+        probe = proxy_unreachable
     if proxy:
-        through = fetch(mirror, proxy, **{**kwargs, "tries": 1})
+        down = probe(proxy) if probe else None
+        through = {"ok": False, "tries": 0, "errors": [down]} if down else fetch(mirror, proxy, **{**kwargs, "tries": 1})
         if through["ok"]:
             return {**through, "via": "proxy"}
         if fetched_age is not None and 0 <= fetched_age < PROXY_HOLD_S:

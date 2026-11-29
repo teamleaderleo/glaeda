@@ -7197,12 +7197,29 @@ def mirror_record_note(record: Mapping[str, Any] | None, now: float | None = Non
         parts.append(f"via {fetch['via']}")
     if fetch.get("held"):
         parts.append(str(fetch["held"])[:160])
-    errors = list(fetch.get("errors") or []) + list(fetch.get("proxy_errors") or [])
+    # A GitHub fallback's errors are its own; the proxy's ride beside them: show each, or a proxy timeout hides why
+    # GitHub failed too (2026-11-28: one signing Mac's mirror 31 h stale said only the proxy's connect failure).
+    errors = list(fetch.get("errors") or [])
     if errors:
-        parts.append(f"error: {str(errors[-1])[:200]}")
+        source = "github" if fetch.get("via") == "github" else str(fetch.get("via") or "fetch")
+        parts.append(f"{source} error: {str(errors[-1])[:200]}")
+    if fetch.get("proxy_errors"):
+        parts.append(f"proxy error: {str(list(fetch['proxy_errors'])[-1])[:160]}")
     if record.get("reason"):
         parts.append(f"reason: {str(record['reason'])[:160]}")
     return "; ".join(parts)
+
+
+def mirror_kick_tool(env: Mapping[str, str], home: Path | None = None) -> Path:
+    """The glaeda-git-mirror a kick starts: GLAEDA_GIT_MIRROR_BIN, else the install its LaunchAgent runs
+    (glaeda-mini-setup: ~/.local/bin/glaeda-git-mirror), else the copy staged with the runner files. A nightly-only
+    Mac has no staged copy, so looking only there left its kick with no tool (2026-11-28)."""
+    if env.get(MIRROR_KICK_ENV):
+        return Path(env[MIRROR_KICK_ENV])
+    installed = (home or Path.home()) / ".local/bin/glaeda-git-mirror"
+    if installed.is_file():
+        return installed
+    return staged_data_path("glaeda-git-mirror", MIRROR_KICK_ENV)
 
 
 def mirror_miss_kick(repo: str | None, mirror: Path = MIRROR_DIR, environ: Mapping[str, str] | None = None,
@@ -7224,8 +7241,7 @@ def mirror_miss_kick(repo: str | None, mirror: Path = MIRROR_DIR, environ: Mappi
         except (OSError, ValueError):
             record = None
         note = f"the mirror lacks this run's {ref[len('refs/heads/'):]} {sha[:12]}: {mirror_record_note(record)}"
-        tool = Path(env[MIRROR_KICK_ENV]) if env.get(MIRROR_KICK_ENV) else staged_data_path("glaeda-git-mirror",
-                                                                                          MIRROR_KICK_ENV)
+        tool = mirror_kick_tool(env)
         if not tool.is_file():
             return f"{note}; no glaeda-git-mirror at {tool} to start a pass"
         argv = [sys.executable, os.fspath(tool), "--apply"]
