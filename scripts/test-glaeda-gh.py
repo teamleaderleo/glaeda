@@ -34486,6 +34486,20 @@ class LandTest(Base):
                           ("tests", "no_base_red")], rows)
         self.assertEqual(more, 0)
 
+    def test_an_unexcused_check_whose_run_tested_a_stale_base_is_stale_tested_base(self):
+        # 2026-11-29 04:32Z, an hq PR's run tested a merge ref built on main from 2 h earlier, red on a lint main fixed
+        # 38 s later; it was judged against a newer main pass and logged no_base_red. cmux's base excuse now says
+        # "tested a stale base"; that is its own kind, not the head's red.
+        why = ("land-judge: refused: base_red_excuse.py exit 1: not excused: 'Skill test scope' tested a stale base: "
+               "its run 46225155256 merged this head into 399b8bfa0000, behind 787f6f2f0000, the commit base run "
+               "46227251660 passed it at, so that pass does not judge it; merge the main base and rerun (the tree "
+               "that will land), never fix it on this head\n"
+               "not excused: 'tests' is not red on main run 45841773842 (success)")
+        rows, more = gg.land_unexcused(why)
+        self.assertEqual([(r["name"], r["kind"]) for r in rows],
+                         [("Skill test scope", "stale_tested_base"), ("tests", "no_base_red")], rows)
+        self.assertEqual(more, 0)
+
     def test_a_judgment_logs_the_wait_it_ended(self):
         # "woke" alone did not say which wait's timer ran (queue host, 2026-11-22: 42 checks_running rows why=woke).
         self.pr(LA)
@@ -34577,6 +34591,18 @@ class LandTest(Base):
         self.w.answers.append(wait())
         self.tick()
         self.assertEqual(len(self.w.explains()), first + 1)
+
+    def test_a_check_starting_to_run_is_no_change_but_finishing_is(self):
+        # queued -> in_progress moves no verdict (land_judge reads both as "still running"); it used to move the wake's
+        # fingerprint and judge again (explain_unmoved_fp_moved: 10 of 20 no-op judgments on one host, 2026-11-29).
+        def fp(status, conclusion=""):
+            return gg.land_fingerprint({"data": {"headRefOid": LA, "state": "OPEN", "mergeable": "MERGEABLE",
+                                                 "checks": [{"workflow": "w", "name": "j", "status": status,
+                                                             "conclusion": conclusion}]}})
+        self.assertEqual(fp("QUEUED"), fp("IN_PROGRESS"))
+        self.assertEqual(fp("PENDING"), fp("WAITING"))
+        self.assertNotEqual(fp("IN_PROGRESS"), fp("COMPLETED", "SUCCESS"))
+        self.assertNotEqual(fp("COMPLETED", "SUCCESS"), fp("COMPLETED", "FAILURE"))
 
     def test_land_status_never_prints_the_unmoved_total_without_its_split(self):
         # A count whose name reads as waste has to say which half is skippable, in the line that prints it.
