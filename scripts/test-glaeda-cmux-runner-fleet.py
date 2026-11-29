@@ -21,7 +21,8 @@ TOOL = ROOT / "scripts" / "glaeda-cmux-runner-fleet"
 # What the tool needs beside itself: the staged files and the labels module. Each test runs a copy from its own
 # git checkout with a local bare origin, so HEAD and origin's main are whatever the test makes them.
 CHECKOUT_FILES = ("glaeda-cmux-runner-fleet", "glaeda-cmux-runner", "glaeda-cmux-runner-hook",
-                  "glaeda_fleet_labels.py", "glaeda_reservation.py", "glaeda-promotion-admit")
+                  "glaeda_fleet_labels.py", "glaeda_reservation.py", "glaeda-promotion-admit",
+                  "glaeda-runner-daemon-root")
 TOKEN = "AAAREGTOKEN123"
 MANIFEST = {
     "defaults": {"xcode": {"apps": [{"path": "/Applications/Xcode_26.6.app", "version": "26.6", "build": "17F113"}]},
@@ -106,6 +107,15 @@ if "--apply" in remote and host in os.environ.get("FAKE_LAUNCHCTL_FAILS", "").sp
 if "--apply" in remote and "--uninstall" not in remote and host in os.environ.get("FAKE_REGISTER_FAILS", "").split(","):
     print(json.dumps({{"actions": [{{"kind": "register", "state": "failed"}}, {{"kind": "verify", "state": "skipped"}}]}}))
     sys.exit(1)
+if "--apply" in remote and "--instance " in remote and not os.path.exists(log + ".rootdone." + host):
+    k = remote.split("--instance ")[1].split()[0]
+    if host + ":" + k in os.environ.get("FAKE_ROOT_STEP", "").split(","):  # ROOT_STEP_FLEET_SUDO: a password host
+        note = ("ROOT STEP NEEDED: install the daemon. sudo here asks for a password and an apply has no tty; ... "
+                "{{ echo 'set -- cmux " + k + "'; cat scripts/glaeda-runner-daemon-root; }} | fleet-sudo " + host + " -f -")
+        print(json.dumps({{"actions": [{{"kind": "register", "state": "unchanged", "name": host + "-glaeda-" + k}},
+                                       {{"kind": "verify", "state": "ok"}},
+                                       {{"kind": "root-step", "state": "failed", "staged": True, "note": note}}]}}))
+        sys.exit(1)
 if "--apply" in remote:
     time.sleep(float(os.environ.get("FAKE_APPLY_S", "0")))
     k = remote.split("--dedicated ")[1].split()[0] if "--dedicated " in remote else remote.split("--instance ")[1].split()[0]
@@ -115,6 +125,17 @@ if "--apply" in remote:
                                    {{"kind": "verify", "state": "ok" if ok else "failed"}}]}}))
     sys.exit(0 if ok else 1)
 sys.exit(0)
+"""
+FAKE_FLEET_SUDO = """#!{python}
+import json, os, sys
+log = os.environ["FAKE_LOG"]
+data = sys.stdin.read()
+open(log, "a").write(json.dumps({{"tool": "fleet-sudo", "argv": sys.argv[1:], "stdin": data[:200]}}) + "\\n")
+rc = int(os.environ.get("FAKE_FLEET_SUDO_RC", "0"))
+if rc:
+    sys.stderr.write("fleet-sudo: refused: not a fleet mini\\n"); sys.exit(rc)
+open(log + ".rootdone." + sys.argv[1], "w").write(data.splitlines()[0])
+print("com.teamleaderleo.glaeda.cmux-runner.2: state = running")
 """
 FAKE_SCP = """#!{python}
 import json, os, sys
@@ -181,7 +202,7 @@ class FleetTest(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         bin_dir = self.dir / "bin"
         bin_dir.mkdir()
-        for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("gh", FAKE_GH)):
+        for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("gh", FAKE_GH), ("fleet-sudo", FAKE_FLEET_SUDO)):
             path = bin_dir / name
             path.write_text(body.format(python=sys.executable, token=TOKEN))
             path.chmod(0o755)
@@ -317,6 +338,38 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(text.returncode, 0, text.stderr)
         self.assertIn("listeners 2 (declared runners exceed it)", text.stdout)
         self.assertIn("(110 free + 20 in runners' _work - 100 floor) / 15 GiB per runner", text.stdout)
+
+    def test_a_root_step_runs_once_per_member_through_fleet_sudo_then_reapplies(self) -> None:
+        """ROOT_STEP_FLEET_SUDO: the gateway and small runners' applies fail with a ROOT STEP note on a password
+        host; the driver pipes this checkout's glaeda-runner-daemon-root to fleet-sudo once for both, never a tty
+        sudo, and re-applies them."""
+        result = self.fleet("--apply", FAKE_ROOT_STEP="mini-a:2,mini-a:3")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rows = {r["member"]: r for r in json.loads(result.stdout)["members"]}
+        inst = {i["instance"]: i for i in rows["mini-a"]["instances"]}
+        self.assertEqual((inst[2]["state"], inst[3]["state"]), ("create/ok", "create/ok"))
+        self.assertEqual(inst[2]["rootStep"], "root step ran via fleet-sudo")
+        self.assertNotIn("rootStep", inst[0])
+        sudo = [c for c in self.calls() if c["tool"] == "fleet-sudo"]
+        self.assertEqual([c["argv"] for c in sudo], [["mini-a", "-f", "-"]], "one root step per member")
+        self.assertTrue(sudo[0]["stdin"].startswith("set -- cmux 2 3\n#!/bin/bash"), sudo[0]["stdin"])
+        self.assertFalse(any(c["tool"] == "ssh" and "sudo" in c["remote"] and "-t" in c["remote"].split()
+                             for c in self.calls()))
+        applies = [c for c in self.calls() if c["tool"] == "ssh" and "--apply" in c["remote"]
+                   and c["host"] == "mini-a"]
+        self.assertEqual(len(applies), 6, "four instances, then 2 and 3 again")
+
+    def test_a_refused_root_step_keeps_the_failure_and_says_why(self) -> None:
+        result = self.fleet("--apply", FAKE_ROOT_STEP="mini-a:2", FAKE_FLEET_SUDO_RC="2")
+        rows = {r["member"]: r for r in json.loads(result.stdout)["members"]}
+        inst = {i["instance"]: i for i in rows["mini-a"]["instances"]}
+        self.assertEqual(rows["mini-a"]["action"], "failed")
+        self.assertIn("root step via fleet-sudo failed (exit 2): fleet-sudo: refused", inst[2]["state"])
+        off = self.fleet("--apply", FAKE_ROOT_STEP="mini-b:2", GLAEDA_FLEET_NO_ROOT_STEP="1")
+        rows = {r["member"]: r for r in json.loads(off.stdout)["members"]}
+        self.assertIn("root step not run: $GLAEDA_FLEET_NO_ROOT_STEP is set",
+                      {i["instance"]: i for i in rows["mini-b"]["instances"]}[2]["state"])
+        self.assertEqual([c["argv"][0] for c in self.calls() if c["tool"] == "fleet-sudo"], ["mini-a"])
 
     def test_apply_every_instance_in_parallel_with_piped_tokens(self) -> None:
         start = time.monotonic()
