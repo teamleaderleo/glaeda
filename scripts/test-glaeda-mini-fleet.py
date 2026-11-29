@@ -4245,6 +4245,19 @@ class RepairTests(unittest.TestCase):
         self.assertIn("111111111111->222222222222", row)
         self.assertIn("eligible", row)
 
+    def test_a_drain_that_times_out_starts_the_runners_it_stopped_again(self) -> None:
+        # runner_hold refuses at the first runner still in a job past the bound, after stopping the ones before it.
+        # The renewal gives up at "drain"; the runners it held start again (if-eligible), or every retry on a busy
+        # host holds one more (cmux25, 2026-11-29: 17 of 24 held).
+        code, out, calls = run_command({"build-mini-1": on_candidate()}, "--yes", command="repair",
+                                       manifest=self.manifest, ssh_codes={"runner_hold 2400": 1})
+        self.assertEqual(code, 1, out)
+        remotes = [remote_call(c[1]) for c in calls]
+        hold = next(i for i, r in enumerate(remotes) if "runner_hold" in r)
+        self.assertEqual([r for r in remotes[hold + 1:] if "runner_release" in r],
+                         ["lock none; runner_release if-eligible"])
+        self.assertEqual(calls_to(calls, ENROLL), [])
+
     def test_an_adoption_that_differs_is_named_and_left_quarantined(self) -> None:
         error = {"error": "this node is not covered by the class m4pro-48 acceptance; run accept-local on it instead. "
                           'Differs in: toolchain.rustc (here "rustc 1.90.0", class "rustc 1.89.0"); '

@@ -6773,6 +6773,38 @@ class GlaedaDiskTest(unittest.TestCase):
             glaeda = next(f for f in fams if gd.runner_temp_runner(f).name == "actions-runner-glaeda")
             self.assertTrue(gd.runner_job_live(gd.runner_temp_runner(glaeda), gd.command_lines()))
 
+    def test_a_dedicated_runners_temp_stays_while_its_runner_has_a_job(self) -> None:
+        """A live job's read-only pinned tools sit untouched for hours (a fleet Mac's dedicated runner, 2026-11-29: the
+        probe job's $RUNNER_TEMP/job-tools went 1.8 h in, 22/22 rows tools_manifest_changed). Idle by age, they stay
+        while the dedicated runner has a Runner.Worker; once it has none they go as before."""
+        home = self.root / "home"
+        for name in ("actions-runner-glaeda-hq-fleet-route", "actions-runner-glaeda-hq-fleet-route-lan"):
+            runner = home / name
+            (runner / "glaeda-hooks").mkdir(parents=True)
+            (runner / ".runner").write_text("{}")
+            (runner / "glaeda-hooks/dedicated-admit.sh").write_text("#!/bin/sh\n")
+            make(runner / "_work/_temp/job-tools", age_hours=8)
+        with mock.patch.object(gd, "HOME", home), mock.patch.object(gd, "DARWIN", True):
+            fams = [f for f in gd.default_families() if f.id == gd.DEDICATED_RUNNER_TEMP]
+        self.assertEqual(len(fams), 2)
+        live, idle = ("actions-runner-glaeda-hq-fleet-route/_work/_temp/job-tools",
+                      "actions-runner-glaeda-hq-fleet-route-lan/_work/_temp/job-tools")
+        cmds = f"{home}/actions-runner-glaeda-hq-fleet-route/bin/Runner.Worker spawnclient 1 2\n"
+        gd.process_evidence = lambda: ([], cmds)
+        for mode in ("pressure", "sweep"):
+            with self.subTest(mode=mode), mock.patch.object(gd, "ACTIVITY_MODE", mode):
+                v = {os.fspath(Path(i.path).relative_to(home)): (i.verdict, i.reasons) for i in gd.survey(fams, 6, 0)}
+                self.assertEqual(v[live], ("in-use", ["actions-runner-glaeda-hq-fleet-route is running a job "
+                                                      "(Runner.Worker)"]))
+                self.assertEqual(v[idle][0], "reclaimable")
+        # apply: a job taken since the survey keeps it (the fresh ps before each delete)
+        with mock.patch.object(gd, "ACTIVITY_MODE", "pressure"):
+            gd.process_evidence = lambda: ([], "")
+            items = [i for i in gd.survey(fams, 6, 0) if i.verdict == "reclaimable"]
+        self.assertEqual(len(items), 2)
+        fam = next(f for f in fams if gd.runner_temp_runner(f).name == "actions-runner-glaeda-hq-fleet-route")
+        self.assertTrue(gd.runner_job_live(gd.runner_temp_runner(fam), cmds))
+
     @twelve_hour_ages
     def test_stale_runner_checkouts_go_above_the_floor_and_without_one(self) -> None:
         """Old runner work dirs go by age: a checkout no job used for DEFAULT_AGE_HOURS goes whatever the free space,
@@ -17734,6 +17766,34 @@ class PressureHeldBytesTest(unittest.TestCase):
             rec = [json.loads(line) for line in self.receipt().read_text().splitlines()]
             self.assertEqual([r["outcome"] for r in rec], ["reclaimed"])
             self.assertIn(gd.WORKER_BUILD_OUTPUT_REASON, rec[0]["reasons"])
+
+    def test_the_workers_cargo_target_has_no_age_window_on_a_fleet_mini_under_pressure(self) -> None:
+        # cmux19-22 (2026-11-29) sat at 7-26 GiB free, under the 50 GiB a lent build needs, while cmux-tui-target
+        # (4-14 GiB, idle 0.1-0.8 h) read "recent: inside its 1h window" and every pressure pass freed 0 bytes
+        cache = self.root / "cache"
+        target = self.cargo_target(cache / "cmux-tui-target", hours=0.2)
+        (cache / "other").mkdir()  # not build output: its family's window still holds it
+        self.age(cache / "other", 0.2)
+        hq = gd.hq_cache_family(cache)
+        artifacts = gd.Family("fleet-artifacts", cache, True, "rebuild", depth=1, files=True,
+                              reference_root=self.root, platform="macos")
+        with mock.patch.object(gd, "owner_retired", return_value=False), \
+                mock.patch.object(gd, "family_git_state", return_value="unchecked"), \
+                mock.patch.object(gd, "PRESSURE_WORKER_BUILD_OUTPUT", True):
+            held = self.verdicts([hq, artifacts])
+            self.assertEqual(held[("fleet-artifacts", "cmux-tui-target")].verdict, "recent",
+                             "off a fleet mini its window still holds it")
+            with mock.patch.object(gd, "BUILD_CACHES_UNWINDOWED", True):
+                on = self.verdicts([hq, artifacts])
+                for fid in (hq.id, "fleet-artifacts"):
+                    item = on[(fid, "cmux-tui-target")]
+                    self.assertEqual(item.verdict, "reclaimable", (fid, item.reasons))
+                    self.assertIn(gd.WORKER_BUILD_OUTPUT_REASON, item.reasons)
+                self.assertNotEqual(on[("fleet-artifacts", "other")].verdict, "reclaimable")
+                with mock.patch.object(gd, "process_evidence",
+                                       return_value=([], f"cargo build --target-dir {target}\n")):
+                    self.assertEqual(self.verdicts([hq])[(hq.id, "cmux-tui-target")].verdict, "in-use",
+                                     "a live build still keeps it")
 
     def test_the_workers_per_source_targets_dir_is_build_output_under_pressure(self) -> None:
         # the hq worker's layout: cache/cmux-tui-target/src-<hash> is the CARGO_TARGET_DIR, with .rustc_info.json and

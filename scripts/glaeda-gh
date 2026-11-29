@@ -18346,7 +18346,16 @@ LAND_CI_START = 600.0  # how long the repo's own pull_request run may take to ap
 LAND_JUDGE_BASE_MERGED = re.compile(r"checks still running at ([0-9a-f]{40}): (?:the base )?\S+ \([0-9a-f]{7,40}\) "
                                     r"was merged into the PR\b")
 LAND_STEP_NEXT_UPDATE = re.compile(r"\bnext: (?:gh pr update-branch \d+|gh api -X PUT \S*/pulls/\d+/update-branch)")
-LAND_STEP_NEXT_WAIT = re.compile(r"\bnext: glaeda-gh wait pr \S+[^\n;]*?(?:--timeout (\d+))?(?=\s*(?:\(|$|\n|;))")
+# cmux-gh is glaeda-gh under its other name, and the gh shim's train hold (leo-workspace tools/gh_shim_train.py
+# held_line) names its wait as `next: cmux-gh wait pr R#N --until merged --timeout S`, S running to just past the
+# train's fall-back bound, when the same pinned merge goes through directly. Matched only as glaeda-gh, that hold was
+# no named wait: each was counted toward LAND_STEP_STOP as a refused merge, backed off, judged in full again, and the
+# sixth refusal stopped the row merge_refused, green and unmerged. cmux-cp-1, 2026-11-29: cmux#66993 judged ok/merge
+# six times 06:58Z-07:40Z, five "gh-shim-train: not merged, train waiting" and one base-moved race, stopped
+# merge_refused 07:40Z, merged only on a re-queue 07:51Z; cmux#66474 the same 07:19Z-08:11Z, merged 11:13Z; land-pool
+# greenWaitP95S 2064 s (ask-8e527a01f9). Taken as the wait it names, until what it names, the row waits out the
+# train (merged: the cache ends it) or the bound (the merge after it goes through), with no stop and no re-judging.
+LAND_STEP_NEXT_WAIT = re.compile(r"\bnext: (?:glaeda|cmux)-gh wait pr \S+[^\n;]*?(?:--timeout (\d+))?(?=\s*(?:\(|$|\n|;))")
 LAND_STEP_CODE = re.compile(r"\brefused \[([a-z_]+)")
 # A finished PR is never stepped. manaflow-ai/cmuxterm-hq#13226, 2026-11-18: it merged at 07:38Z (squash e2c89417ace1)
 # while this lane VM's copy of it stayed OPEN (every broker refresh refused "read Apps busy"). land_judge judged the
@@ -20046,7 +20055,9 @@ def land_step_named(out: str) -> dict | None:
         return {"kind": "update_branch"}
     wait = LAND_STEP_NEXT_WAIT.search(text)
     if wait:
-        return {"kind": "wait_pr", "timeout_s": float(wait.group(1)) if wait.group(1) else LAND_WAIT_DEFAULT}
+        until = LAND_COMMAND_UNTIL.search(wait.group(0))
+        return {"kind": "wait_pr", "timeout_s": float(wait.group(1)) if wait.group(1) else LAND_WAIT_DEFAULT,
+                "until": until.group(1) if until else "done"}
     return None
 
 
@@ -29770,7 +29781,8 @@ class LandQueue:
             if self.wait_refused(e, head, cls, land_tail(out, 300), land_tail(out, 200)):
                 return None
             self.history(e, "refusal_named", step="wait_pr")
-            self.wait(e, {"kind": "pr", "sha": head, "until": "done", "why": f"{kind} refused: its next is a wait"},
+            self.wait(e, {"kind": "pr", "sha": head, "until": named.get("until") or "done",
+                          "why": f"{kind} refused: its next is a wait"},
                       land_seconds(named.get("timeout_s"), LAND_WAIT_DEFAULT))
             return None
         last = e.get("stepFail") or {}
