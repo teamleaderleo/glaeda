@@ -2447,8 +2447,8 @@ STEP_TABLE_UNLISTED_ENV = "GLAEDA_STEP_TABLE_UNLISTED_ISOLATED"
 
 def job_class(job: str, repo: str | None, home_repo: str = DEFAULT_HOME_REPO,
               workflow: str = "") -> tuple[str, bool]:
-    """The job's class and whether it is pinned to /private/tmp/cmux-ci (an unknown job of the home repo). A
-    SIM_SLOT_JOBS job is a simulator job where this mini's simulator ceiling is above 1 (SIM_DYNAMIC)."""
+    """The job's class and whether no job table names it (an unknown job of the home repo, unlisted_class): as a
+    compile such a job is pinned to /private/tmp/cmux-ci (canonical root 1). A SIM_SLOT_JOBS job is a simulator job where this mini's simulator ceiling is above 1 (SIM_DYNAMIC)."""
     if is_guest(repo, home_repo):
         name = job.lower()
         if name.endswith("-sim") or name.endswith("simulator"):
@@ -2466,17 +2466,44 @@ def job_class(job: str, repo: str | None, home_repo: str = DEFAULT_HOME_REPO,
     if workflow in STEP_TABLE_CALLERS and job not in JOB_CLASSES and os.environ.get(STEP_TABLE_UNLISTED_ENV, "1") != "0":
         # STEP_TABLE_UNLISTED: a job cmux's step table adds builds in its workspace, so it is isolated, not a compile
         return "isolated", False
-    return JOB_CLASSES.get(job, "compile"), job not in JOB_CLASSES
+    if job in JOB_CLASSES:
+        return JOB_CLASSES[job], False
+    return unlisted_class(workflow), True
+
+
+# CANONICAL_ROOT_WORKFLOWS: the cmux workflow files whose jobs build in a canonical root (/private/tmp/cmux-ci*) or
+# the kept DerivedData (cmux .github/workflows and scripts/ci grepped for /private/tmp/cmux-ci,
+# CMUX_CI_CANONICAL_ROOT, CMUX_OWNED_STATE_ROOT and persistent-dd, 2026-11-25; ci.yml calls ci-macos.yml and is
+# the caller file the hook sees). Only an unlisted job of one of these, or of an unknown workflow, is costed as a
+# compile. Any other unlisted job is isolated: it builds in its workspace, so it needs units but no token. Costed
+# as a compile, such a job waited unbounded in "Set up runner" for the persistent-dd and root tokens on a runner
+# whose listener never looks at either (only a root runner's listener checks them, mini_full), and every later job
+# on the mini queued behind it (fair_turn): on 2026-11-25 the new pr-router.yml step-table jobs and billing.yml
+# ios-billing took the Mac PR setup-wait p95 from about 15 min to 2 h (docs/handbook
+# job-handed-to-a-runner-that-cannot-start-it.md in cmuxterm-hq).
+CANONICAL_ROOT_WORKFLOWS = frozenset({
+    "app-host-test-rerun.yml", "ci.yml", "ci-macos.yml", "main-compile-probe.yml", "nightly.yml",
+    "seed-derived-data.yml", "seed-swiftpm-manifests.yml", "test-e2e.yml"})
+
+
+def unlisted_class(workflow: str) -> str:
+    """The class of a home-repo job no job table names: a compile in a CANONICAL_ROOT_WORKFLOWS file or an unknown
+    one (the safe side for a job that uses the kept DerivedData or a root), else isolated (no token to wait for)."""
+    return "compile" if not workflow or workflow in CANONICAL_ROOT_WORKFLOWS else "isolated"
 
 
 def unlisted_job_note(workflow: str, job: str) -> str:
-    """What a home-repo job that no job table names is told once, before it waits (UNLISTED_JOB). It is costed as a
-    compile, the safe side for a job that does use the kept DerivedData or a root, and a long wait for a job that
-    uses neither (TREE_BUILD): the line names the table to list it in, so the job's own log says why it queued."""
-    units, tokens = CLASS_COST["compile"]
-    return (f"{workflow or 'an unknown workflow'} {job or 'job'} is in no job table of this hook, so it is costed as "
-            f"a compile: {units} units and the {' and '.join(tokens)} tokens (canonical root 1). If it builds only "
-            "in its workspace, list it in WORKFLOW_JOB_CLASSES")
+    """What a home-repo job that no job table names is told once, before it waits (UNLISTED_JOB): the class it was
+    given (unlisted_class) and the table to list it in, so the job's own log says why it queued."""
+    klass = unlisted_class(workflow)
+    units, tokens = CLASS_COST[klass]
+    if tokens:
+        return (f"{workflow or 'an unknown workflow'} {job or 'job'} is in no job table of this hook, so it is costed "
+                f"as a compile: {units} units and the {' and '.join(tokens)} tokens (canonical root 1). If it builds "
+                "only in its workspace, list it in WORKFLOW_JOB_CLASSES")
+    return (f"{workflow} {job or 'job'} is in no job table of this hook; {workflow} is not one of "
+            f"CANONICAL_ROOT_WORKFLOWS, so it is costed as {klass}: {units} units and no token. If it uses a "
+            "canonical root or the kept DerivedData, list it in WORKFLOW_JOB_CLASSES")
 
 
 def job_units(klass: str, job: str, repo: str | None, home_repo: str = DEFAULT_HOME_REPO, workflow: str = "") -> int:
@@ -8360,7 +8387,7 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
             return False, note
         return False, waiter_why(host_lock, passed)
 
-    # pinned: home-repo workflows the hook does not know use /private/tmp/cmux-ci itself
+    # pinned: home-repo jobs the hook does not know, costed as a compile (unlisted_class), use /private/tmp/cmux-ci
     try:
         capacity_dir.mkdir(parents=True, exist_ok=True)
         share_fleet_path(capacity_dir)
@@ -9003,6 +9030,7 @@ class RunnerScope(NamedTuple):
     sim: bool = False  # --sim-runner (SIM_FIRST): the sim-first runner listens on a full mini
     small: bool = False  # --small-runner (SMALL_ONLY): SMALL_JOBS only, its disk hold is theirs (SMALL_JOB_DISK_GIB)
     waiter_yields: bool = False  # --yield-to-waiters (YIELD_TO_WAITERS): a dedicated gate holds off for host.lock waiters
+    trusted_nightly: bool = False  # --trusted-next-nightly: NEXT's build-nightly-app route (NIGHTLY_ALONE exempts it)
 
 
 def reserve_token(scope: RunnerScope | None) -> str | None:
@@ -9700,6 +9728,65 @@ def exclusive_claim(capacity_dir: Path) -> str | None:
     return None
 
 
+# NIGHTLY_ALONE (Leo, 2026-11-12, on light jobs holding up the nightly: "Nothing else on it: no light jobs on that
+# machine during a nightly" and "THE WHOLE POINT IS \"WHEN IT'S IDLE\""): a Mac whose dedicated builder
+# (runner.dedicated: the nightly-only and trusted nightly runners) runs a job runs nothing else meanwhile, and its
+# other runners take work again the moment that job ends. A dedicated builder holds nothing in the capacity ledger
+# (dedicated_admission), so before this the pool runners beside it never saw it: on ultra2, 2026-11-13 06:57Z, the
+# nightly's build-nightly-app ran on its nightly-only-xl runner while four of its pool runners ran PR jobs (a Debug
+# xcodebuild, an optchat-chief cargo build) and the idle catch-up, at load 53.
+#   - the listener gate of every other runner on the Mac (Gate.nightly_alone) stops an idle listener while the
+#     builder has a job, and a busy one as its job ends (JOB_END_FREEZE), so GitHub hands the job to another Mac;
+#   - job-started (the backstop for a job handed over in the gap) waits NIGHTLY_ALONE_WAIT_S at most for the
+#     builder's job to end, then admits with a note: a busy Mac makes a job slower, never fails it;
+#   - glaeda-idle-warm starts no catch-up while it runs and stops a running one (its nightly_waiter watch).
+# The nightly's own runners never wait for it: a dedicated runner, the nightly slot and the trusted signing runner,
+# and a nightly-tier job on any runner. A job already running when the builder starts finishes; nothing preempts it.
+NIGHTLY_ALONE_WAIT_S = 900.0
+NIGHTLY_ALONE_READ_S = 10.0  # how long a gate keeps its reading (Gate.nightly_alone): a ps per runner per this
+
+
+def nightly_running(home: Path, skip: Path | None = None, commands: list[str] | None = None) -> str | None:
+    """Why no other job starts on this Mac now (NIGHTLY_ALONE): a dedicated builder (or a --trusted-next-nightly runner,
+    NEXT's app build route) under home other than skip has a Runner.Worker, or None. commands is every process's
+    command line (read afresh when None); a failed read raises."""
+    builders = [runner for runner in sorted(home.glob("actions-runner-glaeda*"))
+                if runner.is_dir() and not (skip is not None and os.path.realpath(runner) == os.path.realpath(skip))
+                and (runner_scope(runner).dedicated or runner_scope(runner).trusted_nightly)]
+    if not builders:
+        return None
+    if commands is None:
+        commands = subprocess.run(["/bin/ps", "-axww", "-o", "command="], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=30, check=True).stdout.splitlines()
+    for runner in builders:
+        if any(runner_worker(runner, command) for command in commands):
+            return f"the nightly builder {runner.name} runs a job on this Mac, so nothing else starts here"
+    return None
+
+
+def yield_to_nightly(home: Path, owner: Any, cap: float = NIGHTLY_ALONE_WAIT_S, skip: Path | None = None) -> str:
+    """job-started's NIGHTLY_ALONE backstop: wait while a dedicated builder here has a job, cap seconds at most.
+    Returns "" when none ran, ABANDONED when the job is cancelled meanwhile, else a note for the admission log. A
+    process table that cannot be read waits for nothing."""
+    start, shown = time.monotonic(), ""
+    while True:
+        try:
+            why = nightly_running(home, skip)
+        except Exception:  # noqa: BLE001
+            return ""
+        waited = time.monotonic() - start
+        if why is None:
+            return f"waited {waited:.0f} s for the nightly builder's job to end (NIGHTLY_ALONE)" if shown else ""
+        if owner is not None and owner.gone():
+            return ABANDONED
+        if waited >= cap:
+            return f"{why}; admitted anyway after {waited:.0f} s, its bound (NIGHTLY_ALONE_WAIT_S)"
+        if why != shown:
+            print(f"{PREFIX}: waiting: {why}; this job starts once it ends, {cap:g} s at most", flush=True)
+            shown = why
+        time.sleep(min(ADMIT_POLL_S, max(0.0, cap - waited)))
+
+
 def yield_to_exclusive(capacity_dir: Path, owner: Any, cap: float | None) -> tuple[bool, str]:
     """(True, "") once no signing job wants or holds this mini, (False, why) after cap seconds
     (YIELD_TO_EXCLUSIVE_WAIT_S when None), or (False, ABANDONED) when the job is cancelled meanwhile."""
@@ -9819,7 +9906,8 @@ def runner_scope(runner_dir: Path) -> RunnerScope:
                        fast, session, fresh, dedicated, nightly, gateway,
                        re.search(r"\s--trusted-next-signing(?:\s|$)", text) is not None,
                        dedicated and re.search(r"\s--yield-to-exclusive(?:\s|$)", text) is not None, sim, small,
-                       dedicated and re.search(r"\s--yield-to-waiters(?:\s|$)", text) is not None)
+                       dedicated and re.search(r"\s--yield-to-waiters(?:\s|$)", text) is not None,
+                       re.search(r"\s--trusted-next-nightly(?:\s|$)", text) is not None)
 
 
 def eligibility_scope(runner_dir: Path) -> tuple[str, str | None] | None:
@@ -12877,6 +12965,8 @@ class Gate:
             # (YIELD_TO_WAITERS)
             return (self.low_disk() or self.dedicated_toolchain() or self.exclusive_yield()
                     or self.fleet_build_yield() or self.waiter_yield())
+        if alone := self.nightly_alone():
+            return alone
         self.cap_sample(time.monotonic())  # HOST_LOAD_CAP reads load whatever holds the gate now
         why = self.host_claim()
         if why is None and self.yields_to_waiters() and self.waiters_due():
@@ -12986,6 +13076,25 @@ class Gate:
         except Exception:  # noqa: BLE001
             return None
         return f"{why}; the next signing job goes to the other signing Mac" if why else None
+
+    def nightly_alone(self, fresh: bool = False) -> str | None:
+        """NIGHTLY_ALONE at the listener: why this runner takes no job now (a dedicated builder on this Mac has one),
+        or None. The nightly's own runners (a dedicated runner, the nightly slot, the trusted nightly and signing
+        runners) are never held. A process table that cannot be read holds nothing: job-started still waits.
+        A reading is kept NIGHTLY_ALONE_READ_S (one ps per runner per that, not per poll) unless fresh."""
+        scope = runner_scope(self.runner_dir)
+        if scope.dedicated or scope.nightly or scope.trusted_signing or scope.trusted_nightly:
+            return None
+        now = time.monotonic()
+        cached = getattr(self, "_nightly_alone", None)
+        if not fresh and cached is not None and now - cached[0] < NIGHTLY_ALONE_READ_S:
+            return cached[1]
+        try:
+            why = nightly_running(self.runner_dir.parent, self.runner_dir)
+        except Exception:  # noqa: BLE001
+            why = None
+        self._nightly_alone = (now, why)
+        return why
 
     def blocking_waiters(self) -> set[int]:
         """The fleet builds waiting for the host that this gate yields to. On the nightly slot, a waiter its jobs may
@@ -13570,6 +13679,8 @@ class Gate:
             return drain
         if runner_scope(self.runner_dir).dedicated:
             return self.claimed()
+        if alone := self.nightly_alone(fresh=True):
+            return alone
         self.cap_sample(time.monotonic())  # HOST_LOAD_CAP reads load whatever holds the gate now
         why = self.host_claim()
         if why is None and self.waiting:
@@ -13723,7 +13834,7 @@ class Gate:
                 self.evict_in_background(path, max(floor, peak, aim))
                 # the same words every poll: the gate logs a hold again only when its reason changes
                 return (f"disk full: under {full_gib:g} GiB, where no job of this runner fits; "
-                        "reclaiming (DISK_FULL_NO_LISTEN)")
+                        f"reclaiming (DISK_FULL_NO_LISTEN){disk_holders()}")
             # RUNNER_JOBS_HOLD: the jobs in flight here still have their measured disk to write, so a listener that
             # takes one more job where their writes and its own do not fit sends every job on the mini into ENOSPC
             # (cmux22, 2026-11-22 19:16Z: 1.3 GiB free with 7 runner jobs; daemon tests failed out of disk on cmux17
@@ -14820,7 +14931,7 @@ class Gate:
                 self.watching, self.job_waited, self.freeze_at_exit, self.job_request = (), False, False, None
                 ending = self.job_end() if self.job_ending else None
                 if (why := self.draining() or self.low_disk() or self.suite_first() or self.still_waiting() or self.still_reserved()
-                        or self.exclusive_yield() or self.fleet_build_yield() or ending):
+                        or self.exclusive_yield() or self.fleet_build_yield() or self.nightly_alone(fresh=True) or ending):
                     if not listener_went_online(self.runner_dir) or eligibility_hold(ending):  # INELIGIBLE_STOPS_NOW
                         self.unclaim()
                         self.stop(why, finished)
@@ -14847,7 +14958,8 @@ class Gate:
                     self.waiting, self.waiting_at = self.blocking_waiters(), time.monotonic()
                 # RUNNER_DRAIN stops it at the job's end too, and so does a signing job's claim (exclusive_yield):
                 # a job that ends while the signing job waits for the drain is the one a queued job replaces at once
-                reserved = self.still_reserved() or self.draining() or self.exclusive_yield() or self.fleet_build_yield()
+                reserved = (self.still_reserved() or self.draining() or self.exclusive_yield() or self.fleet_build_yield()
+                            or self.nightly_alone())
                 # A disk floor is advisory cleanup only: never watch or freeze a Worker for it. A full disk
                 # (DISK_FULL_NO_LISTEN) is not a floor: the next job would fail there, so the listener stops at this
                 # job's end as for a reservation, and starts again once reclaim or the other jobs' ends free room.
@@ -17325,6 +17437,36 @@ def disk_run_log() -> Path:
                           else ".local/state/glaeda/disk-runs.jsonl")
 
 
+def disk_holders(log: Path | None = None) -> str:
+    """DISK_FULL_HOLDERS: who holds a full disk, for DISK_FULL_NO_LISTEN's reason: the biggest families glaeda-disk's
+    newest pressure pass that ran (its RUN_LOG line) found and could not reclaim, with their GiB
+    ("; held by: hot-verify-cache 2.8 GiB, ..."), or "" with no such line. A bare DISK_FULL_NO_LISTEN named no owner,
+    so a gui runner held off for hours (a display Mac, 2026-11-28 22:41Z to 2026-11-29 02:0xZ) sent each reader to du the
+    disk by hand. The words change only when a pass's findings do, so the gate still logs the hold once per change."""
+    try:
+        with (log or disk_run_log()).open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            start = max(0, f.tell() - 262144)
+            f.seek(start)
+            lines = f.read().decode("utf-8", "replace").splitlines()[1 if start else 0:]
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("mode") != "pressure" or row.get("skipped"):
+            continue
+        blocked = row.get("blocked")
+        if not isinstance(blocked, dict):
+            return ""
+        held = [(str(k), float(v)) for k, v in blocked.items() if isinstance(v, (int, float)) and v > 0]
+        held.sort(key=lambda kv: -kv[1])
+        return ("; held by: " + ", ".join(f"{k} {v:g} GiB" for k, v in held[:3])) if held else ""
+    return ""
+
+
 def disk_config_sha256(disk: str | None) -> str | None:
     """glaeda-disk's config_sha256 for the glaeda-disk this hook runs: its bytes and disk-policy.json's."""
     if disk is None:
@@ -18099,6 +18241,19 @@ def main(argv: list[str] | None = None) -> int:
                       + ("holding every other admission here meanwhile, then is refused so the run's Blacksmith job "
                          "signs" if drain_bound == SIGNING_DRAIN_WAIT_S else
                          "then is refused so its re-run takes Blacksmith"), flush=True)
+            if (tier != TIER_NIGHTLY and claim_class != EXCLUSIVE_CLASS and not args.nightly_runner
+                    and not args.trusted_next_signing and not args.trusted_next_nightly and not args.dedicated_admit):
+                # NIGHTLY_ALONE's backstop: the gate held this runner off while the nightly builder ran, but a job
+                # can be handed over in the gap between its look and the builder's start
+                alone_started = time.monotonic()
+                own = Path(os.path.abspath(__file__)).parent.parent  # <runner>/glaeda-hooks/<this hook>
+                alone = yield_to_nightly(own.parent, owner, skip=own)
+                if alone == ABANDONED:
+                    return abandoned()
+                if alone:
+                    print(f"{PREFIX}: {alone}", flush=True)
+                if cap is not None:  # one setup budget: the nightly's wait counts against it too
+                    cap = max(0.0, cap - (time.monotonic() - alone_started))
             if cap is not None and disk_low_waited[0] > 0:
                 cap = max(0.0, cap - disk_low_waited[0])  # one setup budget: the disk turn's wait counts against it
             if tier == TIER_NIGHTLY:

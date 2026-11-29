@@ -3157,6 +3157,21 @@ GITHUB_OPENER = urllib.request.build_opener(NoRedirect, EdgeHTTPSHandler)
 CONTROLLER_CONNECT_DEADLINE = threading.local()
 
 
+def controller_gunzip(body: bytes) -> bytes:
+    """A controller answer's gzip body, decompressed to at most MAX_BODY bytes (ValueError past it or when corrupt):
+    the cap stays on what is parsed, not only on what crossed the wire."""
+    inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        out = inflate.decompress(body, MAX_BODY + 1)
+    except zlib.error as error:
+        raise ValueError(f"controller gzip body: {error}") from None
+    if len(out) > MAX_BODY or inflate.unconsumed_tail:
+        raise ValueError("controller gzip body past MAX_BODY")
+    if not inflate.eof:
+        raise ValueError("controller gzip body truncated")
+    return out
+
+
 class ControllerConnect:
     """A connect deadline of its own; the request's timeout then covers the reads."""
 
@@ -5483,6 +5498,9 @@ class Controller:
     def get(self, path: str, timeout: float | None = None) -> dict:
         """One JSON answer. Raises NoReceiver (404, 503) or WatchError."""
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        # gzip: a 205 KB rollup is 24 KB gzipped; over a 180 ms path its plain transfer alone took 0.9-2.3 s
+        # against CONTROLLER_ROLLUP_TIMEOUT 2.0 s (the controller gzips for any client that asks).
+        headers["Accept-Encoding"] = "gzip"
         request = urllib.request.Request(self.base + path, headers=headers)
         try:
             read = CONTROLLER_READ_TIMEOUT if timeout is None else timeout
@@ -5498,7 +5516,11 @@ class Controller:
             CONTROLLER_CONNECT_DEADLINE.seconds = min(CONTROLLER_CONNECT_TIMEOUT, left)
             try:
                 with hard_deadline(deadline), CONTROLLER_OPENER.open(request, timeout=read) as response:
-                    doc = json.loads(response.read(MAX_BODY))
+                    body = response.read(MAX_BODY)
+                    sent = getattr(response, "headers", None)  # a bare file-like answer has none: plain
+                    if sent is not None and (sent.get("Content-Encoding") or "").strip().lower() == "gzip":
+                        body = controller_gunzip(body)
+                    doc = json.loads(body)
             finally:
                 CONTROLLER_CONNECT_DEADLINE.seconds = None
         except urllib.error.HTTPError as error:
@@ -19412,6 +19434,24 @@ LAND_OWN_MERGE_HOWS = frozenset({"merged pinned", "the read after its merge show
 LAND_FAR_HEAD_MOVED_FYI = True
 
 
+# A stop or held stop notice whose PR state went unread (a quota park, a failed read, a stopReadAt kept from an unread
+# pass) and whose requester is a session on another host goes as an inbox fyi, never a wake (LAND_STOP_SETTLE could
+# not rule out a merged PR). The far row is usually an orphan: the requester's own host took the land back
+# (forward_reland) and nothing cancels the copy this host still judges. manaflow-ai/cmux#65427, 2026-11-28: handed
+# off, taken back at its pin and merged at c548df24 at home; the broker host's orphaned row kept judging old heads,
+# and 4 stops reached the requester after its merge notice, each a wake with nothing to act on (24 h of transcripts,
+# 4 of ~423 stops). Leo: "not getting swamped by our own wake-ups, our own tool calls".
+LAND_FAR_UNREAD_STOP_FYI = True
+
+
+def land_far_unread_cls(e: dict, cls: str | None) -> str | None:
+    """CLS for a stop notice of E sent with its PR state unread: an inbox fyi when E's requester is far
+    (LAND_FAR_UNREAD_STOP_FYI), else CLS unchanged."""
+    if LAND_FAR_UNREAD_STOP_FYI and land_requester_far(e):
+        return LAND_FORWARD_FYI_CLASS
+    return cls
+
+
 def land_requester_far(e: dict) -> bool:
     """Whether E's requester is a session on a known other host (land_session_host), never for an unknown one."""
     host, _ = land_session_host(str(e.get("requester") or ""))
@@ -23771,11 +23811,15 @@ class LandQueue:
         log({"event": "land-notice-held", "key": e["key"], "kind": held.get("kind"),
              "code": str((e.get("stop") or {}).get("code") or "")})
 
-    def send_held(self, e: dict, held: dict) -> None:
-        """Under the lock. Send a stop's held notice, its PR read and not over (or unreadable)."""
+    def send_held(self, e: dict, held: dict, unread: bool = False) -> None:
+        """Under the lock. Send a stop's held notice, its PR read and not over (or UNREAD: unreadable, as a far
+        requester's fyi, land_far_unread_cls)."""
         e.pop("stopNotice", None)
         self.save(e)
-        self.notify(e, e.get("requester") or "", str(held.get("msg") or ""), cls=held.get("cls") or None)
+        cls = held.get("cls") or None
+        if unread:
+            cls = land_far_unread_cls(e, cls)
+        self.notify(e, e.get("requester") or "", str(held.get("msg") or ""), cls=cls)
 
     def stop_settle_due(self, e: dict) -> bool:
         """Under the lock. Whether stopped E's PR state is read now (stops_settle): a notice waits on it, or the row
@@ -23815,7 +23859,7 @@ class LandQueue:
                             self.save(e)
                     elif parked:
                         if e.get("stopNotice"):  # sent unread: a park may outlast any wait for its read
-                            self.send_held(e, e["stopNotice"])
+                            self.send_held(e, e["stopNotice"], unread=True)
                     else:
                         due.append(key)
             except Exception as error:  # noqa: BLE001  one bad entry must not stop the others
@@ -23864,7 +23908,7 @@ class LandQueue:
             log({"event": "land-stop-state-unread", "key": e["key"], "why": land_trim(why, 160)})
         held = e.get("stopNotice")
         if held:
-            self.send_held(e, held)
+            self.send_held(e, held, unread=not state)
         else:
             self.save(e)
 
@@ -30231,6 +30275,8 @@ class LandQueue:
             if over is None and self.now - float(e.get("stopReadAt") or 0) > LAND_STOP_STATE_FRESH:
                 self.hold_notice(e, {"msg": msg, "kind": "stop", "cls": cls})
                 return
+            if over is None:  # its state unread since the last pass: a far requester gets an fyi
+                cls = land_far_unread_cls(e, cls)
             e["stopReadAt"] = self.now
             self.save(e)
         self.notify(e, e.get("requester") or "", msg, wake=wake, cls=cls)
@@ -37885,6 +37931,47 @@ def land_row_wait_refusal(key: str, row: dict, timeout: float, as_json: bool) ->
 # daemon that is down hands it back to the ordinary wait. --until green|done|required still refuses, naming this wait.
 # Detector: test-glaeda-gh-wait-land-row.py test_the_refusals_next_and_the_land_caps_next_end_in_a_wait_that_waits.
 LAND_ROW_WAIT_POLL = 1.0  # a local file read, as cmd_land's own wait
+
+
+# LAND_REQUEST_ROW_WAIT: `cmux-gh land R#N; cmux-gh wait R#N` (or the land in one background task and the wait in the
+# next) starts the wait before the daemon has applied the request: `land` writes requests/ and returns ("a request in
+# requests/, not a row yet"), so land_row_watched_here finds no row and the wait becomes an ordinary GitHub watcher.
+# It leaves no land/waiters marker, so the queue's own "merged at SHA" notice also reaches the session: one outcome
+# told twice. One lane VM, 24 h to 2026-11-29 02Z: 11 of 117 `wait` ends on a PR repeated a land notice for the same
+# PR within the hour, 3 of them this land-then-wait sequence (goal wakes-per-landed-pr; Leo: "not getting swamped by
+# our own wake-ups, our own tool calls"). Now a new `wait pr` that finds no row but this host's own unapplied land
+# request for the PR waits up to LAND_REQUEST_ROW_WAIT for the daemon to apply it, then takes the row wait
+# (LAND_ROW_WAIT, LAND_MERGED_WAITER_QUIET). A request not applied in time, or no daemon, waits as before.
+# Detector: test-glaeda-gh-wait-land-row.py test_a_wait_right_after_its_land_request_waits_on_the_row_it_becomes.
+LAND_REQUEST_ROW_WAIT = 120.0  # the daemon applies requests/ every tick (TICK); a slow tick's reads run to TICK_BUDGET
+
+
+def land_request_pending_here(key: str) -> bool:
+    """True when requests/ holds a land request for KEY the daemon has not applied yet. A local read only."""
+    d = LandQueue.requests_dir()
+    if not d.is_dir():
+        return False
+    for p in d.glob("*.json"):
+        req = read_json(p)
+        if isinstance(req, dict) and req.get("op") == "land" and req.get("key") == key:
+            return True
+    return False
+
+
+def land_row_after_request(key: str, sha: str | None, leash: "Leash",
+                           sleep: Callable[[float], None] = time.sleep) -> dict | None:
+    """KEY's active row once the daemon applies this host's pending land request for it (LAND_REQUEST_ROW_WAIT), else
+    None: no request pending, no daemon, or not applied within the bound or the wait's own deadline."""
+    if not land_request_pending_here(key) or not daemon_running():
+        return None
+    end = time.monotonic() + min(LAND_REQUEST_ROW_WAIT, max(0.0, leash.left()))
+    while True:
+        row = land_row_watched_here(key, sha)
+        if row is not None:
+            return row
+        if not land_request_pending_here(key) or time.monotonic() >= end:
+            return None
+        sleep(LAND_ROW_WAIT_POLL)
 
 
 # LAND_MERGED_WAITER_QUIET: a session that queues a land and then runs `wait pr R#N` on it in the background was woken
@@ -48220,6 +48307,8 @@ def main(argv: list[str] | None = None) -> int:
             pr_key = parse_key("pr", args.target)
             leash = Leash(args.timeout, args.max)
             row = land_row_watched_here(pr_key, args.sha)
+            if row is None and args.until in (None, "merged"):
+                row = land_row_after_request(pr_key, args.sha, leash)  # LAND_REQUEST_ROW_WAIT
             if row is not None and args.until in (None, "merged"):
                 code = land_row_wait(pr_key, row, leash, args.json)
                 if code is not None:

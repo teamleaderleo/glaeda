@@ -3146,7 +3146,7 @@ class HookTest(unittest.TestCase):
             for r in ("w0", "w1", "w2", "c0"):
                 self.finish(r)
         # Only cmux-next.yml's jobs: the same id in another workflow is still an unknown job, a compile.
-        self.assertEqual(hook.job_class("release-compile-fast", "manaflow-ai/cmux", workflow="other.yml")[0], "compile")
+        self.assertEqual(hook.job_class("release-compile-fast", "manaflow-ai/cmux", workflow="")[0], "compile")
         self.assertEqual(hook.job_class("release-compile-fast", "manaflow-ai/cmux", workflow="cmux-next.yml")[0], "light")
         self.assertEqual(hook.job_class("tooling-tests", "manaflow-ai/cmux", workflow="cmux-next-guards.yml"),
                          ("light", False))
@@ -3611,7 +3611,7 @@ class HookTest(unittest.TestCase):
             self.assertEqual(hook.job_class(job, "manaflow-ai/cmux", workflow=workflow), ("exclusive", False))
             self.assertEqual(hook.job_units("exclusive", job, "manaflow-ai/cmux", workflow=workflow),
                              hook.EXCLUSIVE_UNITS)
-        self.assertEqual(hook.job_class("sign", "manaflow-ai/cmux", workflow="other.yml")[0], "compile",
+        self.assertEqual(hook.job_class("sign", "manaflow-ai/cmux", workflow="")[0], "compile",
                          "only the named workflow's job")
         self.assertEqual(hook.reserve_for(1, 14, 14), 0, "a job of every unit leaves no reserve beside it")
         self.fleet()
@@ -5744,15 +5744,60 @@ class HookTest(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 self.assertIn("holding 4/14 units for build (isolated", done.stdout)
                 self.assertNotIn("is in no job table", done.stdout)
-            # the same job id under a workflow no table names is still a compile, and its log says so once
-            unlisted = run("s2", "some-new-caller.yml")
+            # an unlisted job of a CANONICAL_ROOT_WORKFLOWS file is still a compile, and its log says so once
+            unlisted = run("s2", "ci.yml", "some-new-job")
             self.assertEqual(unlisted.returncode, 1, unlisted.stdout + unlisted.stderr)
-            self.assertIn("some-new-caller.yml build is in no job table of this hook, so it is costed as a compile: "
+            self.assertIn("ci.yml some-new-job is in no job table of this hook, so it is costed as a compile: "
                           "5 units and the persistent-dd and root tokens (canonical root 1)", unlisted.stdout)
             self.assertIn("list it in WORKFLOW_JOB_CLASSES", unlisted.stdout)
-            self.assertIn("the persistent-dd token is taken (build is compile)", unlisted.stdout)
+            self.assertIn("the persistent-dd token is taken (some-new-job is compile)", unlisted.stdout)
+            # under any other workflow it is isolated: units and no token, so it runs beside the compile
+            self.finish("s1")
+            other = run("s3", "some-new-caller.yml")
+            self.assertEqual(other.returncode, 0, other.stdout + other.stderr)
+            self.assertIn("some-new-caller.yml build is in no job table of this hook; some-new-caller.yml is not one "
+                          "of CANONICAL_ROOT_WORKFLOWS, so it is costed as isolated: 4 units and no token", other.stdout)
+            self.assertIn("holding 4/14 units for build (isolated", other.stdout)
         finally:
-            for runner in ("r0", "s0", "s1", "s2"):
+            for runner in ("r0", "s0", "s1", "s2", "s3"):
+                self.finish(runner)
+        self.assertTrue(self.lock_free())
+
+    def test_an_unlisted_job_outside_the_canonical_root_workflows_never_waits_for_a_token(self) -> None:
+        """UNLISTED_JOB (2026-11-25): billing.yml ios-billing and the new pr-router.yml step-table jobs were in no job
+        table, so they were compiles and waited in Set up runner, with no bound, for persistent-dd and canonical root
+        1 on side and session runners whose listeners never check either token (mini_full checks them only on a root
+        runner). Every later job on the mini queued behind them (fair_turn) and the Mac PR setup-wait p95 went from
+        about 15 min to 2 h. Unlisted, a job of a workflow that builds in no canonical root is isolated: while a
+        compile holds both tokens it starts at once."""
+        self.fleet()
+        home = "manaflow-ai/cmux"
+        for workflow, job in (("billing.yml", "ios-billing"), ("brand-new.yml", "build")):
+            with self.subTest(workflow=workflow, job=job):
+                self.assertEqual(hook.job_class(job, home, home, workflow), ("isolated", True))
+        # a step-table job is isolated by STEP_TABLE_UNLISTED first; with that off, by this rule
+        self.assertEqual(hook.job_class("some-future-step", home, home, "pr-router.yml"), ("isolated", False))
+        with mock.patch.dict(os.environ, {hook.STEP_TABLE_UNLISTED_ENV: "0"}):
+            self.assertEqual(hook.job_class("some-future-step", home, home, "pr-router.yml"), ("isolated", True))
+        self.assertEqual(hook.CLASS_COST["isolated"][1], ())
+        for workflow in sorted(hook.CANONICAL_ROOT_WORKFLOWS):
+            with self.subTest(canonical=workflow):
+                self.assertEqual(hook.job_class("some-new-job", home, home, workflow), ("compile", True))
+
+        def run(runner: str, workflow: str, job: str) -> subprocess.CompletedProcess:
+            ref = f"manaflow-ai/cmux/.github/workflows/{workflow}@refs/pull/1/merge"
+            return self.job(job, runner, 14, None, env={"GITHUB_WORKFLOW_REF": ref})
+
+        try:
+            compile_ = run("r0", "ci.yml", "macos-compile-admission")
+            self.assertIn("holding 5/14 units+persistent-dd+root-1 for macos-compile-admission (", compile_.stdout)
+            billing = run("s0", "billing.yml", "ios-billing")
+            self.assertEqual(billing.returncode, 0, billing.stdout + billing.stderr)
+            self.assertIn("for ios-billing (isolated", billing.stdout)
+            self.assertNotIn("persistent-dd token is taken", billing.stdout)
+            self.assertNotIn("root token is taken", billing.stdout)
+        finally:
+            for runner in ("r0", "s0"):
                 self.finish(runner)
         self.assertTrue(self.lock_free())
 
@@ -5823,10 +5868,11 @@ class HookTest(unittest.TestCase):
         # any other workflow's unlisted job stays the compile it was
         self.assertEqual(hook.job_class("a-job-added-later", "manaflow-ai/cmux", workflow="ci.yml"),
                          ("compile", True))
-        # STEP_TABLE_UNLISTED: off, a step-table job no table names is the compile it was
+        # STEP_TABLE_UNLISTED: off, a step-table job no table names falls to UNLISTED_JOB: pr-router.yml builds in no
+        # canonical root, so it is isolated
         with mock.patch.dict(os.environ, {hook.STEP_TABLE_UNLISTED_ENV: "0"}):
             self.assertEqual(hook.job_class("a-step-added-later", "manaflow-ai/cmux", workflow="pr-router.yml"),
-                             ("compile", True))
+                             ("isolated", True))
 
     def test_capacity_a_job_cost_override_keeps_its_class_tokens(self) -> None:
         """cli-regressions is an unknown job (a compile, pinned to root 1) that measures 0.16 cores: it costs 1 core
@@ -7439,9 +7485,12 @@ time.sleep(60)
         home = "manaflow-ai/cmux"
         for job in ("lint", "test", "build"):
             self.assertEqual(hook.job_class(job, home, home, "cmux-tui.yml"), ("isolated", False))
-            # the same id in a workflow the table does not name keeps the unknown-job default: compile, pinned
-            self.assertEqual(hook.job_class(job, home, home, "other.yml"), ("compile", True))
+            # the same id under an unknown workflow keeps the unknown-job default: compile, pinned; under a known
+            # workflow that is no CANONICAL_ROOT_WORKFLOWS file it is isolated (units, no token), still unlisted
+            self.assertEqual(hook.job_class(job, home, home, ""), ("compile", True))
             self.assertEqual(hook.job_class(job, home, home), ("compile", True))
+            self.assertEqual(hook.job_class(job, home, home, "other.yml"), ("isolated", True))
+            self.assertEqual(hook.job_class(job, home, home, "ci.yml"), ("compile", True))
         # test-e2e runs its tests in the console session: build compiles and tests, test is the fallback
         self.assertEqual(hook.job_class("build", home, home, "test-e2e.yml"), ("compile-gui", False))
         self.assertEqual(hook.job_class("test", home, home, "test-e2e.yml"), ("gui-step", False))
@@ -7449,7 +7498,8 @@ time.sleep(60)
         self.assertEqual(hook.job_class("build", "someone/else", home, "test-e2e.yml"), ("isolated", False))
         # the app FFI release build writes only in its workspace: no canonical root wait behind a compile
         self.assertEqual(hook.job_class("build", home, home, "app-ffi-release.yml"), ("isolated", False))
-        self.assertEqual(hook.job_class("publish", home, home, "app-ffi-release.yml"), ("compile", True))
+        # its unlisted jobs are isolated too: app-ffi-release.yml is no CANONICAL_ROOT_WORKFLOWS file
+        self.assertEqual(hook.job_class("publish", home, home, "app-ffi-release.yml"), ("isolated", True))
         # cmux-next's fast tier and Swift canary build SwiftPM packages (and cargo tests) in the workspace only:
         # no kept DerivedData or canonical root, so no persistent-dd wait behind a compile (hq#1915: the fast
         # tier waited 11.4 min for the token for a 52 s run, cmux run 38352638705)
@@ -7463,10 +7513,10 @@ time.sleep(60)
         # a seed job holds the root its matrix names itself (take-root), so no token picks one for it
         self.assertEqual(hook.job_class("seed", home, home, "seed-derived-data.yml"), ("seed", False))
         self.assertEqual(hook.CLASS_COST["seed"], (5, ()))
-        self.assertEqual(hook.job_class("seed", home, home, "other.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("seed", home, home, ""), ("compile", True))
         # the nightly app build compiles in its own workspace: no root a seed on the trusted mini waits for
         self.assertEqual(hook.job_class("build-nightly-app", home, home, "nightly.yml"), ("isolated", False))
-        self.assertEqual(hook.job_class("build-nightly-app", home, home, "other.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("build-nightly-app", home, home, ""), ("compile", True))
         # These controls may use a picked owned Mac, but do no Xcode app compile or root work. They use the
         # light class's measured two-core p75; the remote daemon runs concurrent Go cross-builds.
         for job in ("decide", "build-nightly-remote-daemon", "await-nightly-tree-marker",
@@ -7475,7 +7525,7 @@ time.sleep(60)
             with self.subTest(job=job):
                 self.assertEqual(hook.job_class(job, home, home, "nightly.yml"), ("light", False))
                 self.assertEqual(hook.job_units("light", job, home, home, "nightly.yml"), hook.CLASS_COST["light"][0])
-                self.assertEqual(hook.job_class(job, home, home, "other.yml"), ("compile", True))
+                self.assertEqual(hook.job_class(job, home, home, ""), ("compile", True))
         # the nightly Ghostty helper runs Zig in its workspace: light (no root), sized by its measured cores
         self.assertEqual(hook.job_class("build-nightly-ghostty-cli-helper", home, home, "nightly.yml"), ("light", False))
         self.assertEqual(hook.job_units("light", "build-nightly-ghostty-cli-helper", home, home, "nightly.yml"), 4)
@@ -7493,10 +7543,10 @@ time.sleep(60)
         self.assertEqual(hook.CLASS_COST["isolated"][1], (), "no persistent-dd, no root")
         self.assertEqual(hook.job_units("isolated", "build", home, home, "cmux-tui-artifacts.yml"), 4,
                          "the class's units until it is measured under this caller")
-        self.assertEqual(hook.job_class("publish", home, home, "cmux-tui-artifacts.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("publish", home, home, "cmux-tui-artifacts.yml"), ("isolated", True))
         self.assertEqual(hook.job_class("build", home, home, "reload-build.yml"), ("isolated", False))
         self.assertEqual(hook.job_class("build-mac", home, home, "ios-e2e.yml"), ("isolated", False))
-        self.assertEqual(hook.job_class("build-mac", home, home, "other.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("build-mac", home, home, ""), ("compile", True))
         # cmux-next's side-lane jobs build in their workspace or $RUNNER_TEMP: no root, no kept DerivedData
         self.assertEqual(hook.job_class("swift-test", home, home, "cmux-next.yml"), ("isolated", False))
         self.assertEqual(hook.job_class("release-compile", home, home, "cmux-next.yml"), ("isolated", False))
@@ -7511,22 +7561,22 @@ time.sleep(60)
         # the caller), builds in its workspace; `bench` takes the gui token itself (take-gui) and draws in the console
         self.assertEqual(hook.job_class("build", home, home, "cmux-next-frame-pacing.yml"), ("isolated", False))
         self.assertEqual(hook.job_class("bench", home, home, "cmux-next-frame-pacing.yml"), ("gui-step", False))
-        self.assertEqual(hook.job_class("bench", home, home, "other.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("bench", home, home, ""), ("compile", True))
         # cmux-next's session-only jobs on the gui runner build SwiftPM in the workspace (owned_spm_scratch keeps
         # .build per workspace path) and run swift test in the logged-in session: no root, kept DerivedData or token
         for workflow, job in (("cmux-next.yml", "daemon-test"), ("cmux-next.yml", "generated-files"),
                               ("cmux-next-pr-autofix.yml", "action-exports"),
                               ("cmux-next-base-autofix.yml", "action-exports")):
             self.assertEqual(hook.job_class(job, home, home, workflow), ("isolated", False), (workflow, job))
-            self.assertEqual(hook.job_class(job, home, home, "other.yml"), ("compile", True), job)
+            self.assertEqual(hook.job_class(job, home, home, ""), ("compile", True), job)
         # cmux-next media's tour holds its own tag in the workflow and captures only its app's window: isolated,
         # as many per mini as units allow
         self.assertEqual(hook.job_class("tour", home, home, "cmux-next-media.yml"), ("isolated", False))
         self.assertNotIn("tour", hook.CLASS_COST)
-        self.assertEqual(hook.job_class("tour", home, home, "other.yml"), ("compile", True))
-        self.assertEqual(hook.job_class("release-compile", home, home, "other.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("tour", home, home, ""), ("compile", True))
+        self.assertEqual(hook.job_class("release-compile", home, home, ""), ("compile", True))
         self.assertEqual(hook.job_class("build", home, home, "nightly.yml"), ("compile", True))
-        self.assertEqual(hook.job_class("rerun", home, home, "other.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("rerun", home, home, ""), ("compile", True))
         self.assertEqual(hook.job_class("release-build", home, home, "ci.yml"), ("isolated", False))
         self.assertEqual(hook.job_class("macos-compile-admission", home, home, "ci.yml"), ("compile", False))
         self.assertEqual(hook.job_class("lint", "someone/else", home, "cmux-tui.yml"), ("isolated", False),
@@ -13633,6 +13683,7 @@ class GateTest(unittest.TestCase):
                 why = self.short(small_gate)
                 self.assertIn("RUNNER_JOBS_DISK", why or "", "10 GiB + 5.3 GiB for its own job is not free at 12")
                 free["gib"] = 7.5
+                self.enterContext(mock.patch.object(hook, "disk_run_log", return_value=self.tmp / "no-runs.jsonl"))
                 # under its own 8 GiB peak and the hard floor no small job fits: a full disk, held (DISK_FULL_NO_LISTEN)
                 self.assertEqual(small_gate.low_disk(),
                                  "disk full: under 8 GiB, where no job of this runner fits; reclaiming "
@@ -14161,6 +14212,22 @@ class GateTest(unittest.TestCase):
             self.assertEqual((stops, gate.watching), ([], (4343,)), "its Worker's exit freezes the listener too")
             gate.step()  # the job ended
         self.assertEqual(stops, [reserved])
+
+    def test_a_full_disk_names_what_holds_it(self) -> None:
+        """DISK_FULL_HOLDERS: the hold's reason names the biggest families the newest pressure pass that ran could not
+        reclaim; a skipped pass or another mode's line never stands in, and no line adds nothing."""
+        log = self.tmp / "disk-runs.jsonl"
+        self.assertEqual(hook.disk_holders(log), "", "no run log: nothing to name")
+        rows = [{"mode": "pressure", "blocked": {"old": 9.0}},
+                {"mode": "pressure", "blocked": {"hot-verify-cache": 2.8, "ios-sim-runtimes": 15.5, "nightly": 0.0,
+                                                 "ui-preview": 9.4, "seeds": 1.0}},
+                {"mode": "pressure", "skipped": "lock held", "blocked": {}},
+                {"mode": "report", "blocked": {"other": 50.0}}]
+        log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
+        self.assertEqual(hook.disk_holders(log),
+                         "; held by: ios-sim-runtimes 15.5 GiB, ui-preview 9.4 GiB, hot-verify-cache 2.8 GiB")
+        log.write_text(json.dumps({"mode": "pressure", "blocked": {}}) + "\n")
+        self.assertEqual(hook.disk_holders(log), "", "a pass that found nothing held names nothing")
 
     def test_a_full_disk_seen_during_a_job_stops_the_listener_as_the_job_ends(self) -> None:
         """DISK_FULL_NO_LISTEN at a job's end (review of glaeda#2188): a disk floor never watches or freezes a Worker,
@@ -15231,6 +15298,7 @@ class GateTest(unittest.TestCase):
                 mock.patch.object(gate, "evict_in_background") as cleanup, \
                 mock.patch.dict(os.environ, {hook.DISK_JOB_PEAK_ENV: "20", hook.RUNNER_JOB_DISK_ENV: os.fspath(disk)}):
             self.assertEqual(hook.full_disk_gib(), 15.3)
+            self.enterContext(mock.patch.object(hook, "disk_run_log", return_value=self.tmp / "no-runs.jsonl"))
             full = "disk full: under 15.3 GiB, where no job of this runner fits; reclaiming (DISK_FULL_NO_LISTEN)"
             self.assertEqual(gate.low_disk(), full, "above the hard floor, under the fleet's pause line: held")
             self.assertEqual(cleanup.call_args.args[1], 30.0, "reclaim aims at the runner's floor")
@@ -21881,6 +21949,85 @@ class DedicatedHookTest(unittest.TestCase):
         hook.write_want(marker, time.time(), ["units"], hook.TIER_NIGHTLY, klass=hook.EXCLUSIVE_CLASS)
         with mock.patch.object(hook.Gate, "low_disk", return_value="disk: 10 GiB free"):
             self.assertEqual(yielding.claimed(), "disk: 10 GiB free")
+
+    def nightly_mac(self) -> dict[str, Path]:
+        """A Mac with a dedicated nightly builder, two pool runners, a nightly slot and a trusted signing runner."""
+        flags = {"actions-runner-glaeda-nightly-only-xl-2": "--allowed-repo manaflow-ai/cmux --dedicated-admit /x/a.sh",
+                 "actions-runner-glaeda-3": "--allowed-owner manaflow-ai --capacity-units 30 --instance 3",
+                 "actions-runner-glaeda-4": "--allowed-owner manaflow-ai --capacity-units 30 --gateway-runner",
+                 "actions-runner-glaeda-5": "--capacity-units 30 --nightly-runner",
+                 "actions-runner-glaeda": "--capacity-units 30 --trusted-next-signing",
+                 "actions-runner-glaeda-6": "--capacity-units 30 --trusted-next-nightly"}
+        runners = {}
+        for name, flag in flags.items():
+            runner = self.dir / name
+            (runner / cr.HOOK_DIR).mkdir(parents=True)
+            (runner / cr.HOOK_DIR / "job-started.sh").write_text(f"#!/bin/bash\nexec python3 hook job-started {flag}\n")
+            runners[name] = runner
+        return runners
+
+    def test_nothing_else_starts_on_a_mac_while_its_nightly_builder_runs_a_job(self) -> None:
+        # Leo, 2026-11-12: "Nothing else on it: no light jobs on that machine during a nightly." ultra2, 2026-11-13
+        # 06:57Z: build-nightly-app ran on its nightly-only-xl runner beside four pool runners' PR jobs, load 53.
+        runners = self.nightly_mac()
+        builder, pool = runners["actions-runner-glaeda-nightly-only-xl-2"], runners["actions-runner-glaeda-3"]
+        self.assertTrue(hook.runner_scope(builder).dedicated)
+        worker = f"{builder}/bin/Runner.Worker spawnclient 160 163"
+        pool_worker = f"{pool}/bin.2.330.0/Runner.Worker spawnclient 159 162"
+        self.assertIsNone(hook.nightly_running(self.dir, commands=["/bin/zsh", pool_worker]), "a PR job is no nightly")
+        self.assertIn("nightly-only-xl-2 runs a job", hook.nightly_running(self.dir, commands=[worker]))
+        self.assertIsNone(hook.nightly_running(self.dir, skip=builder, commands=[worker]), "the builder itself")
+        self.assertIsNone(hook.nightly_running(self.dir / "elsewhere", commands=[worker]), "no builder: no read")
+
+        def gate(runner: Path) -> Any:
+            return hook.Gate(runner, os.fspath(self.dir / "host.lock"), os.fspath(self.dir / "reservation.json"),
+                             self.dir / "state", waiters=False)
+
+        why = "the nightly builder actions-runner-glaeda-nightly-only-xl-2 runs a job on this Mac"
+        with mock.patch.object(hook, "nightly_running", return_value=why) as running:
+            for name in ("actions-runner-glaeda-3", "actions-runner-glaeda-4"):  # a PR runner and a gateway runner
+                self.assertEqual(gate(runners[name]).nightly_alone(), why, name)
+                self.assertEqual(gate(runners[name]).claimed(), why, name)
+                # the fresh reading right before an idle listener's stop holds too (review of #1980: it did not)
+                self.assertEqual(gate(runners[name]).confirmed(), why, name)
+            self.assertEqual(running.call_args.args, (self.dir, runners["actions-runner-glaeda-4"]))
+            # the nightly's own runners never wait for it
+            for name in ("actions-runner-glaeda-nightly-only-xl-2", "actions-runner-glaeda-5", "actions-runner-glaeda",
+                         "actions-runner-glaeda-6"):
+                self.assertIsNone(gate(runners[name]).nightly_alone(), name)
+        # NEXT's app build on a --trusted-next-nightly runner counts as the nightly too
+        trusted = f"{runners['actions-runner-glaeda-6']}/bin/Runner.Worker spawnclient 1 2"
+        self.assertIn("glaeda-6 runs a job", hook.nightly_running(self.dir, commands=[trusted]))
+        # one ps per NIGHTLY_ALONE_READ_S, not per poll; a fresh reading always looks
+        held = gate(pool)
+        with mock.patch.object(hook, "nightly_running", side_effect=[why, None, None]) as running:
+            self.assertEqual((held.nightly_alone(), held.nightly_alone()), (why, why))
+            self.assertIsNone(held.nightly_alone(fresh=True))
+            self.assertEqual(running.call_count, 2)
+        # a process table that cannot be read holds nothing at the listener (job-started still waits)
+        with mock.patch.object(hook, "nightly_running", side_effect=subprocess.TimeoutExpired("ps", 30)):
+            self.assertIsNone(gate(pool).nightly_alone())
+
+    def test_job_started_waits_for_the_nightly_builders_job_then_starts(self) -> None:
+        why = "the nightly builder actions-runner-glaeda-nightly-only-xl-2 runs a job on this Mac"
+        owner = mock.Mock()
+        owner.gone.return_value = False
+        with mock.patch.object(hook.time, "sleep"):
+            with mock.patch.object(hook, "nightly_running", return_value=None):
+                self.assertEqual(hook.yield_to_nightly(self.dir, owner), "", "nothing to wait for")
+            with mock.patch.object(hook, "nightly_running", side_effect=[why, why, None]):
+                self.assertIn("for the nightly builder's job to end", hook.yield_to_nightly(self.dir, owner))
+            with mock.patch.object(hook, "nightly_running", return_value=why):
+                # bounded: a busy Mac makes a job slower, never fails it
+                self.assertIn("admitted anyway", hook.yield_to_nightly(self.dir, owner, cap=0.0))
+                owner.gone.return_value = True
+                self.assertEqual(hook.yield_to_nightly(self.dir, owner), hook.ABANDONED)
+            with mock.patch.object(hook, "nightly_running", side_effect=OSError("ps")):
+                self.assertEqual(hook.yield_to_nightly(self.dir, owner), "")
+            owner.gone.return_value = False
+            with mock.patch.object(hook, "nightly_running", return_value=None) as running:
+                hook.yield_to_nightly(self.dir, owner, skip=self.dir / "r")
+                self.assertEqual(running.call_args.args, (self.dir, self.dir / "r"), "never waits on its own runner")
 
 
 POOL_USER = "cmuxpool"

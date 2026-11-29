@@ -24,6 +24,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.pop("MINI_OPS_SSH_CONFIG", None)  # an operator's override (SshConfigOverrideTests) never reaches the others
 loader = importlib.machinery.SourceFileLoader("glaeda_mini_fleet", os.fspath(ROOT / "scripts" / "glaeda-mini-fleet"))
 spec = importlib.util.spec_from_loader("glaeda_mini_fleet", loader)
 mf = importlib.util.module_from_spec(spec)
@@ -5324,8 +5325,38 @@ class LanFallbackTests(unittest.TestCase):
         source = (ROOT / "scripts" / "glaeda-mini-fleet").read_text()
         local = [l for l in source.splitlines() if "[SSH," in l]
         self.assertEqual(len(local), 2, local)
-        self.assertIn("return [SSH, *SSH_LAN]", local[0])
+        self.assertIn("return [SSH, *(SSH_LAN or", local[0])
         self.assertIn("inner = [SSH,", local[1], "only the hop a fleet host runs uses plain SSH")
+
+
+class SshConfigOverrideTests(unittest.TestCase):
+    """$MINI_OPS_SSH_CONFIG: this Mac's ssh reads that config, not ~/.ssh/config (huge-blue's ~/.ssh is read-only, so
+    its ControlPath socket cannot bind there). Unset: the argv is exactly as before."""
+    MANIFEST = {"ssh_user": "cmux", "hosts": {"new": {"lan_ip": "172.20.22.58"}}}
+
+    def test_unset_keeps_the_default_argv(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MINI_OPS_SSH_CONFIG", None)
+            self.assertEqual(mf.ssh_argv(), [mf.SSH])
+            argv = mf.ssh_command(self.MANIFEST, "new", "cmux", "true")
+        self.assertNotIn("-F", argv)
+
+    def test_every_local_ssh_takes_the_config(self):
+        with mock.patch.dict(os.environ, {"MINI_OPS_SSH_CONFIG": "/tmp/heal-ssh.conf"}):
+            self.assertEqual(mf.ssh_argv(), [mf.SSH, "-F", "/tmp/heal-ssh.conf"])
+            argv = mf.ssh_command(self.MANIFEST, "new", "cmux", "true")
+        self.assertEqual(argv[:3], [mf.SSH, "-F", "/tmp/heal-ssh.conf"])
+
+    def test_the_lan_fallback_includes_it_in_place_of_the_home_config(self):
+        with mock.patch.object(mf.socket, "create_connection", side_effect=OSError("timed out")), \
+                mock.patch.dict(os.environ, {"GLAEDA_MINI_FLEET_LAN": "1", "MINI_OPS_SSH_CONFIG": "/tmp/heal-ssh.conf"}):
+            path, names = mf.lan_fallback(self.MANIFEST, ["new"])
+            self.assertEqual(names, ["new"])
+            with mock.patch.object(mf, "SSH_LAN", ["-F", path]):
+                self.assertEqual(mf.ssh_argv(), [mf.SSH, "-F", path], "one -F: the LAN config, which includes it")
+        text = Path(path).read_text()
+        self.assertIn("Host *\nInclude /tmp/heal-ssh.conf\nInclude /etc/ssh/ssh_config\n", text)
+        self.assertNotIn("~/.ssh/config", text)
 
 
 if __name__ == "__main__":
