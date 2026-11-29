@@ -3784,11 +3784,15 @@ HQ_DISPATCH_REF = "refs/heads/main"
 # here on a main dispatch (their runs-on reads vars.HQ_OWNED_DISPATCH) and take no input that names code to run: no
 # inputs, or freestyle-pool.yml's target count and dry_run. app-chat-fault-production.yml stays out: its app_url input
 # names a build to run.
+# 2026-11-29: screen-share-viewer-only-probe.yml's record job (cmuxterm-hq#38965) dispatches the slot again when its
+# measure step found no worker (input `retry`, a count 1-2, never code); left out, that dispatch was refused at setup
+# (hq run 46239993725, 07:5xZ), so the viewer-only latency number waited for the next cron (goal screen-share-fast).
 HQ_DISPATCH_WORKFLOWS = ("fleet-reconciler-*", "fleet-selfheal.yml", "freestyle-runners.yml", "next-dogfood.yml",
                          "synthetic-probes.yml", "synthetic-probes-environments-production.yml",
                          "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml",
                          "freestyle-loop.yml", "freestyle-pool.yml", "freestyle-template-store.yml",
-                         "cloud-click-canary.yml", "ios-cold-launch-probe.yml", "ios-read-first-probe.yml")
+                         "cloud-click-canary.yml", "ios-cold-launch-probe.yml", "ios-read-first-probe.yml",
+                         "screen-share-viewer-only-probe.yml")
 
 
 def hq_dispatch_workflow(workflow_path: str) -> bool:
