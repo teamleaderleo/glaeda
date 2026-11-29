@@ -5741,11 +5741,14 @@ class HookTest(unittest.TestCase):
         compile holds both tokens it starts at once."""
         self.fleet()
         home = "manaflow-ai/cmux"
-        for workflow, job in (("billing.yml", "ios-billing"), ("pr-router.yml", "some-future-step"),
-                              ("brand-new.yml", "build")):
+        for workflow, job in (("billing.yml", "ios-billing"), ("brand-new.yml", "build")):
             with self.subTest(workflow=workflow, job=job):
                 self.assertEqual(hook.job_class(job, home, home, workflow), ("isolated", True))
-                self.assertEqual(hook.CLASS_COST["isolated"][1], ())
+        # a step-table job is isolated by STEP_TABLE_UNLISTED first; with that off, by this rule
+        self.assertEqual(hook.job_class("some-future-step", home, home, "pr-router.yml"), ("isolated", False))
+        with mock.patch.dict(os.environ, {hook.STEP_TABLE_UNLISTED_ENV: "0"}):
+            self.assertEqual(hook.job_class("some-future-step", home, home, "pr-router.yml"), ("isolated", True))
+        self.assertEqual(hook.CLASS_COST["isolated"][1], ())
         for workflow in sorted(hook.CANONICAL_ROOT_WORKFLOWS):
             with self.subTest(canonical=workflow):
                 self.assertEqual(hook.job_class("some-new-job", home, home, workflow), ("compile", True))
@@ -5834,10 +5837,11 @@ class HookTest(unittest.TestCase):
         # any other workflow's unlisted job stays the compile it was
         self.assertEqual(hook.job_class("a-job-added-later", "manaflow-ai/cmux", workflow="ci.yml"),
                          ("compile", True))
-        # STEP_TABLE_UNLISTED: off, a step-table job no table names is the compile it was
+        # STEP_TABLE_UNLISTED: off, a step-table job no table names falls to UNLISTED_JOB: pr-router.yml builds in no
+        # canonical root, so it is isolated
         with mock.patch.dict(os.environ, {hook.STEP_TABLE_UNLISTED_ENV: "0"}):
             self.assertEqual(hook.job_class("a-step-added-later", "manaflow-ai/cmux", workflow="pr-router.yml"),
-                             ("compile", True))
+                             ("isolated", True))
 
     def test_capacity_a_job_cost_override_keeps_its_class_tokens(self) -> None:
         """cli-regressions is an unknown job (a compile, pinned to root 1) that measures 0.16 cores: it costs 1 core
