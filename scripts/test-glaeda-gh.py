@@ -25793,6 +25793,43 @@ class ConcurrentWaitsRestTest(Base):
         self.assertTrue(all(r[3] >= 0 and r[4] >= 1 for r in timed), timed)
 
 
+class LongWaitUpstreamPaceTest(Base):
+    """Broker host over REST, 2026-11-28 21:2x-22:2xZ: a long wait's PR was read every LONG_WAIT_FACTOR x CYCLE = 120 s,
+    the very age at which a lane VM's wait reads GitHub itself (UPSTREAM_DIRECT_AFTER), so lane waits' copies sat at p50
+    126-146 s and each made its own ~7-GET direct read: 995 App/h of "glaeda-upstream". A long wait a downstream host
+    waits on keeps the plain cycle; this host's own long waits keep the slow pace (CmuxWaitsRestCostTest)."""
+
+    def entry(self, fetched_ago: float, reader: str) -> dict:
+        now = self.daemon.now
+        return {"key": "pr:o/r#7", "touched": now, "waitedAt": now, "waitBegan": now - 2 * gg.LONG_WAIT_AFTER,
+                "readers": {reader: now - 200}, "reader": reader,
+                "cache": {"data": {"state": "OPEN"}, "dataAt": now - fetched_ago, "fetchedAt": now - fetched_ago}}
+
+    def due_after(self, fetched_ago: float, reader: str = "lane-vm/session:w") -> bool:
+        self.daemon.now = NOW
+        self.daemon.paths["pr"] = "rest"
+        self.daemon.last_cycle["pr"] = NOW - gg.CYCLE  # a full cycle: the per-key pace decides
+        with mock.patch.object(self.daemon, "mode", lambda bucket: "normal"), \
+                mock.patch.object(self.daemon, "route", lambda kind: "rest"), \
+                mock.patch.object(self.daemon, "stream_quiet", lambda e: False):
+            return any(e["key"] == "pr:o/r#7" for e in self.daemon.due("pr", [self.entry(fetched_ago, reader)]))
+
+    def test_a_downstream_waits_copy_never_ages_past_its_direct_read_bound(self) -> None:
+        self.assertLess(gg.CYCLE + gg.UPSTREAM_EVERY + 2 * gg.TICK, gg.UPSTREAM_DIRECT_AFTER)
+        # read on every full cycle (as a short wait is), not every second one (120 s, the lane's bound)
+        self.assertTrue(self.due_after(gg.CYCLE + 2))
+        self.assertFalse(self.due_after(gg.CYCLE + 2, reader="session:here"))
+        # a downstream reader gone quiet (no restamp within READER_REFRESH + WAIT_INTEREST) no longer counts
+        self.daemon.now = NOW
+        stale = self.entry(gg.CYCLE + 2, "lane-vm/session:w")
+        stale["readers"] = {"lane-vm/session:w": NOW - gg.READER_REFRESH - gg.WAIT_INTEREST - 1}
+        self.assertFalse(self.daemon.downstream_waited(stale))
+
+    def test_a_long_wait_only_this_host_waits_on_keeps_the_slow_pace(self) -> None:
+        self.assertFalse(self.due_after(gg.CYCLE + 2, reader="session:here"))
+        self.assertTrue(self.due_after(gg.CYCLE * gg.LONG_WAIT_FACTOR - gg.CYCLE / 2, reader="session:here"))
+
+
 class RestPrefetchTest(Base):
     """huge-blue 2026-11-22: ~650 waited PRs over REST with GraphQL stopped, one PR read at a time at ~2 s a read (each
     request ~0.2-0.6 s, sent one after another), so a pass over them took ~1300 s however few requests each read cost.
@@ -37114,6 +37151,22 @@ class LandTest(Base):
         self.assertIn("--sha HEAD", doc["next"])
         self.assertIn("land_pin_null", gg.LAND_REQUEST_REFUSED)  # a forwarded request carries it back unchanged
 
+    def test_a_land_request_hands_off_only_what_the_queue_will_tell(self):
+        """acpmux drops an exit-0 background end whose last line is LAND_HANDED_OFF (cmux hub/bg_handoff.rs): on one
+        lane VM 2026-11-28, 122 of 1,374 task-end wakes were a land request ending "requested; the daemon takes it
+        next tick", with nothing to act on, the merge or stop arriving later on its own."""
+        def answer(out):
+            buf = io.StringIO()
+            with mock.patch.object(gg, "say_waiting", lambda line: None), contextlib.redirect_stdout(buf):
+                gg.land_print_answer(out, False, self.KEY, "cp")
+            return buf.getvalue().strip().splitlines()[-1]
+        self.assertEqual(answer({"ok": True, "state": "requested", "requester": "h/l", "entry": None}),
+                         gg.LAND_HANDED_OFF)
+        self.assertNotEqual(answer({"ok": True, "state": "requested", "requester": "", "entry": None}),
+                            gg.LAND_HANDED_OFF, "nobody is told: the end is the only news")
+        self.assertNotEqual(answer({"ok": True, "state": "merged", "requester": "h/l", "entry": None}),
+                            gg.LAND_HANDED_OFF, "a finished land's end is the news itself")
+
     def test_a_pin_no_head_here_could_check_says_the_check_did_not_run(self):
         """The queue still takes the pin -- it must, since the head may be newer than anything read here -- but the
         caller is told the check did not run. Before this, the same one line answered a checked pin and an unchecked
@@ -37141,6 +37194,8 @@ class LandTest(Base):
             rc = gg.cmd_land("o/r#1", [], "host/lane", 0, False, LA)
         self.assertEqual(rc, gg.EXIT_OK)
         self.assertIn("requested; the daemon takes it next tick", out.getvalue())
+        # The queue tells host/lane when it merges or stops, so the request's own end is handed off (acpmux drops it)
+        self.assertEqual(out.getvalue().strip().splitlines()[-1], gg.LAND_HANDED_OFF)
         self.assertTrue(any("was taken as given" in line for line in said), said)
         self.assertTrue(any("--sha HEAD pins whatever the head is, checked here" in line for line in said), said)
         out = io.StringIO()
@@ -53141,6 +53196,65 @@ class MainWatchTriggersFastPatch(unittest.TestCase):
         watch.step()
         watch.step()
         self.assertEqual(watch.every, gg.MAIN_WATCH_EVERY * 4)
+
+    class FakeConn:
+        """An HTTPSConnection that answers ls-refs from ANSWERS (bytes, or an exception to raise)."""
+
+        def __init__(self, answers, sent):
+            self.answers, self.sent = answers, sent
+
+        def request(self, method, path, body=None, headers=None):
+            self.sent.append((method, path, body, headers))
+            answer = self.answers.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            self.answer = answer
+
+        def getresponse(self):
+            status, data = self.answer
+            return mock.Mock(status=status, will_close=False, read=lambda n=-1: data)
+
+        def close(self):
+            pass
+
+    def test_refs_ride_one_kept_connection(self):
+        sent, answers = [], [(200, f"003d{self.TIP} refs/heads/main\n0000".encode())] * 3
+        refs = gg.MainRefs(connect=lambda: self.FakeConn(answers, sent))
+        self.assertEqual([refs.tip() for _ in range(3)], [self.TIP] * 3)
+        self.assertEqual(refs.opened, 1)  # three reads, one connection
+        self.assertEqual(sent[0][:3], ("POST", "/teamleaderleo/glaeda.git/git-upload-pack", gg.MAIN_REFS_BODY))
+        self.assertEqual(sent[0][3]["Git-Protocol"], "version=2")
+        self.assertIn(b"ref-prefix refs/heads/main\n", gg.MAIN_REFS_BODY)
+
+    def test_refs_redial_a_closed_kept_connection_once_and_none_on_a_refusal(self):
+        sent = []
+        answers = [(200, f"003d{self.TIP} refs/heads/main\n0000".encode()), gg.http_client.RemoteDisconnected("x"),
+                   (200, f"003d{self.TIP} refs/heads/main\n0000".encode()), (401, b""), OSError("down")]
+        refs = gg.MainRefs(connect=lambda: self.FakeConn(answers, sent))
+        self.assertEqual(refs.tip(), self.TIP)
+        self.assertEqual(refs.tip(), self.TIP)  # the kept one closed under it: a new one read it
+        self.assertEqual(refs.opened, 2)
+        self.assertIsNone(refs.tip())
+        self.assertIsNone(refs.tip())
+
+    def test_a_step_reads_refs_first_and_ls_remote_only_without_them(self):
+        runner, calls = self.ls_remote("", 128)  # a lane VM: the anonymous ls-remote is refused by the git cache
+        spawned = []
+        with tempfile.TemporaryDirectory() as tmp:
+            watch = gg.MainWatch("/bin/fast-patch", Path(tmp), runner, lambda argv, **kw: spawned.append(argv),
+                                 refs=lambda: self.TIP)
+            self.assertEqual(watch.step(), "first try")
+        self.assertEqual(calls, [])
+        self.assertEqual(watch.every, gg.MAIN_WATCH_EVERY)
+
+    def test_a_failing_read_is_logged_once_a_streak(self):
+        logged = []
+        watch = gg.MainWatch("/bin/fast-patch", Path(tempfile.gettempdir()), self.ls_remote("", 128)[0],
+                             lambda *a, **k: None, refs=lambda: None)
+        with mock.patch.object(gg, "log", logged.append):
+            watch.step()
+            watch.step()
+        self.assertEqual([e["event"] for e in logged], ["main-watch-read-failed"])
 
     def test_off_by_env(self):
         with mock.patch.dict(os.environ, {"GLAEDA_FAST_PATCH_WATCH": "0"}):
