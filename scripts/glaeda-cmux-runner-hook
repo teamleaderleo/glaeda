@@ -9030,6 +9030,7 @@ class RunnerScope(NamedTuple):
     sim: bool = False  # --sim-runner (SIM_FIRST): the sim-first runner listens on a full mini
     small: bool = False  # --small-runner (SMALL_ONLY): SMALL_JOBS only, its disk hold is theirs (SMALL_JOB_DISK_GIB)
     waiter_yields: bool = False  # --yield-to-waiters (YIELD_TO_WAITERS): a dedicated gate holds off for host.lock waiters
+    trusted_nightly: bool = False  # --trusted-next-nightly: NEXT's build-nightly-app route (NIGHTLY_ALONE exempts it)
 
 
 def reserve_token(scope: RunnerScope | None) -> str | None:
@@ -9727,6 +9728,65 @@ def exclusive_claim(capacity_dir: Path) -> str | None:
     return None
 
 
+# NIGHTLY_ALONE (Leo, 2026-11-12, on light jobs holding up the nightly: "Nothing else on it: no light jobs on that
+# machine during a nightly" and "THE WHOLE POINT IS \"WHEN IT'S IDLE\""): a Mac whose dedicated builder
+# (runner.dedicated: the nightly-only and trusted nightly runners) runs a job runs nothing else meanwhile, and its
+# other runners take work again the moment that job ends. A dedicated builder holds nothing in the capacity ledger
+# (dedicated_admission), so before this the pool runners beside it never saw it: on ultra2, 2026-11-13 06:57Z, the
+# nightly's build-nightly-app ran on its nightly-only-xl runner while four of its pool runners ran PR jobs (a Debug
+# xcodebuild, an optchat-chief cargo build) and the idle catch-up, at load 53.
+#   - the listener gate of every other runner on the Mac (Gate.nightly_alone) stops an idle listener while the
+#     builder has a job, and a busy one as its job ends (JOB_END_FREEZE), so GitHub hands the job to another Mac;
+#   - job-started (the backstop for a job handed over in the gap) waits NIGHTLY_ALONE_WAIT_S at most for the
+#     builder's job to end, then admits with a note: a busy Mac makes a job slower, never fails it;
+#   - glaeda-idle-warm starts no catch-up while it runs and stops a running one (its nightly_waiter watch).
+# The nightly's own runners never wait for it: a dedicated runner, the nightly slot and the trusted signing runner,
+# and a nightly-tier job on any runner. A job already running when the builder starts finishes; nothing preempts it.
+NIGHTLY_ALONE_WAIT_S = 900.0
+NIGHTLY_ALONE_READ_S = 10.0  # how long a gate keeps its reading (Gate.nightly_alone): a ps per runner per this
+
+
+def nightly_running(home: Path, skip: Path | None = None, commands: list[str] | None = None) -> str | None:
+    """Why no other job starts on this Mac now (NIGHTLY_ALONE): a dedicated builder (or a --trusted-next-nightly runner,
+    NEXT's app build route) under home other than skip has a Runner.Worker, or None. commands is every process's
+    command line (read afresh when None); a failed read raises."""
+    builders = [runner for runner in sorted(home.glob("actions-runner-glaeda*"))
+                if runner.is_dir() and not (skip is not None and os.path.realpath(runner) == os.path.realpath(skip))
+                and (runner_scope(runner).dedicated or runner_scope(runner).trusted_nightly)]
+    if not builders:
+        return None
+    if commands is None:
+        commands = subprocess.run(["/bin/ps", "-axww", "-o", "command="], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=30, check=True).stdout.splitlines()
+    for runner in builders:
+        if any(runner_worker(runner, command) for command in commands):
+            return f"the nightly builder {runner.name} runs a job on this Mac, so nothing else starts here"
+    return None
+
+
+def yield_to_nightly(home: Path, owner: Any, cap: float = NIGHTLY_ALONE_WAIT_S, skip: Path | None = None) -> str:
+    """job-started's NIGHTLY_ALONE backstop: wait while a dedicated builder here has a job, cap seconds at most.
+    Returns "" when none ran, ABANDONED when the job is cancelled meanwhile, else a note for the admission log. A
+    process table that cannot be read waits for nothing."""
+    start, shown = time.monotonic(), ""
+    while True:
+        try:
+            why = nightly_running(home, skip)
+        except Exception:  # noqa: BLE001
+            return ""
+        waited = time.monotonic() - start
+        if why is None:
+            return f"waited {waited:.0f} s for the nightly builder's job to end (NIGHTLY_ALONE)" if shown else ""
+        if owner is not None and owner.gone():
+            return ABANDONED
+        if waited >= cap:
+            return f"{why}; admitted anyway after {waited:.0f} s, its bound (NIGHTLY_ALONE_WAIT_S)"
+        if why != shown:
+            print(f"{PREFIX}: waiting: {why}; this job starts once it ends, {cap:g} s at most", flush=True)
+            shown = why
+        time.sleep(min(ADMIT_POLL_S, max(0.0, cap - waited)))
+
+
 def yield_to_exclusive(capacity_dir: Path, owner: Any, cap: float | None) -> tuple[bool, str]:
     """(True, "") once no signing job wants or holds this mini, (False, why) after cap seconds
     (YIELD_TO_EXCLUSIVE_WAIT_S when None), or (False, ABANDONED) when the job is cancelled meanwhile."""
@@ -9846,7 +9906,8 @@ def runner_scope(runner_dir: Path) -> RunnerScope:
                        fast, session, fresh, dedicated, nightly, gateway,
                        re.search(r"\s--trusted-next-signing(?:\s|$)", text) is not None,
                        dedicated and re.search(r"\s--yield-to-exclusive(?:\s|$)", text) is not None, sim, small,
-                       dedicated and re.search(r"\s--yield-to-waiters(?:\s|$)", text) is not None)
+                       dedicated and re.search(r"\s--yield-to-waiters(?:\s|$)", text) is not None,
+                       re.search(r"\s--trusted-next-nightly(?:\s|$)", text) is not None)
 
 
 def eligibility_scope(runner_dir: Path) -> tuple[str, str | None] | None:
@@ -11392,7 +11453,8 @@ def host_held(host_lock: str, reservation: str, now: float, state_dir: Path | No
     """Why the fleet, not a PR job, holds this host right now, or None. Our own jobs hold the host lock
     shared, so only an exclusive holder or a reservation counts. Microseconds: one non-blocking flock.
     nightly_slot: the mini's nightly slot, which a NIGHTLY_SIGNING reservation does not hold off (reservation_refusal)."""
-    why = reservation_refusal(reservation, now, nightly_slot=nightly_slot)
+    # no reservation path (a gate built without one) is no reservation, as still_reserved reads it, not a directory
+    why = reservation_refusal(reservation, now, nightly_slot=nightly_slot) if reservation else None
     if why or not os.path.exists(host_lock):
         return why
     try:
@@ -12904,6 +12966,8 @@ class Gate:
             # (YIELD_TO_WAITERS)
             return (self.low_disk() or self.dedicated_toolchain() or self.exclusive_yield()
                     or self.fleet_build_yield() or self.waiter_yield())
+        if alone := self.nightly_alone():
+            return alone
         self.cap_sample(time.monotonic())  # HOST_LOAD_CAP reads load whatever holds the gate now
         why = self.host_claim()
         if why is None and self.yields_to_waiters() and self.waiters_due():
@@ -13013,6 +13077,25 @@ class Gate:
         except Exception:  # noqa: BLE001
             return None
         return f"{why}; the next signing job goes to the other signing Mac" if why else None
+
+    def nightly_alone(self, fresh: bool = False) -> str | None:
+        """NIGHTLY_ALONE at the listener: why this runner takes no job now (a dedicated builder on this Mac has one),
+        or None. The nightly's own runners (a dedicated runner, the nightly slot, the trusted nightly and signing
+        runners) are never held. A process table that cannot be read holds nothing: job-started still waits.
+        A reading is kept NIGHTLY_ALONE_READ_S (one ps per runner per that, not per poll) unless fresh."""
+        scope = runner_scope(self.runner_dir)
+        if scope.dedicated or scope.nightly or scope.trusted_signing or scope.trusted_nightly:
+            return None
+        now = time.monotonic()
+        cached = getattr(self, "_nightly_alone", None)
+        if not fresh and cached is not None and now - cached[0] < NIGHTLY_ALONE_READ_S:
+            return cached[1]
+        try:
+            why = nightly_running(self.runner_dir.parent, self.runner_dir)
+        except Exception:  # noqa: BLE001
+            why = None
+        self._nightly_alone = (now, why)
+        return why
 
     def blocking_waiters(self) -> set[int]:
         """The fleet builds waiting for the host that this gate yields to. On the nightly slot, a waiter its jobs may
@@ -13597,6 +13680,8 @@ class Gate:
             return drain
         if runner_scope(self.runner_dir).dedicated:
             return self.claimed()
+        if alone := self.nightly_alone(fresh=True):
+            return alone
         self.cap_sample(time.monotonic())  # HOST_LOAD_CAP reads load whatever holds the gate now
         why = self.host_claim()
         if why is None and self.waiting:
@@ -13661,6 +13746,21 @@ class Gate:
         if scope.dedicated:
             return None
         return reservation_refusal(self.reservation, time.time(), nightly_slot=scope.nightly) if self.reservation else None
+
+    def still_held(self) -> str | None:
+        """JOB_END_HOST_HELD: the host lock (or a reservation), read afresh at a job's end, as claimed() reads it every
+        poll: why it holds this pool runner, or None. A dedicated runner never yields to it (claimed).
+
+        cmux-austin-mini-0-glaeda-8, 2026-11-29: a measurement took host.lock during a dogfood job and marked no
+        yield. The job's end froze the listener (02:05:41Z "the job's end froze the listener (pid 99933) before its
+        Worker exited: looking now"), this look found no reason (it read drains, waiters and reservations, not the
+        lock), so it thawed the listener, whose poll took screen-share-linux-chevron-nightly at 02:05:42Z; job-started
+        waited its 600 s capacity bound and refused it ("a fleet build holds the host lock", run 46208895421). The
+        listener is still frozen and not Online here, so the stop cancels no open message poll and strands no job
+        (POST_JOB_POLL's hq#12960 concern only applies once it went Online)."""
+        if runner_scope(self.runner_dir).dedicated:
+            return None
+        return self.host_claim()
 
     def runner_jobs_hold_edge(self, path: str, hold: bool, crowded: tuple[str, float] | None) -> None:
         """RUNNER_JOBS_HOLD's countable log: one "RUNNER_JOBS_HOLD start" line when a hold begins and one
@@ -14847,7 +14947,7 @@ class Gate:
                 self.watching, self.job_waited, self.freeze_at_exit, self.job_request = (), False, False, None
                 ending = self.job_end() if self.job_ending else None
                 if (why := self.draining() or self.low_disk() or self.suite_first() or self.still_waiting() or self.still_reserved()
-                        or self.exclusive_yield() or self.fleet_build_yield() or ending):
+                        or self.still_held() or self.exclusive_yield() or self.fleet_build_yield() or self.nightly_alone(fresh=True) or ending):
                     if not listener_went_online(self.runner_dir) or eligibility_hold(ending):  # INELIGIBLE_STOPS_NOW
                         self.unclaim()
                         self.stop(why, finished)
@@ -14874,7 +14974,8 @@ class Gate:
                     self.waiting, self.waiting_at = self.blocking_waiters(), time.monotonic()
                 # RUNNER_DRAIN stops it at the job's end too, and so does a signing job's claim (exclusive_yield):
                 # a job that ends while the signing job waits for the drain is the one a queued job replaces at once
-                reserved = self.still_reserved() or self.draining() or self.exclusive_yield() or self.fleet_build_yield()
+                reserved = (self.still_reserved() or self.draining() or self.exclusive_yield() or self.fleet_build_yield()
+                            or self.nightly_alone())
                 # A disk floor is advisory cleanup only: never watch or freeze a Worker for it. A full disk
                 # (DISK_FULL_NO_LISTEN) is not a floor: the next job would fail there, so the listener stops at this
                 # job's end as for a reservation, and starts again once reclaim or the other jobs' ends free room.
@@ -18156,6 +18257,19 @@ def main(argv: list[str] | None = None) -> int:
                       + ("holding every other admission here meanwhile, then is refused so the run's Blacksmith job "
                          "signs" if drain_bound == SIGNING_DRAIN_WAIT_S else
                          "then is refused so its re-run takes Blacksmith"), flush=True)
+            if (tier != TIER_NIGHTLY and claim_class != EXCLUSIVE_CLASS and not args.nightly_runner
+                    and not args.trusted_next_signing and not args.trusted_next_nightly and not args.dedicated_admit):
+                # NIGHTLY_ALONE's backstop: the gate held this runner off while the nightly builder ran, but a job
+                # can be handed over in the gap between its look and the builder's start
+                alone_started = time.monotonic()
+                own = Path(os.path.abspath(__file__)).parent.parent  # <runner>/glaeda-hooks/<this hook>
+                alone = yield_to_nightly(own.parent, owner, skip=own)
+                if alone == ABANDONED:
+                    return abandoned()
+                if alone:
+                    print(f"{PREFIX}: {alone}", flush=True)
+                if cap is not None:  # one setup budget: the nightly's wait counts against it too
+                    cap = max(0.0, cap - (time.monotonic() - alone_started))
             if cap is not None and disk_low_waited[0] > 0:
                 cap = max(0.0, cap - disk_low_waited[0])  # one setup budget: the disk turn's wait counts against it
             if tier == TIER_NIGHTLY:
