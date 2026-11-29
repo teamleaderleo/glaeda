@@ -3580,6 +3580,23 @@ class UpstreamTest(Base):
         self.daemon.tick(now=NOW + 4)
         self.assertIsNone(self.daemon.feed_live_since, "a feed that is out vouches for nothing")
 
+    def test_an_upstream_hosts_feed_read_leaves_the_land_passs_rollup_room(self) -> None:
+        """hetzner-2, 2026-11-29: upstream_follow_feed set the controller budget for its read and never put it back, so
+        once that ~10 s passed every land pass's rollup ask (land_controller_budget takes the min) found no room:
+        land_checks_done answered None and a check-completed event judged nothing (8 of 258 rows heard one)."""
+        ctl = FakeController()
+        ctl.token = None
+        feed_every, gg.CONTROLLER_FEED_EVERY = gg.CONTROLLER_FEED_EVERY, 0
+        self.addCleanup(setattr, gg, "CONTROLLER_FEED_EVERY", feed_every)
+        self.daemon.controller = ctl
+        gg.register("pr:o/r#7")
+        self.daemon.tick(now=NOW)
+        self.assertEqual(self.daemon.controller_status["why"], "reads through upstream")
+        self.assertEqual(self.daemon.controller_budget_end, float("inf"), "put back after the feed read")
+        with mock.patch.object(gg.time, "monotonic", return_value=time.monotonic() + 3600):  # long after that read
+            with self.daemon.land_controller_budget():
+                self.assertTrue(self.daemon.controller_room(gg.CONTROLLER_ROLLUP_TIMEOUT))
+
     def test_a_head_keys_feed_view_is_its_commits_mark(self) -> None:
         """A lane VM's wait on a commit's checks (head key) had no feed view, so it re-read check-runs, status and
         check-suites every UPSTREAM_DIRECT_AFTER: 1,861 of glaeda-upstream's 4,460 App requests an hour. Its view is
