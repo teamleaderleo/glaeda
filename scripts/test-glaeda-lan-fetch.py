@@ -245,6 +245,16 @@ os.execv(sys.executable, [sys.executable, os.environ["FAKE_SERVE"], "--role", "c
 """
 
 
+# Stands in for /usr/bin/ssh to a cache host that answers at a scripted pace: FAKE_PACE is a JSON list of
+# [seconds, "line"] (a header line) or [seconds, bytes] (that many payload bytes), each after its pause.
+FAKE_PACED_SSH = """import json, os, sys, time
+for pause, item in json.loads(os.environ["FAKE_PACE"]):
+    time.sleep(pause)
+    os.write(1, ("glaeda-seed-serve 1 " + item + "\\n").encode() if isinstance(item, str) else b"x" * item)
+time.sleep(30)
+"""
+
+
 class LanCacheTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -330,6 +340,45 @@ class LanCacheTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertFalse(dest.exists())
         self.assertEqual(lf.fetch_cache(name, self.out / "z", None)[0], 1)  # no config: download directly
+
+    def paced(self, pace: list) -> tuple[int, dict, float]:
+        script = self.base / "fake-paced-ssh"
+        script.write_text(f"#!{sys.executable}\n" + FAKE_PACED_SSH, encoding="utf-8")
+        script.chmod(0o755)
+        os.environ["FAKE_PACE"] = json.dumps(pace)
+        saved = (lf.SSH, lf.CACHE_FLOOR, lf.CACHE_FLOOR_WINDOW, lf.CACHE_STALL)
+        lf.SSH, lf.CACHE_FLOOR, lf.CACHE_FLOOR_WINDOW, lf.CACHE_STALL = os.fspath(script), 1 << 20, 0.6, 30.0
+        conf = json.loads(self.conf.read_text(encoding="utf-8"))
+        self.conf.write_text(json.dumps({**conf, "addresses": ["172.20.21.202"]}), encoding="utf-8")
+        try:
+            started = time.monotonic()
+            code, record = lf.fetch_cache("ci-cache.cmux.com/macOS-ARM64/spm-abc.tar.zst", self.out / "archive",
+                                          lf.load_cache_config(self.conf))
+            return code, record, time.monotonic() - started
+        finally:
+            lf.SSH, lf.CACHE_FLOOR, lf.CACHE_FLOOR_WINDOW, lf.CACHE_STALL = saved
+
+    def test_a_fill_that_keeps_reporting_under_the_floor_is_given_up(self):
+        # The 2026-11-28 shape: progress lines every pause, each a few bytes more, never stalled, never done.
+        code, record, took = self.paced([[0.1, f"filling {n * 1000}"] for n in range(200)])
+        self.assertEqual(code, 1, record)
+        self.assertIn("under 1 MB/s", record["error"])
+        self.assertLess(took, 5)
+        self.assertFalse((self.out / "archive").exists())
+
+    def test_a_stream_under_the_floor_is_given_up(self):
+        code, record, took = self.paced([[0, "hit-cache 100000000"]] + [[0.1, 1000]] * 200)
+        self.assertEqual(code, 1, record)
+        self.assertIn("under 1 MB/s", record["error"])
+        self.assertLess(took, 5)
+        self.assertFalse((self.out / "archive").exists())
+
+    def test_a_fill_and_stream_over_the_floor_complete(self):
+        # 10 MB/s of fill reports, then the stream: its window starts over, so the fill's bytes are not its own.
+        pace = [[0.1, f"filling {n << 20}"] for n in range(0, 20)] + [[0, "hit-cache 3000000"]]
+        code, record, _ = self.paced(pace + [[0.05, 300000]] * 10)
+        self.assertEqual((code, record.get("bytes")), (0, 3000000), record)
+        self.assertEqual((self.out / "archive").stat().st_size, 3000000)
 
     def test_only_cache_objects_of_known_buckets_are_asked(self):
         for parts in (("evil.example", "ns", "a.tar.zst"), ("ci-cache.cmux.com", "../x", "a.tar.zst"),
