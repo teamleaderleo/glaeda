@@ -34566,6 +34566,18 @@ class LandTest(Base):
         self.tick()
         self.assertEqual(len(self.w.explains()), first + 1)
 
+    def test_a_check_starting_to_run_is_no_change_but_finishing_is(self):
+        # queued -> in_progress moves no verdict (land_judge reads both as "still running"); it used to move the wake's
+        # fingerprint and judge again (explain_unmoved_fp_moved: 10 of 20 no-op judgments on one host, 2026-11-29).
+        def fp(status, conclusion=""):
+            return gg.land_fingerprint({"data": {"headRefOid": LA, "state": "OPEN", "mergeable": "MERGEABLE",
+                                                 "checks": [{"workflow": "w", "name": "j", "status": status,
+                                                             "conclusion": conclusion}]}})
+        self.assertEqual(fp("QUEUED"), fp("IN_PROGRESS"))
+        self.assertEqual(fp("PENDING"), fp("WAITING"))
+        self.assertNotEqual(fp("IN_PROGRESS"), fp("COMPLETED", "SUCCESS"))
+        self.assertNotEqual(fp("COMPLETED", "SUCCESS"), fp("COMPLETED", "FAILURE"))
+
     def test_land_status_never_prints_the_unmoved_total_without_its_split(self):
         # A count whose name reads as waste has to say which half is skippable, in the line that prints it.
         day = {"explain": 10, "explain_unmoved": 4, "explain_unmoved_woke": 3, "explain_unmoved_fp_moved": 1}

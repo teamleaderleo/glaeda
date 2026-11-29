@@ -20026,7 +20026,10 @@ def land_fingerprint(cache: dict | None) -> str:
     data = (cache or {}).get("data") or {}
     if not data:
         return ""
-    checks = sorted((str(c.get("workflow") or ""), str(c.get("name") or ""), str(c.get("status") or ""),
+    # A check's status is read as finished or not: queued -> in progress -> (waiting) is no change in any verdict
+    # (land_judge treats each as "still running"), so it must not wake a judgment; its conclusion still does.
+    checks = sorted((str(c.get("workflow") or ""), str(c.get("name") or ""),
+                     "done" if str(c.get("status") or "").upper() == "COMPLETED" else "pending",
                      str(c.get("conclusion") or "")) for c in data.get("checks") or [])
     doc = [data.get("headRefOid"), data.get("state"), data.get("mergeable") == "CONFLICTING", checks]
     if data.get("checksTruncated"):
