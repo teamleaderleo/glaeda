@@ -4909,6 +4909,34 @@ class BalanceTest(Base):
         self.assertEqual(data["checkState"], "PENDING")
         self.assertIsNone(gg.verdict("pr", data))
 
+    def test_a_cancel_whose_newer_run_is_past_the_rest_pages_is_superseded(self) -> None:
+        """manaflow-ai/cmux#65652 at 209ff05d (CANCELS_BY_NAME): the concurrency group's cancel sat on the page read and
+        the newer green run of its workflow past it, so a truncated REST read failed the head on a cancel. A shown cancel
+        is read by name: its newer run supersedes it, and the head reads pending (truncated), never failed."""
+        cancelled = {**workflow_check("check", 10, workflow="Lint", conclusion="CANCELLED"), "databaseId": 1}
+        checks = ([cancelled] + [workflow_check(f"job-{i}", 5) for i in range(149)]
+                  + [{**workflow_check("check", 11, workflow="Lint"), "databaseId": 10_000}])
+        self.gh.prs[("o", "r", 3)] = pr_node(3, checks=checks)
+        self.budgets(rest=(4000, 1800), graphql=(300, 3000))
+        gg.register("pr:o/r#3")
+        with mock.patch.object(gg, "REST_CHECK_PAGES", 1):
+            self.daemon.tick(NOW)
+        data = gg.read_cache("pr:o/r#3")["data"]
+        self.assertEqual(self.gh.named_calls, ["check"])
+        self.assertTrue(data["checksTruncated"])
+        shown = {c["name"]: c["conclusion"] for c in data["checks"]}
+        self.assertEqual(shown["check"], "SUCCESS")
+        self.assertIn("check", [c["name"] for c in data["superseded"]])
+        self.assertEqual(gg.classify(data)["failed"], [])
+        self.assertIsNone(gg.verdict("pr", data))
+        # a real failure on the page read still fails the head: only a cancel or stale run is read by name
+        checks[1] = workflow_check("job-0", 5, conclusion="FAILURE")
+        self.gh.named_calls.clear()
+        with mock.patch.object(gg, "REST_CHECK_PAGES", 1):
+            self.daemon.tick(NOW + gg.CYCLE + gg.PR_REST_FULL_EVERY)
+        data = gg.read_cache("pr:o/r#3")["data"]
+        self.assertEqual([c["name"] for c in gg.classify(data)["failed"]], ["job-0"])
+
     def test_status_pr_follows_graphql_rollup_pages_for_required_checks(self) -> None:
         """The cached PR read must not strand a required check after GraphQL's first 100 contexts."""
         checks = [workflow_check(f"job-{i}", 5) for i in range(150)]
@@ -38150,6 +38178,37 @@ class LandTest(Base):
         self.assertIn("merge the base into o/r#1 by hand", e["stop"]["next"])
         self.assertNotIn("none", e["stop"]["next"])
         self.assertEqual(self.origin_git("rev-parse", "refs/heads/lane/x"), head)
+
+    def test_a_github_conflict_whose_broker_is_busy_or_blob_unread_keeps_backing_off_not_conflict(self):
+        """glaeda#2567, 2026-11-29: a conflict only in the hook-pin block (LAND_HOOK_PIN settles it) stopped `conflict`
+        for a hand merge after a `git merge-tree` "unable to read blob" and two "busy ... standby" broker answers, none
+        a fetch that ran. Those back off (LAND_RETRY_STREAK_STOP's count); only fetches that ran count to
+        LAND_CONFLICT_FETCH_STOP, and two of those still stop `conflict` (cmux#56666)."""
+        head, _ = self.union_origin()
+        busy = ("the fetch of main and lane/x failed: lane-gh: fetch o/r: busy: this standby leaves history fetches "
+                "to the primary broker on cmux-cp-2; nothing was started")
+        whys = iter(["git merge-tree failed: fatal: unable to read blob object 5270e512", busy, busy, busy,
+                     "the fetch of main and lane/x failed: timed out after 300 s",
+                     "the fetch of main and lane/x failed: timed out after 300 s"])
+
+        def plan(q, e, h):
+            e.setdefault("unionMerge", {})["retry"] = True
+            return "", "", "", next(whys)
+        with mock.patch.object(gg.LandQueue, "union_plan", plan):
+            e = self.judge_conflict_tick(head)
+            for n in range(2, 6):
+                self.assertEqual((e["state"], e["wait"]["kind"]), ("waiting", "retry"), (n, e.get("stop")))
+                self.judge_conflict_refusal(head)
+                e = self.tick(gg.LAND_STEP_BACKOFF_MAX + 1)
+            self.assertEqual(e["stepTransient"]["fetchFailed"], 1)
+            self.assertEqual((e["state"], e["wait"]["kind"]), ("waiting", "retry"), e.get("stop"))
+            self.judge_conflict_refusal(head)
+            e = self.tick(gg.LAND_STEP_BACKOFF_MAX + 1)
+        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "conflict"))
+        self.assertIn("could not be fetched here 2 times", e["stop"]["reason"])
+        self.assertTrue(gg.land_fetch_ran("the fetch of main and lane/x failed: timed out"))
+        self.assertFalse(gg.land_fetch_ran(busy))
+        self.assertFalse(gg.land_fetch_ran("git merge-tree failed: fatal: unable to read blob object 5270e512"))
 
     def test_a_base_merge_that_keeps_failing_doubles_its_backoff_and_stops_transient_never_conflict(self):
         """Where GitHub has read no conflict (LAND_CONFLICT_FETCH_STOP's KINDS), failures stay transient."""
