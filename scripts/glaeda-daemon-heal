@@ -1218,6 +1218,8 @@ def load_fleet_ops(raw: bytes) -> dict[str, Any]:
             raise HealError(f"{FLEET_OPS_NAME}: {name} body does not hash to its sha256 pin")
         if type(every) is not int or not 60 <= every <= DAY_S:
             raise HealError(f"{FLEET_OPS_NAME}: {name} every_s must be an integer from 60 to {DAY_S}")
+        if type(op.get("run_at_load", False)) is not bool:
+            raise HealError(f"{FLEET_OPS_NAME}: {name} run_at_load must be true or false")
         if not isinstance(src, dict) or not isinstance(src.get("repository"), str) \
                 or not isinstance(src.get("path"), str) or not SHA_RE.fullmatch(str(src.get("commit"))):
             raise HealError(f"{FLEET_OPS_NAME}: {name} source needs repository, path and a full commit")
@@ -1228,11 +1230,15 @@ def op_label(name: str) -> str:
     return f"ai.manaflow.{name}"
 
 
-def op_plist(name: str, every_s: int, ops_dir: Path) -> dict[str, Any]:
-    """What the op's installer writes: the body every every_s, its output in /var/log/NAME.log."""
+def op_plist(name: str, every_s: int, ops_dir: Path, run_at_load: bool = False) -> dict[str, Any]:
+    """What the op's installer writes: the body every every_s (and at load when run_at_load: a boot's first pass
+    then runs at boot, not one interval later), its output in /var/log/NAME.log."""
     log = f"/var/log/{name}.log"
-    return {"Label": op_label(name), "ProgramArguments": [os.fspath(ops_dir / name)], "StartInterval": every_s,
-            "StandardOutPath": log, "StandardErrorPath": log}
+    plist = {"Label": op_label(name), "ProgramArguments": [os.fspath(ops_dir / name)], "StartInterval": every_s,
+             "StandardOutPath": log, "StandardErrorPath": log}
+    if run_at_load:
+        plist["RunAtLoad"] = True
+    return plist
 
 
 def read_small(path: Path, limit: int = MAX_META) -> bytes:
@@ -1468,7 +1474,7 @@ def fleet_ops_pass(ops_path: Path, now: float, apply: bool, ops_dir: Path = FLEE
             out["installed"].append(name)
             out["ops"][name].update(state="current", have=op["sha256"])
         plist = plist_dir / f"{op_label(name)}.plist"
-        want = op_plist(name, op["every_s"], ops_dir)
+        want = op_plist(name, op["every_s"], ops_dir, op.get("run_at_load") is True)
         try:
             same = plistlib.loads(read_bytes(plist) or b"") == want
         except Exception:  # noqa: BLE001 (any unparsable plist is one to rewrite)

@@ -1162,11 +1162,34 @@ class FleetOps(unittest.TestCase):
             self.assertEqual((self.ops_dir / name).read_bytes(), op["body"].encode())
             self.assertEqual((self.ops_dir / name).stat().st_mode & 0o777, 0o755)
             plist = plistlib.loads((self.plists / f"ai.manaflow.{name}.plist").read_bytes())
-            self.assertEqual(plist, {"Label": f"ai.manaflow.{name}", "ProgramArguments": [os.fspath(self.ops_dir / name)],
-                                     "StartInterval": op["every_s"], "StandardOutPath": f"/var/log/{name}.log",
-                                     "StandardErrorPath": f"/var/log/{name}.log"})
+            want = {"Label": f"ai.manaflow.{name}", "ProgramArguments": [os.fspath(self.ops_dir / name)],
+                    "StartInterval": op["every_s"], "StandardOutPath": f"/var/log/{name}.log",
+                    "StandardErrorPath": f"/var/log/{name}.log"}
+            if op.get("run_at_load"):
+                want["RunAtLoad"] = True
+            self.assertEqual(plist, want)
             self.assertEqual(out["ops"][name]["state"], "current")
         self.assertEqual(self.loaded, {f"system/ai.manaflow.{name}" for name in self.doc["ops"]})
+
+    def test_run_at_load_is_the_plists_runatload_and_a_plist_without_it_is_rewritten(self) -> None:
+        # An OS update's restart brings auto-login up locked; the console guard has to look at boot, and this pass
+        # used to rewrite every op's plist without the RunAtLoad its installer had written.
+        doc = copy.deepcopy(self.doc)
+        name = sorted(doc["ops"])[0]
+        doc["ops"][name]["run_at_load"] = True
+        self.path.write_text(json.dumps(doc))
+        self.run_ops()
+        path = self.plists / f"ai.manaflow.{name}.plist"
+        self.assertIs(plistlib.loads(path.read_bytes())["RunAtLoad"], True)
+        without = plistlib.loads(path.read_bytes())
+        del without["RunAtLoad"]
+        path.write_bytes(plistlib.dumps(without, sort_keys=True))
+        self.run_ops()
+        self.assertIs(plistlib.loads(path.read_bytes())["RunAtLoad"], True)
+        doc["ops"][name]["run_at_load"] = "yes"
+        self.path.write_text(json.dumps(doc))
+        with self.assertRaises(heal.HealError):
+            heal.load_fleet_ops(self.path.read_bytes())
 
     def test_an_op_dropped_from_the_file_is_unloaded_and_removed_but_nothing_else(self) -> None:
         self.run_ops()
