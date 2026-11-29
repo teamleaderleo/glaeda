@@ -3195,6 +3195,31 @@ class HookTest(unittest.TestCase):
             self.addCleanup(os.close, fd)
         return fds
 
+    def test_an_isolated_job_whose_need_fills_the_mini_is_refused_at_its_bound(self) -> None:
+        """ISOLATED_WAIT end to end: daemon-test (isolated, 5 units) on a 5-unit mini with 2 units held needs every
+        unit, so it waits its bound, not the explicit longer --gui-wait, then is refused and drops its waiter marker.
+        On a 6-unit mini its 5 do not fill it and it keeps the wait it was given; with the switch off too."""
+        self.fleet()
+        self.take_units(2)
+        flow = {"GITHUB_WORKFLOW_REF": "manaflow-ai/cmux/.github/workflows/cmux-next.yml@refs/heads/x"}
+        began = time.monotonic()
+        bounded = self.job("daemon-test", "g0", 5, None, "--gui-wait", "600",
+                           env={**flow, hook.ISOLATED_WAIT_ENV: "2"})
+        self.assertLess(time.monotonic() - began, 60, "the bound, not --gui-wait 600")
+        self.assertEqual(bounded.returncode, 1, bounded.stdout)
+        self.assertIn("an isolated job whose need fills this mini (5 of 5 units) waits 2 s at most", bounded.stdout)
+        self.assertIn("refused: capacity: 3 of 5 units free, daemon-test (isolated) needs 5", bounded.stdout)
+        self.assertEqual(list((self.dir / "capacity").glob(f"{hook.ADMIT_WANT}*")), [])
+        smaller = self.job("daemon-test", "g1", 6, None, "--gui-wait", "3", env={**flow, hook.ISOLATED_WAIT_ENV: "1"})
+        self.assertEqual(smaller.returncode, 1, smaller.stdout)
+        self.assertIn("4 of 6 units free, daemon-test (isolated) needs 5", smaller.stdout)
+        self.assertNotIn("ISOLATED_WAIT", smaller.stdout, "5 of 6 units fit beside running work: no bound")
+        off = self.job("daemon-test", "g2", 5, None, "--gui-wait", "1", env={**flow, hook.ISOLATED_WAIT_ENV: "off"})
+        self.assertEqual(off.returncode, 1, off.stdout)
+        self.assertNotIn("ISOLATED_WAIT", off.stdout)
+        for runner in ("g0", "g1", "g2"):
+            self.finish(runner)
+
     def test_dev_compile_wait_holds_admissions_only_while_waiting(self) -> None:
         self.fleet()
         self.take_units(12)
@@ -12977,6 +13002,38 @@ class GateTest(unittest.TestCase):
                                     ("manaflow-ai/cmux", "ci.yml", "generated-files")):
             with self.subTest(repo=repo, workflow=workflow, job=job):
                 self.assertIsNone(hook.fast_tier_capacity_wait(repo, home, workflow, job))
+
+    def test_an_isolated_job_waits_a_bounded_time_for_capacity(self) -> None:
+        """ISOLATED_WAIT: generated-files (isolated) needs all 7 units of a 7-unit mini; on cmux13s job 137308886591
+        waited in job-started from 18:39Z to its cancel near 19:48Z ("N of 7 units free") while smaller jobs ran
+        beside it. An ordinary home-repo isolated job whose need fills the mini now waits ISOLATED_CAPACITY_WAIT_S at
+        most and is refused, so the owned-pool rescue places it again; GLAEDA_RUNNER_ISOLATED_WAIT_S sets the bound,
+        "off" or 0 lifts it."""
+        home, bound = hook.DEFAULT_HOME_REPO, hook.ISOLATED_CAPACITY_WAIT_S
+        self.assertEqual(hook.isolated_capacity_wait("manaflow-ai/cmux", home, "isolated", "", env=""), bound)
+        self.assertEqual(hook.isolated_capacity_wait("Manaflow-AI/cmux", home, "isolated", "", env=""), bound)
+        self.assertEqual(hook.job_class("generated-files", "manaflow-ai/cmux", home, "cmux-next.yml")[0], "isolated")
+        for repo, klass, tier in (("someone/else", "isolated", ""), (None, "isolated", ""),
+                                  ("manaflow-ai/cmux", "compile", ""), ("manaflow-ai/cmux", "light", ""),
+                                  ("manaflow-ai/cmux", "isolated", hook.TIER_NIGHTLY),
+                                  ("manaflow-ai/cmux", "isolated", hook.TIER_STACK),
+                                  ("manaflow-ai/cmux", "isolated", hook.TIER_DEV)):
+            with self.subTest(repo=repo, klass=klass, tier=tier):
+                self.assertIsNone(hook.isolated_capacity_wait(repo, home, klass, tier, env=""))
+        for env, want in (("300", 300.0), (" 120 ", 120.0), ("off", None), ("OFF", None), ("0", None),
+                          ("-5", None), ("inf", None), ("ten", bound)):
+            with self.subTest(env=env):
+                self.assertEqual(hook.isolated_capacity_wait("manaflow-ai/cmux", home, "isolated", "", env=env), want)
+        with mock.patch.dict(os.environ, {hook.ISOLATED_WAIT_ENV: "off"}):
+            self.assertIsNone(hook.isolated_capacity_wait("manaflow-ai/cmux", home, "isolated", ""))
+        with mock.patch.dict(os.environ, {hook.ISOLATED_WAIT_ENV: ""}):
+            self.assertEqual(hook.isolated_capacity_wait("manaflow-ai/cmux", home, "isolated", ""), bound)
+        # only a need that fills the mini is bounded: its units with the reserve it leaves, as taken_out reports it
+        self.assertTrue(hook.isolated_need_fills(7, 7))
+        self.assertTrue(hook.isolated_need_fills(8, 7))
+        for need, total in ((6, 7), (None, 7), (True, 1), ("7", 7), (0, 0)):
+            with self.subTest(need=need, total=total):
+                self.assertFalse(hook.isolated_need_fills(need, total))
 
     def test_other_capacity_waits_remain_unbounded(self) -> None:
         event = {"repository": CMUX, "ref": "refs/heads/feat-cmux-next"}

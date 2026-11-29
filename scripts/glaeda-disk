@@ -1429,7 +1429,8 @@ CMUX_NEXT_DRAIN_HOOK_SHA256 = frozenset({
     "9f0c134b5deb51ebef23dbf5a79e56c3c353eb0af66e46465aeec9a17faabda3",
     "acd2bd5a2d49b0e4850f3eaa1ba59fad0317be655e741e848b0422fcbfd9c90c",
     "1649c8911fa4f44f99b4c2a722005413a8ad0553adca4607ff2f0997e2169351",
-    "55cec00da99147b5f99c167e64859c399f7dbbc375f3269d21fd206781ef63dc",
+    "bfd91a1f5e31dbe42411344e5232b8b7ad941fb49e452a5b7844a113ecc8b8ae",
+    "60991f9ae3db1ee7ffad59dfe236aa9cd83f7080ee925b5a26683895686544c6",
 })
 CMUX_NEXT_CI_PRESERVED_NAMES = frozenset({
     "SourcePackages", "ModuleCache.noindex", "SDKStatCaches.noindex",
@@ -11923,10 +11924,17 @@ def external_unbundled(now: dict[str, tuple[Path, list[str]]], bundled: dict[str
 
 BUNDLE_FAILURE_RETRY_S = 12 * 3600  # a tree whose bundle failed is not bundled again for this long unless it changes
 NETWORK_FAILURE_RETRY_S = 3600  # sooner when a remote did not answer: a slow uplink or a timeout passes
+# Failures that say nothing about the tree, so an hour, not 12 h: a remote that did not answer, and git's
+# pack-objects dying under the pass (killed by memory pressure, or out of space mid-write on a full disk, which
+# relief_room's estimate did not foresee). cmux21, 2026-11-28 23:20Z: ~/swap-proof.8x08VX's bundle failed "error:
+# pack-objects died" at 13 GiB free and the 3.0 GiB tree was kept 12 h, while the same `git bundle create` passed by
+# hand at 01:32Z; the host sat under its gui runner's 15.3 GiB listen floor all that time, so its Screen
+# Recording-granted gui runner (cmux21-glaeda-10) stayed offline and every screen-share probe pick skipped it.
+TRANSIENT_BUNDLE_FAILURES = (" did not answer", "pack-objects died")
 
 
 def bundle_failure_retry_s(why: str) -> int:
-    return NETWORK_FAILURE_RETRY_S if " did not answer" in why else BUNDLE_FAILURE_RETRY_S
+    return NETWORK_FAILURE_RETRY_S if any(m in why for m in TRANSIENT_BUNDLE_FAILURES) else BUNDLE_FAILURE_RETRY_S
 
 
 def bundle_failures_path() -> Path:
