@@ -801,7 +801,9 @@ class HookTest(unittest.TestCase):
                 "trusted_next_signing": True, "workflow_ref": workflow_ref,
                 "job": "build-sign-notarize-nightly", "run_attempt": "1"}
         signing = [job for workflow, job in hook.SIGNING_JOBS if workflow == "nightly.yml"]
-        self.assertEqual(len(signing), 21)
+        self.assertEqual(len(signing), 22)
+        # NIGHTLY_NEXT_HEDGE (cmux#63757): the hedge compile holds the other signer Mac like nightly-next-one
+        self.assertIn("nightly-next-hedge", signing)
         # ONE_JOB_NIGHTLY (cmux#42267): the one job that builds, signs and publishes is one of them
         self.assertIn("nightly-next-one", signing)
         # LIVE_CODE_VARIANT: the variant's signer is a nightly.yml job too; its secret-free build is not
