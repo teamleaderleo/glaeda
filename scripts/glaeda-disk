@@ -13269,6 +13269,25 @@ def pressure_measure_budget_s() -> float:
 # step stops on its halt there: what was measured is in the snapshot, so the next pass goes on from it.
 RUN_DEADLINE_ENV = "HYGIENE_RUN_DEADLINE"
 RUN_DEADLINE_MARGIN_S = 60.0
+# A pass length in seconds (GLAEDA_DISK_PASS_S, as scripts/disk-pressure.sh reads it): with no caller deadline set,
+# the run takes now + it as its RUN_DEADLINE_ENV. systemd's glaeda-disk-pressure.service sets it below its
+# TimeoutStartSec, which otherwise kills the pass mid-walk before it deletes: a loaded lane VM, 2026-11-29, three
+# passes in a row reached the measure budget at 25 min and were killed at 30 with nothing freed, 30 GB free.
+PASS_S_ENV = "GLAEDA_DISK_PASS_S"
+
+
+def adopt_pass_deadline(env=os.environ, now: float | None = None) -> bool:
+    """Set RUN_DEADLINE_ENV from PASS_S_ENV when the caller set a pass length but no deadline; True when it did."""
+    if (env.get(RUN_DEADLINE_ENV) or "").strip():
+        return False
+    try:
+        pass_s = float(env.get(PASS_S_ENV) or "")
+    except ValueError:
+        return False
+    if not math.isfinite(pass_s) or pass_s <= 0:
+        return False
+    env[RUN_DEADLINE_ENV] = f"{(time.time() if now is None else now) + pass_s:.0f}"
+    return True
 
 
 def run_deadline_left(now: float | None = None) -> float | None:
@@ -20293,6 +20312,7 @@ def _logged_main(args: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Run the disk command, bounding only the owned background refresh process."""
     args = list(sys.argv[1:] if argv is None else argv)
+    adopt_pass_deadline()
     if "--census" in args:
         return census_main(args)
     if "--root-census" in args:
