@@ -37973,6 +37973,47 @@ def land_row_wait_refusal(key: str, row: dict, timeout: float, as_json: bool) ->
 LAND_ROW_WAIT_POLL = 1.0  # a local file read, as cmd_land's own wait
 
 
+# LAND_REQUEST_ROW_WAIT: `cmux-gh land R#N; cmux-gh wait R#N` (or the land in one background task and the wait in the
+# next) starts the wait before the daemon has applied the request: `land` writes requests/ and returns ("a request in
+# requests/, not a row yet"), so land_row_watched_here finds no row and the wait becomes an ordinary GitHub watcher.
+# It leaves no land/waiters marker, so the queue's own "merged at SHA" notice also reaches the session: one outcome
+# told twice. One lane VM, 24 h to 2026-11-29 02Z: 11 of 117 `wait` ends on a PR repeated a land notice for the same
+# PR within the hour, 3 of them this land-then-wait sequence (goal wakes-per-landed-pr; Leo: "not getting swamped by
+# our own wake-ups, our own tool calls"). Now a new `wait pr` that finds no row but this host's own unapplied land
+# request for the PR waits up to LAND_REQUEST_ROW_WAIT for the daemon to apply it, then takes the row wait
+# (LAND_ROW_WAIT, LAND_MERGED_WAITER_QUIET). A request not applied in time, or no daemon, waits as before.
+# Detector: test-glaeda-gh-wait-land-row.py test_a_wait_right_after_its_land_request_waits_on_the_row_it_becomes.
+LAND_REQUEST_ROW_WAIT = 120.0  # the daemon applies requests/ every tick (TICK); a slow tick's reads run to TICK_BUDGET
+
+
+def land_request_pending_here(key: str) -> bool:
+    """True when requests/ holds a land request for KEY the daemon has not applied yet. A local read only."""
+    d = LandQueue.requests_dir()
+    if not d.is_dir():
+        return False
+    for p in d.glob("*.json"):
+        req = read_json(p)
+        if isinstance(req, dict) and req.get("op") == "land" and req.get("key") == key:
+            return True
+    return False
+
+
+def land_row_after_request(key: str, sha: str | None, leash: "Leash",
+                           sleep: Callable[[float], None] = time.sleep) -> dict | None:
+    """KEY's active row once the daemon applies this host's pending land request for it (LAND_REQUEST_ROW_WAIT), else
+    None: no request pending, no daemon, or not applied within the bound or the wait's own deadline."""
+    if not land_request_pending_here(key) or not daemon_running():
+        return None
+    end = time.monotonic() + min(LAND_REQUEST_ROW_WAIT, max(0.0, leash.left()))
+    while True:
+        row = land_row_watched_here(key, sha)
+        if row is not None:
+            return row
+        if not land_request_pending_here(key) or time.monotonic() >= end:
+            return None
+        sleep(LAND_ROW_WAIT_POLL)
+
+
 # LAND_MERGED_WAITER_QUIET: a session that queues a land and then runs `wait pr R#N` on it in the background was woken
 # twice by one merge: the land daemon's "merged at SHA" notice, and its own background command ending on the same row
 # a second later. gcp-agent-lane-5, 2026-11-26 09Z..11-27 09Z: 185 of 430 `wait pr` calls overlapped an active land
@@ -48306,6 +48347,8 @@ def main(argv: list[str] | None = None) -> int:
             pr_key = parse_key("pr", args.target)
             leash = Leash(args.timeout, args.max)
             row = land_row_watched_here(pr_key, args.sha)
+            if row is None and args.until in (None, "merged"):
+                row = land_row_after_request(pr_key, args.sha, leash)  # LAND_REQUEST_ROW_WAIT
             if row is not None and args.until in (None, "merged"):
                 code = land_row_wait(pr_key, row, leash, args.json)
                 if code is not None:

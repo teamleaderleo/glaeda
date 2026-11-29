@@ -50,6 +50,11 @@
 # it migrates the old LaunchAgent. Node, writer and relay stay agents on the CI minis.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
+# $MINI_OPS_SSH_CONFIG (glaeda-mini-fleet ssh_argv, cmuxterm-hq mini-ops ssh_base): an ssh config every ssh and
+# rsync here takes with -F in place of ~/.ssh/config, for a host whose ~/.ssh cannot hold the ControlPath socket.
+ssh() { command ssh ${MINI_OPS_SSH_CONFIG:+-F "$MINI_OPS_SSH_CONFIG"} "$@"; }
+rsh="ssh -o BatchMode=yes"
+[ -z "${MINI_OPS_SSH_CONFIG:-}" ] || rsh="ssh -F '$MINI_OPS_SSH_CONFIG' -o BatchMode=yes"  # rsync -e reads quotes
 PORT=7450
 store= store_root= store_image= store_lan= standby_lan= nodes_only= apply= allow_coordinator= trusted= writer= sign_key= prewarm= prebuilt_dir= nodes=()
 while [ $# -gt 0 ]; do
@@ -149,12 +154,12 @@ done
 
 ship() {  # host
   ssh -o BatchMode=yes "$1" 'mkdir -p ~/.cache/glaeda-fleet-cas/glaeda/scripts ~/.cache/glaeda-fleet-cas/glaeda/tools'
-  rsync -a -e 'ssh -o BatchMode=yes' "$here/scripts/glaeda-fleet-cas" "$here/scripts/glaeda-fleet-cas-prune" \
+  rsync -a -e "$rsh" "$here/scripts/glaeda-fleet-cas" "$here/scripts/glaeda-fleet-cas-prune" \
     "$1:.cache/glaeda-fleet-cas/glaeda/scripts/"
-  rsync -a -e 'ssh -o BatchMode=yes' --delete --exclude target "$here/tools/fleet-cas-prototype" "$1:.cache/glaeda-fleet-cas/glaeda/tools/"
+  rsync -a -e "$rsh" --delete --exclude target "$here/tools/fleet-cas-prototype" "$1:.cache/glaeda-fleet-cas/glaeda/tools/"
   if [ -n "$prebuilt_dir" ]; then
     ssh -o BatchMode=yes "$1" 'mkdir -p ~/.cache/glaeda-fleet-cas/prebuilt'
-    rsync -a --delete -e 'ssh -o BatchMode=yes' "$prebuilt_dir/" "$1:.cache/glaeda-fleet-cas/prebuilt/"
+    rsync -a --delete -e "$rsh" "$prebuilt_dir/" "$1:.cache/glaeda-fleet-cas/prebuilt/"
   fi
 }
 run() {  # host, args...

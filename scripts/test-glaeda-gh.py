@@ -4909,6 +4909,20 @@ class BalanceTest(Base):
         self.assertEqual(data["checkState"], "PENDING")
         self.assertIsNone(gg.verdict("pr", data))
 
+    def test_a_head_past_the_default_rest_pages_reads_incomplete_never_green(self) -> None:
+        """manaflow-ai/cmux heads carry 700 to 1400 check runs, past REST_CHECK_PAGES (5) pages of 100. At the default
+        pages, with every check read green, the REST read gives no verdict (incomplete), never green."""
+        self.assertLess(gg.REST_CHECK_PAGES * 100, 700)
+        checks = [workflow_check(f"job-{i}", 5) for i in range(700)]
+        self.gh.prs[("o", "r", 3)] = pr_node(3, checks=checks)
+        self.budgets(rest=(4000, 1800), graphql=(300, 3000))
+        gg.register("pr:o/r#3")
+        self.daemon.tick(NOW)
+        data = gg.read_cache("pr:o/r#3")["data"]
+        self.assertLess(len(data["checks"]), 700)
+        self.assertTrue(data["checksTruncated"])
+        self.assertEqual(data["checkState"], "PENDING")
+        self.assertIsNone(gg.verdict("pr", data))
     def test_a_cancel_whose_newer_run_is_past_the_rest_pages_is_superseded(self) -> None:
         """manaflow-ai/cmux#65652 at 209ff05d (CANCELS_BY_NAME): the concurrency group's cancel sat on the page read and
         the newer green run of its workflow past it, so a truncated REST read failed the head on a cancel. A shown cancel
