@@ -11848,7 +11848,7 @@ class Daemon:
         self.controller_feed_at = self.now
         # The feed read's budget is put back after it, as follow_controller does: left set, it outlived the read, and
         # every later controller ask on this host (the land pass's rollups: land_controller_budget takes the min) found
-        # no room and answered None. hetzner-2, 2026-11-29: 258 of 503 land rows heard a check-completed event and 8
+        # no room and answered None. one upstream host, 2026-11-29: 258 of 503 land rows heard a check-completed event and 8
         # were judged on it (checks_done_event); 27 of 38 merged heads whose last check was a run waited for
         # fp_moved/woke instead, p50 13.7 min after it. Detector: test-glaeda-gh.py
         # test_an_upstream_hosts_feed_read_leaves_the_land_passs_rollup_room.
