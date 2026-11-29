@@ -77,8 +77,12 @@ glaeda-gh: one shared GitHub CI watcher for every agent session on this machine.
                    [--max S] [--json]                             land a PR: the daemon asks land_judge, takes each step it
                                                         names (update-branch, rerun, retarget, review, waits, the
                                                         pinned merge) and tells the requester on a merge or a stop;
-                                                        --sha lands only that head (another stops it: head_moved)
-    glaeda-gh land status [OWNER/REPO#N] [--json]       each entry's state, last step, refusals; the steps per day
+                                                        --sha lands only that head (another stops it: head_moved);
+                                                        it says queued only once its row reads back (here or on the
+                                                        executor), else "NOT queued yet" and exit 9
+    glaeda-gh land status [OWNER/REPO#N] [--json]       each entry's state, last step, refusals; the steps per day;
+                                                        with a PR, exit 1 when it has no row or request: the check a
+                                                        lane runs before it reports "land queued"
     glaeda-gh land cancel OWNER/REPO#N                  stop landing it (a step already started finishes)
 
 Many sessions share one GitHub account and so one REST quota (5000 requests an hour). Each
@@ -776,6 +780,12 @@ EXIT_INCONCLUSIVE = 7
 # on green checks while the PR sat open (its land request had stopped), and its caller read the 0 as merged. A green
 # wait the caller asked for (--until green|done|required) still exits 0 on an open PR.
 EXIT_LAND_ENDED = 8
+# `land` exits EXIT_LAND_UNQUEUED when its request was taken but no queue row for the PR could be read back within
+# LAND_ROW_VERIFY_S (on this host, or on the executor it forwards to): the request may still become a row, but nothing
+# shows one yet, so the caller must not report "land queued". 2026-11-29: cmuxterm-hq#40023 was reported "land queued"
+# by its lane while `land status` there said "nothing queued" (Leo-Ask-Trace ask-ad0c5d2484). The detector is the same
+# read: `glaeda-gh land status OWNER/REPO#N` exits 1 when no row or pending request exists for that PR.
+EXIT_LAND_UNQUEUED = 9
 # A green head is green only once nothing more is coming. teamleaderleo/leo-workspace#3538 (2026-11-05): a `wait pr
 # --sha f40f2a3d` returned success on GitGuardian's pass alone, before the fleet-reconciler (cmuxterm-hq
 # fleet-reconciler-ws-check.yml) got round to posting the `ws-check` status its merges wait on: the head was pushed
@@ -19006,6 +19016,10 @@ LAND_UNRELATED_KEEP = 20  # (head, run) reruns an entry remembers
 LAND_UNEXCUSED_KINDS = (
     ("infra", re.compile(r"^is infra, not a verdict|^: the test process crashed \(signal 15\)")),
     ("setup_refused", re.compile(r"was refused at setup")),
+    # The head's red run tested a merge ref built on an older base than the base pass it was judged against
+    # (base_red_excuse.py's "'NAME' tested a stale base: its run N merged this head into C, behind P"): merge the
+    # base and rerun, not a red of the head's own.
+    ("stale_tested_base", re.compile(r"^tested a stale base: ")),
     # The base's newest verdict, a pass, is older than the PR's merge-base: a stale base read, re-checked later
     # (base_red_excuse.py's "has no BASE verdict at or after this PR's merge-base yet" and ws-check's base_stale).
     ("base_behind", re.compile(r"^has no \S+ verdict at or after this PR's merge-base"
@@ -20026,7 +20040,10 @@ def land_fingerprint(cache: dict | None) -> str:
     data = (cache or {}).get("data") or {}
     if not data:
         return ""
-    checks = sorted((str(c.get("workflow") or ""), str(c.get("name") or ""), str(c.get("status") or ""),
+    # A check's status is read as finished or not: queued -> in progress -> (waiting) is no change in any verdict
+    # (land_judge treats each as "still running"), so it must not wake a judgment; its conclusion still does.
+    checks = sorted((str(c.get("workflow") or ""), str(c.get("name") or ""),
+                     "done" if str(c.get("status") or "").upper() == "COMPLETED" else "pending",
                      str(c.get("conclusion") or "")) for c in data.get("checks") or [])
     doc = [data.get("headRefOid"), data.get("state"), data.get("mergeable") == "CONFLICTING", checks]
     if data.get("checksTruncated"):
@@ -31824,6 +31841,71 @@ def land_print_answer(out: dict, as_json: bool, key: str, where: str) -> None:
         print(LAND_HANDED_OFF, flush=True)
 
 
+# How long `land` reads its row back before it says the PR is queued (land_row_check). The executor's serve answers a
+# --wait 0 forward at once, before its daemon has applied the request, so its answer alone ("requested", no entry) is
+# not a row; a few status reads over this window are (EXIT_LAND_UNQUEUED's comment).
+LAND_ROW_VERIFY_S = 30.0
+LAND_ROW_VERIFY_STEPS = (1.0, 2.0, 4.0, 8.0, 15.0)
+
+
+def land_row_open(doc: Any, key: str, rid: str) -> dict | None:
+    """The open queue row for KEY in a land status DOC (this request's, else any open one: a request for a PR that
+    already has a row updates that row), or None. A merged, stopped or cancelled row is not this request's queue."""
+    rows = [e for e in (doc or {}).get("entries") or [] if isinstance(e, dict) and e.get("key") == key]
+    mine = [e for e in rows if rid and e.get("requestId") == rid]
+    for e in mine + rows:
+        if e.get("state") not in LAND_DONE and e.get("state") != LAND_FORWARDED:
+            return e
+    return None
+
+
+def land_row_check(key: str, rid: str, executor: list[str] | None, budget: float | None = None,
+                   pause: Callable[[float], None] | None = None) -> tuple[dict | None, str]:
+    """Read KEY's queue row back after a land request RID: from EXECUTOR's queue when this host forwards (one
+    `status` op per try, no GitHub call), else this host's entries/. Tries at once, then after each
+    LAND_ROW_VERIFY_STEPS step until BUDGET (LAND_ROW_VERIFY_S) is spent. Answers (row, "") or (None, why not)."""
+    budget = LAND_ROW_VERIFY_S if budget is None else budget
+    pause = pause or time.sleep
+    target = key_name(key)
+    why = "no row yet"
+    waited = 0.0
+    steps = iter(LAND_ROW_VERIFY_STEPS)
+    while True:
+        try:
+            doc = (land_forward(executor, {"op": "status", "target": target}) if executor is not None
+                   else {"entries": [read_json(LandQueue.entries_dir() / file_name(key))]})
+        except WatchError as error:
+            doc, why = None, f"the queue did not answer a status read: {land_reason(str(error), 160)}"
+        row = land_row_open(doc, key, rid) if isinstance(doc, dict) else None
+        if row is not None:
+            return row, ""
+        if isinstance(doc, dict):
+            pending = [r for r in (doc.get("pending") or []) if isinstance(r, dict) and r.get("key") == key]
+            why = (f"its request waits in the queue's requests/ ({len(pending)}), not applied as a row yet"
+                   if pending else "the queue shows no row and no pending request for it")
+        step = next(steps, None)
+        if step is None or waited + step > budget:
+            return None, why
+        pause(step)
+        waited += step
+
+
+def land_unqueued_line(key: str, where: str, why: str) -> str:
+    """The line `land` prints instead of a queued line when land_row_check found no row: plain, with its check."""
+    return (f"glaeda land: NOT queued yet: {key_name(key)} has no row on {where} ({why}). Do not report it as land "
+            f"queued.\nnext: glaeda-gh land status {key_name(key)} (exit 0 once it has a row), else glaeda-gh land "
+            f"{key_name(key)} again")
+
+
+def land_print_unqueued(out: dict, as_json: bool, key: str, where: str, why: str) -> int:
+    """A taken request with no row read back (land_row_check): JSON says rowVerified false; text says NOT queued."""
+    if as_json:
+        print(json.dumps({**out, "rowVerified": False, "rowMissing": why}, sort_keys=True))
+    else:
+        print(land_unqueued_line(key, where, why))
+    return EXIT_LAND_UNQUEUED
+
+
 def land_progress(entry: Any) -> Any:
     """What of a land entry counts as it moving, for `land --wait` (Leash): its state, its wait and every other field
     but the times a re-read rewrites, so a land that is still taking steps keeps its wait alive."""
@@ -31891,18 +31973,26 @@ def cmd_land_forwarded(executor: list[str], target: str, after: list[str], reque
                 else:
                     say_waiting(f"glaeda land: refused on {name}: {out.get('reason')}\nnext: {out.get('next')}")
             else:
+                if out.get("ok") and not isinstance(out.get("entry"), dict) and out.get("state") not in LAND_DONE:
+                    # the executor took it; only a row read back from its queue makes it "queued"
+                    row, missing = land_row_check(key, str(out.get("request") or rid), executor)
+                    if row is None:
+                        return land_print_unqueued(out, as_json, key, name, missing)
+                    out = {**out, "entry": row, "state": row.get("state"), "rowVerified": True}
                 land_print_answer(out, as_json, key, name)
             return land_forward_exit(out, wait)
     out = {"ok": True, "key": key, "state": "requested", "requester": requester, "request": rid, "entry": None,
-           "forwardTo": name, "pending": why}
+           "forwardTo": name, "pending": why, "rowVerified": False}
     if as_json:
         print(json.dumps(out, sort_keys=True))
     else:
+        # staged here, not a row on the executor: never a line that reads as queued (EXIT_LAND_UNQUEUED)
         print(f"{key_name(key)} requested; this host forwards it to {name} ({why})")
+        print(land_unqueued_line(key, name, f"staged on this host, not sent yet: {land_reason(why, 160)}"))
         if not daemon_running():
             say_waiting(f"glaeda-gh: {down_message()} The request stays queued for it.")
             say_waiting("next: glaeda-gh restart")
-    return EXIT_OK
+    return EXIT_LAND_UNQUEUED
 
 
 def land_queued_by() -> str:
@@ -32489,9 +32579,14 @@ def cmd_land(target: str, after: list[str], notify: str | None, wait: float, as_
             break
         time.sleep(0.5 if not picked else 1.0)
     picked = isinstance(entry, dict) and entry.get("requestId") == rid
+    missing = ""
+    if running and not picked:
+        row, missing = land_row_check(key, rid, None)
+        if row is not None:
+            entry, picked, missing = row, True, ""
     state = entry.get("state") if picked else "requested"
     out = {"ok": running, "key": key, "state": state, "requester": requester, "request": rid,
-           "entry": entry if picked else None, "lane": lane}
+           "entry": entry if picked else None, "lane": lane, "rowVerified": bool(picked)}
     if wait > 0 and running and state not in ("merged", "stopped", "cancelled"):
         out.update(leash.fields())
     if no_lane:
@@ -32504,6 +32599,8 @@ def cmd_land(target: str, after: list[str], notify: str | None, wait: float, as_
         out["pinReplaced"] = replaced
     if not running:
         out.update(code="daemon_down", reason=down_message(), next="glaeda-gh restart")
+    if running and not picked:
+        return land_print_unqueued(out, as_json, key, "this host", missing)
     if as_json:
         print(json.dumps(out, sort_keys=True))
     else:
