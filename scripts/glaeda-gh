@@ -3150,6 +3150,21 @@ GITHUB_OPENER = urllib.request.build_opener(NoRedirect, EdgeHTTPSHandler)
 CONTROLLER_CONNECT_DEADLINE = threading.local()
 
 
+def controller_gunzip(body: bytes) -> bytes:
+    """A controller answer's gzip body, decompressed to at most MAX_BODY bytes (ValueError past it or when corrupt):
+    the cap stays on what is parsed, not only on what crossed the wire."""
+    inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        out = inflate.decompress(body, MAX_BODY + 1)
+    except zlib.error as error:
+        raise ValueError(f"controller gzip body: {error}") from None
+    if len(out) > MAX_BODY or inflate.unconsumed_tail:
+        raise ValueError("controller gzip body past MAX_BODY")
+    if not inflate.eof:
+        raise ValueError("controller gzip body truncated")
+    return out
+
+
 class ControllerConnect:
     """A connect deadline of its own; the request's timeout then covers the reads."""
 
@@ -5476,6 +5491,9 @@ class Controller:
     def get(self, path: str, timeout: float | None = None) -> dict:
         """One JSON answer. Raises NoReceiver (404, 503) or WatchError."""
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        # gzip: a 205 KB rollup is 24 KB gzipped; over a 180 ms path its plain transfer alone took 0.9-2.3 s
+        # against CONTROLLER_ROLLUP_TIMEOUT 2.0 s (the controller gzips for any client that asks).
+        headers["Accept-Encoding"] = "gzip"
         request = urllib.request.Request(self.base + path, headers=headers)
         try:
             read = CONTROLLER_READ_TIMEOUT if timeout is None else timeout
@@ -5491,7 +5509,11 @@ class Controller:
             CONTROLLER_CONNECT_DEADLINE.seconds = min(CONTROLLER_CONNECT_TIMEOUT, left)
             try:
                 with hard_deadline(deadline), CONTROLLER_OPENER.open(request, timeout=read) as response:
-                    doc = json.loads(response.read(MAX_BODY))
+                    body = response.read(MAX_BODY)
+                    sent = getattr(response, "headers", None)  # a bare file-like answer has none: plain
+                    if sent is not None and (sent.get("Content-Encoding") or "").strip().lower() == "gzip":
+                        body = controller_gunzip(body)
+                    doc = json.loads(body)
             finally:
                 CONTROLLER_CONNECT_DEADLINE.seconds = None
         except urllib.error.HTTPError as error:
