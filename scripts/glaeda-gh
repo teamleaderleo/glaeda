@@ -30212,9 +30212,10 @@ class LandQueue:
             except Exception as error:  # noqa: BLE001  a cache write never stops the notice
                 log({"event": "land-merge-settle-failed", "key": e["key"], "error": describe(error)})
         to = land_notify_target(e, e.get("requester") or "")
-        waiter = land_row_waiter_for(e["key"], to) if wake and own and to else None
+        waiter = land_row_waiter_for(e["key"], to) if wake and to else None
         if waiter is not None:
-            # LAND_MERGED_WAITER_QUIET's comment: the requester's own `wait pr` on this row wakes it with this merge
+            # LAND_MERGED_WAITER_QUIET's comment: the requester's own `wait pr` on this row wakes it with this merge,
+            # whichever queue or hand made it (LAND_MERGED_WAITER_QUIET_ANY_MERGE)
             log({"event": "land-merged-waiter-quiet", "key": e["key"], "to": to, "waiterPid": waiter.get("pid")})
             wake = False
         if wake and not own and e.get("forwardedTo"):
@@ -38111,7 +38112,13 @@ def land_row_after_request(key: str, sha: str | None, leash: "Leash",
 # whose own waiter is still running, or ended on this merge within LAND_WAITER_GRACE: the waiter's exit carries the
 # merge line. Stops, a judge's escalation, a waiter of another session, or no waiter: unchanged. Detector:
 # test-glaeda-gh-wait-land-row.py test_a_merge_the_requesters_own_waiter_reports_sends_no_second_wake.
-LAND_WAITER_GRACE = 120.0
+#
+# LAND_MERGED_WAITER_QUIET_ANY_MERGE: the quiet first held only for this queue's own merge. A merge read from the
+# cache (a hand merge, another host's queue) still sent its fyi to a requester whose waiter had already ended on it,
+# and the inbox flush woke that session minutes later for a merge it had acted on: one lane host, 2026-11-28 18Z..
+# 11-29 06Z, 62 of 281 merged wakes ran no tool call. The cache read lags the waiter by minutes, so the grace is
+# 15 min. Detector: test-glaeda-gh-wait-land-row.py test_a_cache_read_merge_the_requesters_waiter_reported_is_quiet.
+LAND_WAITER_GRACE = 900.0
 
 # LAND_MERGED_FORWARDED_ONCE: a row forwarded to the controller is merged there, and that queue's own "merged at SHA"
 # notice reaches the requester. The forwarding lane host's follower then read the merge from its cache and sent a

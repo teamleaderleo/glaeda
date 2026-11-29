@@ -1439,6 +1439,7 @@ CMUX_NEXT_DRAIN_HOOK_SHA256 = frozenset({
     "fa6763141e528d3423289ffb922f90f0f81b8815c424fe0de0bcc5ee762be929",
     "2be9ab497006352c007987c46d4ffc1b687a718b898c5ca0d881a96097f7cbde",
     "c915a6f8e2dece67ccc81e19e11c128a35966c4d030ebe29ec29982d2fd3a72d",
+    "1d80d84c048fa67a852c79b43f4f60f653a98f857d8cbc2c8d136a8333631c61",
 })
 CMUX_NEXT_CI_PRESERVED_NAMES = frozenset({
     "SourcePackages", "ModuleCache.noindex", "SDKStatCaches.noindex",
@@ -8112,13 +8113,22 @@ def one_pack_dominates(gitdir: Path) -> bool:
     A pack with a .keep beside it counts for neither side: `repack -a` leaves it, so it can never be merged in.
     fs-agent-lane-22, 2026-11-27: a dead fetch's 1.1 GiB kept pack beside the 1.8 GiB fold pack read as 61%, so
     the cmux mirror was folded 59 times in 24 h (every 15 min, 180-600 CPU-s and up to 2.9 GB resident each on a
-    4-core, 8 GB VM) to free 26 MiB a fold; the pressure pass drove the load to 60-104."""
-    sizes = []
+    4-core, 8 GB VM) to free 26 MiB a fold; the pressure pass drove the load to 60-104.
+    In a partial clone `repack -a` writes two packs, not one: the promisor objects (a .promisor beside the pack) and
+    the rest. So the largest promisor pack and the largest other pack together are the dominant side.
+    fs-agent-lane-1, 2026-11-29: the blobless cmuxterm-hq mirror's fold left a 3.05 GB promisor pack and a 9.99 GB
+    pack; the larger read as 77%, so four small fetch packs refolded it every ~15 min (13 GB rewritten, pack-objects
+    at 1.2 GB PSS each time)."""
+    packdir = gitdir / "objects/pack"
+    largest = {False: 0, True: 0}  # by promisor
+    total = 0
     for stem in mirror_fold_packs(gitdir):
         with contextlib.suppress(OSError):
-            sizes.append((gitdir / "objects/pack" / f"{stem}.pack").stat(follow_symlinks=False).st_size)
-    total = sum(sizes)
-    return total > 0 and max(sizes) > SHARED_MIRROR_DOMINANT_SHARE * total
+            size = (packdir / f"{stem}.pack").stat(follow_symlinks=False).st_size
+            total += size
+            promisor = (packdir / f"{stem}.promisor").exists()
+            largest[promisor] = max(largest[promisor], size)
+    return total > 0 and largest[False] + largest[True] > SHARED_MIRROR_DOMINANT_SHARE * total
 
 
 def compact_wrapper(lock: Path, record: Path | None, argv: list[str]) -> list[str]:
