@@ -17329,7 +17329,7 @@ def disk_holders(log: Path | None = None) -> str:
     """DISK_FULL_HOLDERS: who holds a full disk, for DISK_FULL_NO_LISTEN's reason: the biggest families glaeda-disk's
     newest pressure pass that ran (its RUN_LOG line) found and could not reclaim, with their GiB
     ("; held by: hot-verify-cache 2.8 GiB, ..."), or "" with no such line. A bare DISK_FULL_NO_LISTEN named no owner,
-    so a gui runner held off for hours (cmux21, 2026-11-28 22:41Z to 2026-11-29 02:0xZ) sent each reader to du the
+    so a gui runner held off for hours (a display Mac, 2026-11-28 22:41Z to 2026-11-29 02:0xZ) sent each reader to du the
     disk by hand. The words change only when a pass's findings do, so the gate still logs the hold once per change."""
     try:
         with (log or disk_run_log()).open("rb") as f:
