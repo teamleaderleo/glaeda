@@ -2151,8 +2151,11 @@ def media_tour_stray(fam: Family, path: Path) -> bool:
 
 def item_window(fam: Family, path: Path, idle_hours: float, archived: frozenset[str] = frozenset()) -> float:
     """The idle window for one candidate: none for a build cache on a fleet mini (build_cache_unwindowed), else
-    family_item_window's."""
-    if build_cache_unwindowed(fam, path):
+    family_item_window's. A Cargo target in the live hq worker's cache on a fleet-mini pressure pass
+    (worker_build_output) is a build cache too: before this its family's 1 h window held
+    cmux-tui-target (4-14 GiB, idle 0.1-0.8 h) on cmux19-22 at 7-26 GiB free, under the 50 GiB a lent build needs,
+    while the ci_mini_reclaim pressure pass freed 0 bytes every five minutes (2026-11-29)."""
+    if build_cache_unwindowed(fam, path) or (BUILD_CACHES_UNWINDOWED and worker_build_output(fam, path)):
         return 0.0
     return family_item_window(fam, path, idle_hours, archived)
 
@@ -2897,7 +2900,9 @@ def item_due(fam: "Family", idle_hours: float, window: float) -> tuple[bool, int
     jobs = jobs_since_use(fam, idle_hours)
     if fam.id in BUILD_STATE_FAMILY_IDS:  # stale only by hours untouched: a busy host's job count never shortens it
         return idle_hours >= window, None
-    if window <= 0 and build_cache_unwindowed(fam):
+    if window <= 0 and (build_cache_unwindowed(fam)
+                        or (BUILD_CACHES_UNWINDOWED and PRESSURE_WORKER_BUILD_OUTPUT
+                            and fam.id in WORKER_CACHE_FAMILY_IDS)):
         return True, jobs
     if ACTIVITY_MODE == "pressure" and fam.id in FLEET_FAMILY_IDS:
         # Pressure spends disposable hot state until the free target, even on a quiet host.

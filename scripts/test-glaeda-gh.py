@@ -34827,6 +34827,22 @@ class LandTest(Base):
         self.assertEqual(waits, [60, 120, 240, 480, 960])
         self.assertIn("refused 6 times in a row", self.w.sent()[-1][-1])
 
+    def test_a_train_hold_naming_a_cmux_gh_wait_waits_and_never_stops(self):
+        # cmux-cp-1, 2026-11-29 (ask-8e527a01f9): cmux#66993 judged ok/merge 6 times 06:58Z-07:40Z, each merge held by
+        # gh-shim-train ("next: cmux-gh wait pr ... --until merged"), and stopped merge_refused green and unmerged.
+        self.pr(LA)
+        self.land()
+        self.w.gh_rc["merge"] = 3
+        self.w.gh_err["merge"] = (f"gh-shim-train: not merged, train waiting: o/r#1 at {LA[:12]} is in next-autoland's "
+                                  "train (label ready-to-land) since 2026-11-29T06:58:15Z; it lands it, and a merge of "
+                                  "this head after 2026-11-29T07:38:15Z merges directly; next: cmux-gh wait pr o/r#1 "
+                                  "--until merged --timeout 2460")
+        e = self.run_hour(lambda: ok_answer(LA), seconds=3 * 3600.0)
+        self.assertNotEqual(e.get("state"), "stopped", (e.get("stop") or {}).get("reason"))
+        self.assertFalse([h for h in e["history"] if h["event"] == "step_refused" and h.get("n")])
+        self.assertEqual(e["wait"].get("until"), "merged")
+        self.assertLessEqual(len(self.w.gh_calls("pr", "merge")), 6)  # one per ~41 min wait, not one per backoff
+
     REVIEW_REFUSED = ("land-judge (pass): ok: may merge at " + LA + "\nGitHub refused o/r#1 for its base-branch "
                       "policy (not land-judge): every required check at " + LA[:12] + " has passed, so another rule "
                       "holds it (a required review, a ruleset's other rule, a stale branch): see the PR's merge box")

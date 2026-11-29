@@ -17785,6 +17785,34 @@ class PressureHeldBytesTest(unittest.TestCase):
             self.assertEqual([r["outcome"] for r in rec], ["reclaimed"])
             self.assertIn(gd.WORKER_BUILD_OUTPUT_REASON, rec[0]["reasons"])
 
+    def test_the_workers_cargo_target_has_no_age_window_on_a_fleet_mini_under_pressure(self) -> None:
+        # cmux19-22 (2026-11-29) sat at 7-26 GiB free, under the 50 GiB a lent build needs, while cmux-tui-target
+        # (4-14 GiB, idle 0.1-0.8 h) read "recent: inside its 1h window" and every pressure pass freed 0 bytes
+        cache = self.root / "cache"
+        target = self.cargo_target(cache / "cmux-tui-target", hours=0.2)
+        (cache / "other").mkdir()  # not build output: its family's window still holds it
+        self.age(cache / "other", 0.2)
+        hq = gd.hq_cache_family(cache)
+        artifacts = gd.Family("fleet-artifacts", cache, True, "rebuild", depth=1, files=True,
+                              reference_root=self.root, platform="macos")
+        with mock.patch.object(gd, "owner_retired", return_value=False), \
+                mock.patch.object(gd, "family_git_state", return_value="unchecked"), \
+                mock.patch.object(gd, "PRESSURE_WORKER_BUILD_OUTPUT", True):
+            held = self.verdicts([hq, artifacts])
+            self.assertEqual(held[("fleet-artifacts", "cmux-tui-target")].verdict, "recent",
+                             "off a fleet mini its window still holds it")
+            with mock.patch.object(gd, "BUILD_CACHES_UNWINDOWED", True):
+                on = self.verdicts([hq, artifacts])
+                for fid in (hq.id, "fleet-artifacts"):
+                    item = on[(fid, "cmux-tui-target")]
+                    self.assertEqual(item.verdict, "reclaimable", (fid, item.reasons))
+                    self.assertIn(gd.WORKER_BUILD_OUTPUT_REASON, item.reasons)
+                self.assertNotEqual(on[("fleet-artifacts", "other")].verdict, "reclaimable")
+                with mock.patch.object(gd, "process_evidence",
+                                       return_value=([], f"cargo build --target-dir {target}\n")):
+                    self.assertEqual(self.verdicts([hq])[(hq.id, "cmux-tui-target")].verdict, "in-use",
+                                     "a live build still keeps it")
+
     def test_the_workers_per_source_targets_dir_is_build_output_under_pressure(self) -> None:
         # the hq worker's layout: cache/cmux-tui-target/src-<hash> is the CARGO_TARGET_DIR, with .rustc_info.json and
         # no CACHEDIR.TAG; cmux21 and cmux17 (2026-11-27) read 0.0G reclaimable under their disk floor with 8.5 GiB there
