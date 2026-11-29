@@ -14,6 +14,7 @@ import re
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -4370,7 +4371,56 @@ class UpgradeTests(unittest.TestCase):
                 mock.patch.object(mf, "close_drains") as close:
             self.upgrade(self.fleet(), "--yes", "--wait")
         self.assertEqual(len(seen), 1)
-        close.assert_called_once_with(seen[0])
+        # build-mini-1 was free (gate returned no held host): its entry ended with its batch, nothing is left over.
+        self.assertEqual(seen[0], {})
+        self.assertEqual([c.args[0] for c in close.call_args_list], [{"build-mini-1": "drain"}, {}])
+
+    def test_upgrade_wait_upgrades_each_host_when_it_is_free_and_reports_the_held_one(self) -> None:
+        # 2026-11-29: `upgrade cmux12s cmux13s --wait` waited 60 min for both to be free at once and installed nothing.
+        after = {"build-mini-1": on_candidate(generation=NEW_GEN),
+                 "build-mini-2": on_candidate(generation=NEW_GEN, node_id="cmux-mac-002")}
+        busy = mf.BUSY_HOST_LOCK + "x)"
+        proc = mock.Mock()
+        real_sleep = time.sleep
+        with mock.patch.object(mf, "host_check", side_effect=lambda m, h: None if h == "build-mini-1" else busy),                 mock.patch.object(mf, "start_drain", return_value=proc),                 mock.patch.object(mf, "HOLD_WAIT_SECONDS", 0.05),                 mock.patch.object(mf.time, "sleep", side_effect=lambda s: real_sleep(0.01)):
+            code, out, calls, export = self.upgrade(self.fleet(), "--yes", "--wait", after=after,
+                                                     held={"build-mini-2": busy})
+        self.assertEqual(code, 1, out)  # the held host fails the run, individually
+        self.assertEqual([c[0] for c in calls_to(calls, ENROLL)], ["build-mini-1"])  # the free one was upgraded
+        self.assertIn("build-mini-2: held: " + busy + ", skipped (waited the limit)", out)
+        self.assertRegex(out, r"build-mini-2 .*held: ")
+        proc.stdin.close.assert_called_once_with()  # its waiter entry ended with the waiting
+
+    def test_upgrade_wait_goes_on_to_a_host_that_frees_later(self) -> None:
+        after = {"build-mini-1": on_candidate(generation=NEW_GEN),
+                 "build-mini-2": on_candidate(generation=NEW_GEN, node_id="cmux-mac-002")}
+        answers = iter(["held by another build (fleet host lock x)", None])
+        class Held:
+            def get(self, host):
+                return None if host == "build-mini-1" else next(answers)
+        procs = []
+        def drain(manifest, host):
+            procs.append(mock.Mock())
+            return procs[-1]
+        with mock.patch.object(mf, "start_drain", side_effect=drain), mock.patch.object(mf.time, "sleep"):
+            code, out, calls, export = self.upgrade(self.fleet(), "--yes", "--wait", after=after, held=Held())
+        self.assertEqual(code, 0, out)
+        self.assertEqual([c[0] for c in calls_to(calls, ENROLL)], ["build-mini-1", "build-mini-2"])
+        self.assertEqual(len(procs), 1)
+        procs[0].stdin.close.assert_called_once_with()
+
+    def test_upgrade_wait_ends_waiter_entries_on_sigterm(self) -> None:
+        proc = mock.Mock()
+        def gate(manifest, targets, wait, drains=None, **_):
+            drains["build-mini-2"] = proc
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+            return {}
+        before = signal.getsignal(signal.SIGTERM)
+        with mock.patch.object(mf, "gate_hosts", side_effect=gate), self.assertRaises(KeyboardInterrupt):
+            self.upgrade(self.fleet(), "--yes", "--wait")
+        proc.stdin.close.assert_called_once_with()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
 
     def test_upgrade_relinks_a_current_node_missing_the_class_link(self) -> None:
         # A prior local acceptance can leave the enrollment eligible while the class receipt

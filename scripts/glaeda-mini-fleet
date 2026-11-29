@@ -3600,15 +3600,23 @@ def close_drains(drains: dict[str, Any]) -> None:
     drains.clear()
 
 
+def close_drain(drains: dict[str, Any], names: list[str]) -> None:
+    """Remove the waiter entries of just these hosts (their waiting is over)."""
+    close_drains({h: drains.pop(h) for h in names if h in drains})
+
+
 def gate_hosts(manifest: dict[str, Any], names: list[str], wait: bool = False,
                poll: float = HOLD_POLL_SECONDS, limit: float = HOLD_WAIT_SECONDS,
-               drains: dict[str, Any] | None = None) -> dict[str, str]:
+               drains: dict[str, Any] | None = None, stop_when_free: bool = False) -> dict[str, str]:
     """The hosts a changing command must skip, and why: held by the fleet host lock or a reservation.
 
     With wait, poll the held ones until they are free or `limit` seconds pass, then skip what is still held.
     With drains too (a dict the caller owns and ends with close_drains), a host the fleet host lock alone holds also
     gets a host.lock.waiters entry, as the ios_runtime repair has, so no new job starts there and the lock frees
-    between jobs instead of never on a host that never goes idle."""
+    between jobs instead of never on a host that never goes idle.
+
+    With stop_when_free, wait only until at least one host is free, then return the rest as held (not yet final, so
+    not reported as skipped): the caller works on the free ones and gates the rest again with the time left."""
     def check(names: list[str]) -> dict[str, str]:
         if not names:
             return {}
@@ -3616,18 +3624,24 @@ def gate_hosts(manifest: dict[str, Any], names: list[str], wait: bool = False,
             found = dict(zip(names, pool.map(lambda h: host_check(manifest, h), names)))
         return {h: why for h, why in found.items() if why}
 
-    held = check(names)
-    deadline = time.monotonic() + limit
-    while wait and held and time.monotonic() < deadline:
-        say("waiting: " + "; ".join(f"{h} held: {why}" for h, why in sorted(held.items())))
+    def drain(held: dict[str, str]) -> None:
         for h, why in sorted(held.items()):
             if drains is not None and h not in drains and why.startswith(BUSY_HOST_LOCK):
                 proc = start_drain(manifest, h)
                 if proc:
                     drains[h] = proc
-                    say(f"{h}: holding new jobs off (host.lock.waiters entry) until the run ends")
+                    say(f"{h}: holding new jobs off (host.lock.waiters entry) until its upgrade ends")
+
+    held = check(names)
+    deadline = time.monotonic() + limit
+    while wait and held and time.monotonic() < deadline and not (stop_when_free and len(held) < len(names)):
+        say("waiting: " + "; ".join(f"{h} held: {why}" for h, why in sorted(held.items())))
+        drain(held)
         time.sleep(poll)
         held = check(sorted(held))
+    if stop_when_free and wait and held and len(held) < len(names):
+        drain(held)  # the free ones are worked on now; the held ones must not start new jobs meanwhile
+        return held
     for name, why in sorted(held.items()):
         say(f"{name}: held: {why}, skipped" + (" (waited the limit)" if wait else " (--wait waits for it)"))
     return held
@@ -5519,11 +5533,20 @@ def cmd_upgrade(manifest: dict[str, Any], manifest_path: Path, wanted: list[str]
     Xcode 27.2 class receipts) polled cmux13s-mac-mini, cmuxs-mac-mini-3, cmux19 and cmux-austin-mini-1 for 30+
     min while their runners kept starting jobs, each holding the host lock shared."""
     drains: dict[str, Any] = {}
+
+    def interrupt(signum: int, _frame: Any) -> None:  # SIGTERM or SIGHUP ends the waiting like Ctrl-C: waiter entries go
+        raise KeyboardInterrupt(signal.Signals(signum).name)
+
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
         return upgrade_run(manifest, manifest_path, wanted, run, repo, sha256, seeds, yes, share_from, log_dir,
                            heartbeat, wait, drains)
     finally:
         close_drains(drains)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def upgrade_run(manifest: dict[str, Any], manifest_path: Path, wanted: list[str] | None, run: str, repo: str,
@@ -5554,12 +5577,40 @@ def upgrade_run(manifest: dict[str, Any], manifest_path: Path, wanted: list[str]
         f"{candidate.get('sha256') or 'read from the run receipt at download (--yes)'}, expires {candidate.get('expires', '?')}")
 
     rows = {h: new_row(manifest, h, f"skipped: {why}") for h, why in skipped.items()}
-    held = gate_hosts(manifest, targets, wait and yes, drains=drains)
-    for name, why in held.items():
-        if name in chosen.values():
-            raise Failure(f"--seed-per-class {name} is held ({why}); pick another or pass --wait")
-        rows[name] = new_row(manifest, name, f"held: {why}, skipped", step="gate")
-    targets = [h for h in targets if h not in held]
+    # Each host proceeds as soon as it is free (2026-11-29: upgrade cmux12s cmux13s --wait ran 60 min and installed
+    # nothing, because cmux12s was free midway but cmux13s was reserved until the end: every host waited for all).
+    # A batch is the hosts free now; the rest are gated again with the time left, each one's waiter entry removed
+    # when its waiting ends.
+    pending = list(targets)
+    waiting = wait and yes
+    deadline = time.monotonic() + HOLD_WAIT_SECONDS
+    while pending:
+        held = gate_hosts(manifest, pending, waiting, limit=max(0.0, deadline - time.monotonic()), drains=drains,
+                          stop_when_free=True)
+        free = [h for h in pending if h not in held]
+        final = not (waiting and held and free)
+        for name, why in held.items():
+            if not waiting and name in chosen.values():
+                raise Failure(f"--seed-per-class {name} is held ({why}); pick another or pass --wait")
+            rows[name] = new_row(manifest, name, f"held: {why}, skipped", step="gate")
+        if free:
+            try:
+                dry = upgrade_batch(manifest, manifest_path, free, {k: v for k, v in chosen.items() if v in free},
+                                    rows, candidate, source12, yes, share_from, directory, heartbeat)
+            finally:
+                close_drain(drains, free)
+            if dry:
+                return 0
+        pending = [] if final else sorted(held)
+    print()
+    print(render_rows(rows))
+    return 0 if all(r["result"].startswith(("ok", "eligible", "skipped")) for r in rows.values()) else 1
+
+
+def upgrade_batch(manifest: dict[str, Any], manifest_path: Path, targets: list[str], chosen: dict[str, str],
+                  rows: dict[str, dict[str, Any]], candidate: dict[str, Any], source12: str, yes: bool,
+                  share_from: str | None, directory: Path | None, heartbeat: float) -> bool:
+    """upgrade_run's work on the hosts that are free now; fills their rows. True for a dry run (nothing changed)."""
     results = {r["host"]: r for r in preflight(manifest, observe(manifest, targets, preflight=True), targets)} \
         if targets else {}
     ready: list[str] = []  # enrolled, reachable, ready hosts that need the new candidate or already run it
@@ -5658,7 +5709,7 @@ def upgrade_run(manifest: dict[str, Any], manifest_path: Path, wanted: list[str]
                 print(f"class {klass}: already accepted for {source12}; hosts adopt its receipt")
         print(render_rows(rows))
         print("dry run; pass --yes to upgrade")
-        return 0
+        return True
 
     assert directory is not None
     for name in ready:
@@ -5726,9 +5777,7 @@ def upgrade_run(manifest: dict[str, Any], manifest_path: Path, wanted: list[str]
         name = result["host"]
         if new and short_generation(new) != rows[name]["generation"]:
             rows[name]["generation"] = f"{rows[name]['generation'] or '-'}->{short_generation(new)}"
-    print()
-    print(render_rows(rows))
-    return 0 if all(r["result"].startswith(("ok", "eligible", "skipped")) for r in rows.values()) else 1
+    return False
 
 
 # ---------------------------------------------------------------- cli
