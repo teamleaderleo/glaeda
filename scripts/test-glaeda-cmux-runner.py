@@ -3150,6 +3150,12 @@ class HookTest(unittest.TestCase):
         self.assertEqual(hook.job_class("release-compile-fast", "manaflow-ai/cmux", workflow="cmux-next.yml")[0], "light")
         self.assertEqual(hook.job_class("tooling-tests", "manaflow-ai/cmux", workflow="cmux-next-guards.yml"),
                          ("light", False))
+        # the kit's owned-Mac pool submit only waits on the Linux pool's verdict (run 46194270445 waited 60 min as
+        # a compile); its simulator-step sibling kit-tests keeps its class
+        self.assertEqual(hook.job_class("kit-sim-pool-mac", "manaflow-ai/cmux", workflow="cmux-next-ios-kit.yml"),
+                         ("light", False))
+        self.assertEqual(hook.job_class("kit-tests", "manaflow-ai/cmux", workflow="cmux-next-ios-kit.yml")[0],
+                         "simulator-step")
 
     def test_capacity_admits_by_weight_and_refuses_fast_when_full(self) -> None:
         self.fleet()
@@ -11096,6 +11102,7 @@ class MemoryCapTest(unittest.TestCase):
             "name": "cmux17-glaeda-2", "labels": ["glaeda-mini", self.LABEL]}}))
         self.mem = [2048]  # MiB reclaimable
         self.pressure = [1]
+        self.swap: list[tuple[int, int] | None] = [None]  # (used, total) bytes; None: unreadable
         self.jobs: list[dict] = []
         self.feed = True
         for name, value in (("GATE_CPU_EVERY_S", 0.0), ("GATE_SETTINGS_EVERY_S", 0.0),
@@ -11104,6 +11111,7 @@ class MemoryCapTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         for name, fake in (("reclaimable_mib", lambda: self.mem[0]), ("memory_pressure_level", lambda: self.pressure[0]),
+                           ("swap_usage", lambda: self.swap[0]),
                            ("gate_host", lambda: "cmux17"), ("load_cap_fetch", self.fetch),
                            ("gate_settings_doc", lambda *a: (None, "")), ("gate_log", lambda line: None)):
             patcher = mock.patch.object(hook, name, side_effect=fake)
@@ -11194,6 +11202,61 @@ class MemoryCapTest(unittest.TestCase):
         self.assertIn("pressure level 2", hook.memory_short(cap, False, 9000, 2) or "", "pressure says it too")
         self.assertIsNone(hook.memory_short(cap, False, None, None), "unreadable holds nothing")
         self.assertIsNone(hook.memory_short(None, False, 0, 4), "off holds nothing")
+
+    def test_swap_used_holds_with_hysteresis_and_only_defers(self) -> None:
+        gib = 1 << 30
+        cap = hook.MemoryCap(2560, 5120, 600.0)
+        self.assertEqual((cap.swap_pct, cap.swap_resume_pct), (50.0, 35.0))
+        # 2026-11-21 a 48 GiB mini: 20.5 of 23.5 GB used with plenty "reclaimable" and pressure 1
+        busy = (int(20.5 * gib), int(23.5 * gib))
+        self.assertIn("swap 20.5 of 23.5 GiB", hook.memory_short(cap, False, 9000, 1, busy) or "")
+        self.assertIn("swap 16.0 of 16.4 GiB", hook.memory_short(cap, False, 9000, 1, (16 * gib, int(16.4 * gib))) or "")
+        self.assertIsNone(hook.memory_short(cap, False, 9000, 1, (11 * gib, 24 * gib)), "46% is under the 50% mark")
+        self.assertIn("swap", hook.memory_short(cap, False, 9000, 1, (12 * gib, 24 * gib)) or "", "50% holds")
+        self.assertIn("swap", hook.memory_short(cap, True, 9000, 1, (10 * gib, 24 * gib)) or "", "held: 42% is over 35%")
+        self.assertIsNone(hook.memory_short(cap, True, 9000, 1, (8 * gib, 24 * gib)), "33% is under the resume mark")
+        self.assertIsNone(hook.memory_short(cap, False, 9000, 1, (int(1.5 * gib), 2 * gib)), "under the 2 GiB floor")
+        for swap in (None, (0, 0), (5 * gib, 0)):
+            self.assertIsNone(hook.memory_short(cap, False, 9000, 1, swap), f"unreadable or empty swap holds nothing: {swap}")
+        self.assertIsNone(hook.memory_short(cap._replace(swap_pct=0), False, 9000, 1, busy), "0 turns it off")
+        # settings
+        self.assertEqual(hook._memory_cap({"swapUsedPct": 60, "resumeSwapUsedPct": 40, "swapMinGiB": 4}, 51200),
+                         hook.MemoryCap(2560, 5120, 600.0, 60.0, 40.0, 4096))
+        self.assertEqual(hook._memory_cap({"swapUsedPct": 30}, 51200).swap_resume_pct, 30.0, "resume capped at the mark")
+        self.assertIs(hook._memory_cap({"swapUsedPct": 30, "resumeSwapUsedPct": 40}, 51200), False)
+        self.assertIs(hook._memory_cap({"swapUsedPct": 101}, 51200), False)
+        self.assertIs(hook._memory_cap({"swapUsedPct": "x"}, 51200), False)
+        with mock.patch.dict(os.environ, {hook.SWAP_HOLD_ENV: "off"}):
+            self.assertEqual(hook.gate_memory_cap(None, "x", 0.0, raw="", ram_mib=51200).swap_pct, 0.0)
+        with mock.patch.dict(os.environ, {hook.SWAP_HOLD_ENV: "70"}):
+            self.assertEqual(hook.gate_memory_cap(None, "x", 0.0, raw="", ram_mib=51200).swap_pct, 70.0)
+        declared = json.loads((ROOT / "config" / "runner-gate.json").read_text())
+        self.assertEqual(hook.gate_memory_cap(declared, "cmux17", 0.0, raw="", ram_mib=51200).swap_pct, 50.0)
+        # at the gate: holds under swap pressure, resumes below the mark, and never strands a job
+        self.mem[0] = 20000
+        self.jobs = [self.job("in_progress", "cmux20-glaeda-1")]
+        self.assertIsNone(self.poll())
+        self.swap[0] = busy
+        why = self.poll()
+        self.assertTrue(why and why.startswith(hook.MEMORY_CAPPED) and "swap 20.5 of 23.5" in why, why)
+        self.swap[0] = (10 * gib, 24 * gib)
+        self.assertIsNotNone(self.poll(), "held: 42% is still over the resume mark")
+        self.jobs.append(self.job("queued", ago=600 + 5))
+        self.assertIsNone(self.poll(), "a job waited maxWaitMin: it runs here, slower")
+        self.jobs.pop()
+        self.jobs.append(self.job("queued", ago=1, workflow="nightly-next"))
+        self.assertIsNone(self.poll(), "an urgent job listens at once")
+        self.jobs.pop()
+        self.swap[0] = (8 * gib, 24 * gib)
+        self.assertIsNone(self.poll(), "below the resume mark it listens again")
+        self.swap[0] = busy
+        self.assertIsNotNone(self.poll())
+        for scope in (hook.RunnerScope(gateway=True), hook.RunnerScope(nightly=True), hook.RunnerScope(fresh=True),
+                      hook.RunnerScope(dedicated=True)):
+            with mock.patch.object(hook, "runner_scope", return_value=scope):
+                self.assertIsNone(self.gate.memory_capped(), f"exempt like the memory cap: {scope}")
+        with mock.patch.dict(os.environ, {hook.SWAP_HOLD_ENV: "off"}):
+            self.assertIsNone(self.poll(), "the swap hold's own off switch")
 
     def test_holds_while_another_host_keeps_up_and_never_strands(self) -> None:
         self.jobs = [self.job("in_progress", "cmux20-glaeda-1")]
@@ -17110,6 +17173,69 @@ class GateTest(unittest.TestCase):
         self.assertEqual(hook.listener_request_at(self.runner), ("next", None))
         self.diag(MID_ACQUIRE_DIAG + ACQUIRE_FAILED)
         self.assertEqual(hook.listener_request_at(self.runner), (None, None))
+
+    # ACK_BEFORE_DONE, cmux27 glaeda-1 2026-11-28 22:05:56Z (cmux job 141133057128 "not acquired"): GitHub handed
+    # the next request as the last job completed, so its acknowledge precedes the last job's "Worker finished" line
+    ACK_BEFORE_DONE_DIAG = (
+        "[2026-11-28 22:01:10Z INFO JobDispatcher] Job request 0 for plan p job "
+        "b2476520-1111-5222-8333-944455556666 received.\n"
+        "[2026-11-28 22:05:56Z INFO BrokerMessageListener] Acknowledging runner request "
+        "'3e3531b2-814a-585d-848d-eddb59ef8e44'.\n"
+        "[2026-11-28 22:05:56Z INFO ProcessInvokerWrapper] Finished process 4011 with exit code 100\n"
+        "[2026-11-28 22:05:56Z INFO JobDispatcher] Worker finished for job b2476520-1111-5222-8333-944455556666. "
+        "Code: 100\n"
+        "[2026-11-28 22:05:56Z INFO JobDispatcher] finish job request for job b2476520-1111-5222-8333-944455556666 "
+        "with result: Succeeded\n")
+
+    def test_a_request_acknowledged_before_the_last_jobs_end_is_still_taken(self) -> None:
+        self.diag(self.ACK_BEFORE_DONE_DIAG)
+        self.assertEqual(hook.listener_request(self.runner), "3e3531b2-814a-585d-848d-eddb59ef8e44",
+                         "the last job's end does not close the next request")
+        self.assertFalse(hook.listener_job_ended(self.runner, "3e3531b2-814a-585d-848d-eddb59ef8e44"))
+        self.assertTrue(hook.listener_job_ended(self.runner, "b2476520-1111-5222-8333-944455556666"))
+        self.diag(self.ACK_BEFORE_DONE_DIAG + "[x INFO JobDispatcher] Worker finished for job "
+                  "3e3531b2-814a-585d-848d-eddb59ef8e44. Code: 0\n")
+        self.assertIsNone(hook.listener_request(self.runner), "a done line naming the request still closes it")
+
+    def test_a_job_end_stop_keeps_a_listener_handed_the_next_job(self) -> None:
+        self.diag(self.ACK_BEFORE_DONE_DIAG)
+        gate = self.started_gate()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(gate.stop("only 6 of 15 capacity units on this mini are free",
+                                       "b2476520-1111-5222-8333-944455556666"))
+        self.assert_listening()
+        self.assertIsNone(gate.stop_deadline)
+
+    def test_a_job_end_stop_waits_for_the_jobs_end_line_then_stops(self) -> None:
+        old = "b2476520-1111-5222-8333-944455556666"
+        self.diag(f"[2026-11-28 22:01:10Z INFO JobDispatcher] Job request 0 for plan p job {old} received.\n")
+        gate = self.started_gate()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(gate.stop("full", old), "JOB_END_SETTLE: its end is not in the trace yet")
+            self.assert_listening()
+            gate.settle_since = time.monotonic() - hook.GATE_JOB_END_SETTLE_S - 1
+            self.assertTrue(gate.stop("full", old), "past the bound it is stopped as before")
+        self.assertIsNotNone(gate.child.wait(timeout=10))
+        gate = self.started_gate()
+        self.diag(f"[x INFO JobDispatcher] Job request 0 for plan p job {old} received.\n"
+                  f"[x INFO JobDispatcher] Worker finished for job {old}. Code: 0\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(gate.stop("full", old), "an ended job with nothing acknowledged after it stops at once")
+        self.assertIsNotNone(gate.child.wait(timeout=10))
+
+    def test_a_stop_that_loses_an_acknowledge_is_named_once(self) -> None:
+        log = self.diag("")
+        gate = self.started_gate()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(gate.stop("full"))
+            self.assertIsNotNone(gate.child.wait(timeout=10))
+            log.write_text("[x INFO BrokerMessageListener] Acknowledging runner request 'f90e347f-aaaa'.\n"
+                           "[x WARN BrokerMessageListener] Best-effort acknowledge failed for request 'f90e347f-aaaa'\n")
+            for _ in range(3):
+                gate.step()
+        self.assertEqual(out.getvalue().count("LOST_ACK: the stop"), 1, out.getvalue())
+        self.assertIn("cancelled job request f90e347f-aaaa", out.getvalue())
 
     def test_listener_restarts_keep_the_last_ones(self) -> None:
         with mock.patch.object(hook, "GATE_RESTARTS_KEEP", 3):
