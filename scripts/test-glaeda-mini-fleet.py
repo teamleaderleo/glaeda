@@ -5381,6 +5381,56 @@ class StartDrainTest(unittest.TestCase):
         self.assertIn("KEEP_STDIN=1", command)
         self.assertIn("host_drain", command)
 
+    def drain_with(self, script: str) -> tuple:
+        real = subprocess.Popen
+
+        def popen(argv, **kwargs):
+            return real(["sh", "-c", script], **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.object(mf.subprocess, "Popen", side_effect=popen), \
+                mock.patch.object(mf, "DRAIN_CONFIRM_SECONDS", 5), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(out):
+            proc = mf.start_drain({"hosts": {"h": {"ssh_user": "cmux"}}}, "h")
+        return proc, out.getvalue()
+
+    def test_a_drain_ssh_that_dies_at_once_is_not_counted(self) -> None:
+        # 2026-11-29: ssh's ControlPath bind failed on a read-only ~/.ssh, the drain died at once, and
+        # repair --wait said "holding new jobs off" for 68 minutes while both hosts kept admitting jobs.
+        proc, out = self.drain_with("exit 255")
+        self.assertIsNone(proc)
+        self.assertIn("h: could not hold new jobs off (drain ssh exit 255); retrying", out)
+
+    def test_a_confirmed_drain_is_kept_until_closed(self) -> None:
+        proc, out = self.drain_with("echo 'glaeda-mini-fleet: draining'; cat >/dev/null")
+        try:
+            self.assertIsNotNone(proc)
+            self.assertIsNone(proc.poll())
+            self.assertNotIn("could not", out)
+        finally:
+            mf.close_drains({"h": proc})
+        self.assertEqual(proc.returncode, 0)
+
+    def test_a_host_without_waiters_is_not_a_failure(self) -> None:
+        proc, out = self.drain_with("echo 'glaeda-mini-fleet: no host.lock.waiters here, nothing to drain'")
+        self.assertIsNone(proc)
+        self.assertNotIn("could not", out)
+
+    def test_gate_hosts_respawns_a_drain_whose_ssh_ended(self) -> None:
+        dead, live = mock.Mock(), mock.Mock()
+        dead.poll.return_value = 255
+        live.poll.return_value = None
+        drains = {"a": dead}
+        answers = iter([mf.BUSY_HOST_LOCK + "x)", mf.BUSY_HOST_LOCK + "x)", None])
+        out = io.StringIO()
+        with mock.patch.object(mf, "host_check", side_effect=lambda m, h: next(answers)), \
+                mock.patch.object(mf, "start_drain", return_value=live) as start, \
+                mock.patch.object(mf.time, "sleep"), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            self.assertEqual(mf.gate_hosts({}, ["a"], wait=True, poll=0, drains=drains), {})
+        start.assert_called_once_with({}, "a")
+        self.assertIs(drains["a"], live)
+        self.assertIn("a: the drain ssh ended (exit 255); holding new jobs off again", out.getvalue())
+
 
 class LanFallbackTests(unittest.TestCase):
     """An untagged tailnet node drops port 22; its manifest lan_ip is the way in (cmux25-34, 2026-11-27)."""
