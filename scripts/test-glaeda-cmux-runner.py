@@ -22794,6 +22794,17 @@ class RoleDaemonTest(unittest.TestCase):
         agent = plistlib.loads(Path(self.by_kind(receipt)["agent"]["path"]).read_bytes())
         self.assertIn("StandardOutPath", agent, "a LaunchAgent still logs through launchd")
 
+    def test_a_runner_launchagent_lifts_the_stock_256_open_files_and_its_daemon_plist_stays_the_root_steps(self) -> None:
+        # cmux24, 2026-11-29: launchd's stock 256 left "Too many open files" across a shutdown's diagnosis
+        receipt = self.run_instance(2, "--apply", expect=1)
+        agent = plistlib.loads(Path(self.by_kind(receipt)["agent"]["path"]).read_bytes())
+        self.assertEqual(agent["SoftResourceLimits"], {"NumberOfFiles": cr.RUNNER_NOFILE})
+        self.assertNotIn("HardResourceLimits", agent)  # launchd's (unlimited): never above kern.maxfilesperproc
+        daemon = plistlib.loads(Path(self.by_kind(receipt)["root-step"]["path"]).read_bytes())
+        self.assertNotIn("SoftResourceLimits", daemon)  # glaeda-runner-daemon-root accepts no other key
+        root, _ = daemon_root_module()
+        self.assertTrue(set(daemon) <= root.REQUIRED | root.OPTIONAL, sorted(daemon))
+
 
 class PoolNodeViewTest(unittest.TestCase):
     """NODE_VIEW and SHARED_FLEET (POOL_USER, cmuxterm-hq#18007) in the hook."""
