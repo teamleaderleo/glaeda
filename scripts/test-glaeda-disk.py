@@ -2822,6 +2822,24 @@ class GlaedaDiskTest(unittest.TestCase):
         self.assertLess(gd.value(item(next_build), fam), gd.value(item(slot), runner_build))
         self.assertLess(gd.value(item(next_build), fam), gd.value(item(slot), spm))
 
+    def test_the_third_seed_root_is_its_own_family_only_where_marked(self) -> None:
+        """2026-11-29: ultra2 refused 118 fast-tier jobs in 7 d with both seed roots held, so cmux takes a third,
+        /Users/runner/_work/cmux-3, where provisioning marked it. Its builds are their own family, under the bound."""
+        first, second, third = (self.root / "runner/_work" / n for n in ("cmux", "cmux-2", "cmux-3"))
+        for seed in (first, second, third):
+            make(seed / "cmux/Packages/macOS/CmuxNext/.build", mib=4, age_hours=50)
+            (seed / gd.SEED_ROOT_MARKER).touch()
+        ci = self.root / "ci"
+        make(ci / "seeds/p-a", age_hours=1)
+        with mock.patch.object(gd, "CMUX_SEED_ROOT", first), mock.patch.object(gd, "CMUX_SECOND_SEED_ROOT", second), \
+                mock.patch.object(gd, "CMUX_THIRD_SEED_ROOT", third):
+            fams = [f for f in gd.fleet_families(ci) if f.id in gd.SEED_ROOT_FAMILIES]
+            self.assertEqual([f.id for f in fams], list(gd.SEED_ROOT_FAMILIES))
+            self.assertEqual(fams[-1].root, third / "cmux/Packages")
+            (third / gd.SEED_ROOT_MARKER).unlink()
+            self.assertNotIn(gd.THIRD_SEED_ROOT_FAMILY, [f.id for f in gd.fleet_families(ci)])
+        self.assertEqual(len(set(gd.SEED_ROOT_FAMILIES)), 3)
+
     def test_the_second_seed_root_is_its_own_family_under_its_own_lock(self) -> None:
         """2026-11-23: 7 of 15 cold 60-min fast-tier timeouts in 6 h had the one seed root held, so cmux's
         owned_spm_scratch.py takes a second root, /Users/runner/_work/cmux-2, seeded at its own path. Its builds are
