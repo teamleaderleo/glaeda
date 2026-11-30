@@ -20,7 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 NAMES = {"glaeda-disk": "cmux-disk", "glaeda-procs": "cmux-procs", "glaeda-disk-registry": "cmux-disk-registry",
          "glaeda-idle-repair": "cmux-idle-repair", "glaeda-mini-health": "cmux-mini-health",
-         "glaeda-local-guard": "cmux-local-guard"}
+         "glaeda-local-guard": "cmux-local-guard", "glaeda-update": "cmux-update",
+         "glaeda-git-mirror": "cmux-git-mirror", "glaeda-fleet-cas-prune": "cmux-fleet-cas-prune",
+         "glaeda-route": "cmux-route", "glaeda-mini-setup": "cmux-mini-setup"}
 
 
 class CmuxNamesTest(unittest.TestCase):
