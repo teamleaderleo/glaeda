@@ -388,6 +388,17 @@ enroll = _load("glaeda_mini_enroll", SCRIPT_DIR / "glaeda-mini-enroll")
 # ---------------------------------------------------------------- manifest
 
 
+def valid_candidate_pin(pin: Any) -> bool:
+    """Whether pin has the shape of the manifest's `candidate`, which hardware.<class>.candidate repeats."""
+    return bool(
+        isinstance(pin, dict) and {"source", "sha256", "run", "artifact", "repo"} <= set(pin)
+        and set(pin) <= {"source", "sha256", "run", "artifact", "repo", "expires", "note"}
+        and re.fullmatch(r"[0-9a-f]{40}", str(pin["source"])) and re.fullmatch(r"[0-9a-f]{64}", str(pin["sha256"]))
+        and re.fullmatch(r"[0-9]+", str(pin["run"])) and re.fullmatch(r"[A-Za-z0-9._-]+", str(pin["artifact"]))
+        and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(pin["repo"]))
+        and re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)?", str(pin.get("expires", ""))))
+
+
 def load_manifest(path: Path, text: str | None = None) -> dict[str, Any]:
     """The validated manifest at path, or in text (named path in errors) when given."""
     try:
@@ -704,16 +715,11 @@ def validate_onboarding(path: Path, data: dict[str, Any]) -> None:
                 and re.fullmatch(r"(sha256:[0-9a-f]{64})?", str(accepted.get("receipt_sha256", "")))):
             raise Failure(f"{path}: hardware {shape} acceptance needs xcode_build, candidate (12 hex) and node (a node id), "
                           "and receipt (a file path) with receipt_sha256 (sha256:<64 hex>) together")
-    pin = data.get("candidate")
-    if pin is not None and not (
-            isinstance(pin, dict) and {"source", "sha256", "run", "artifact", "repo"} <= set(pin)
-            and set(pin) <= {"source", "sha256", "run", "artifact", "repo", "expires", "note"}
-            and re.fullmatch(r"[0-9a-f]{40}", str(pin["source"])) and re.fullmatch(r"[0-9a-f]{64}", str(pin["sha256"]))
-            and re.fullmatch(r"[0-9]+", str(pin["run"])) and re.fullmatch(r"[A-Za-z0-9._-]+", str(pin["artifact"]))
-            and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(pin["repo"]))
-            and re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)?", str(pin.get("expires", "")))):
-        raise Failure(f"{path}: candidate needs source (40 hex), sha256 (64 hex), run, artifact and repo, "
-                      "and optionally expires (an ISO time such as 2026-10-24T15:15:27Z)")
+    for where, pin in [("candidate", data.get("candidate")),
+                       *((f"hardware {shape} candidate", spec.get("candidate")) for shape, spec in data["hardware"].items())]:
+        if pin is not None and not valid_candidate_pin(pin):
+            raise Failure(f"{path}: {where} needs source (40 hex), sha256 (64 hex), run, artifact and repo, "
+                          "and optionally expires (an ISO time such as 2026-10-24T15:15:27Z)")
     for name, host in [("defaults", {"overrides": {}}), *data["hosts"].items()]:
         # The policy git_source reads: defaults merged with the host's overrides, as host_policy does.
         git = merge(data.get("defaults") or {}, host.get("overrides") or {}).get("git")
@@ -2471,7 +2477,7 @@ def preflight_script(manifest: dict[str, Any], name: str) -> bytes:
         "WORKLOAD_PATH": bootstrap.CMUX_WORKLOAD_TOOL_PATH,
         "WORKLOAD_TOOLS": " ".join(bootstrap.MACOS_WORKLOAD_TOOLS),
         "PYTHONS": " ".join(pythons),
-        "CANDIDATE_PIN": operator_candidate_source(),
+        "CANDIDATE_PIN": operator_candidate_source(manifest, name),
         "ENROLL_FLAGS": " ".join(ENROLL_FLAGS),
         "PIN_FORMULAS": " ".join(BREW_FORMULAS),
         "GIT_SOURCE": git_source(manifest, name),
@@ -2493,9 +2499,9 @@ def operator_zig_minimum() -> str | None:
         return None
 
 
-def operator_candidate_source() -> str:
+def operator_candidate_source(manifest: dict[str, Any] | None = None, name: str | None = None) -> str:
     """The pinned candidate's source commit, which the probe looks for on the host, or empty."""
-    return operator_candidate().get("source", "")
+    return operator_candidate(manifest, name).get("source", "")
 
 
 def pool_secrets_check(put: Any, pf: dict[str, Any], pool: str, user: str, host: dict[str, Any], login_home: str,
@@ -3172,14 +3178,14 @@ READ_ONLY_FUNCTIONS = {"candidate_check", "share_have", "share_source", "share_s
 # glaeda_sync and candidate_place write files no running job reads (~/glaeda, the staged candidate archive): a class
 # receipt adoption runs them beside the lent worker's host.lock (it never frees on a busy lent mini), reservations hold.
 LOCK_GATE = {"runner_hold": "reservation", "ios_runtime": "reservation", "runner_release": "none", "runner_kick": "none",
-             "glaeda_sync": "reservation", "candidate_place": "reservation"}
+             "glaeda_sync": "reservation", "candidate_place": "reservation", "cmux_to_ref": "reservation"}
 SUDO_ORDER = ("select", "licence", "first_launch", "power", "autoupdate", "homebrew", "brew", "python_link")
 # Homebrew itself comes from a git fetch, never the brew.sh installer: that stalls on the Command Line Tools
 # softwareupdate the fleet does not need (the pinned Xcode is selected) and leaves an empty /opt/homebrew.
 HOMEBREW_REPO = "https://github.com/Homebrew/brew"
 FIX_TIMEOUTS = {"cmux_clone": 1800, "submodules": 1800, "brew": 5400, "rust_channel": 1800, "glaeda": 1800,
                 "metal": 3600, "ios_runtime": 3600 + 1800, "setup": 5400, "python": 1800, "candidate": 1800, "homebrew_fetch": 1800,
-                "glaeda_sync": 900}
+                "glaeda_sync": 900, "cmux_to_ref": 1800}
 RUSTUP_PROXIES = ("cargo", "rustc", "rustdoc", "rustup")
 BREW_STAGE = "Library/Caches/glaeda/share/homebrew/downloads"  # under the login user's home; see share brew
 # Every brew command the Homebrew step runs has a hard limit, enforced on the host: an ssh timeout on this side
@@ -3847,9 +3853,41 @@ GLAEDA_MAIN: dict[str, str] = {}
 GLAEDA_MAIN_LOCK = threading.Lock()
 
 
-def operator_candidate() -> dict[str, str]:
-    """The pinned candidate: source, sha256, run, artifact, repo and expires; {} when none is pinned."""
+def operator_candidate(manifest: dict[str, Any] | None = None, name: str | None = None) -> dict[str, str]:
+    """The pinned candidate: source, sha256, run, artifact, repo and expires; {} when none is pinned.
+
+    With a manifest and a host, the host's class pin (hardware.<class>.candidate) when it has one, else the
+    fleet's."""
+    if manifest is not None and name is not None:
+        pin = manifest["hardware"].get(manifest["hosts"][name]["hardware"], {}).get("candidate")
+        if pin:
+            return dict(pin)
     return dict(PINNED_CANDIDATE or {})
+
+
+def class_pin_mismatches(manifest: dict[str, Any], hosts: list[str]) -> list[str]:
+    """One line per class the hosts belong to whose recorded acceptance is for another candidate than the pin its
+    hosts run (hardware.<class>.candidate, else the fleet's). 2026-11-29: m4pro-48 recorded 73654e269684 while the
+    fleet pinned 28ef9935ca8c; two Macs waited 50 min at the gate, then failed bootstrap on the older pin."""
+    lines = []
+    for klass in sorted({manifest["hosts"][h]["hardware"] for h in hosts}):
+        spec = manifest["hardware"].get(klass, {})
+        accepted = (spec.get("acceptance") or {}).get("candidate")
+        own = spec.get("candidate")
+        pin = own or PINNED_CANDIDATE or {}
+        if accepted and pin.get("source") and accepted != pin["source"][:12]:
+            lines.append(f"hardware.{klass}.acceptance.candidate is {accepted} but the {'class' if own else 'fleet'} "
+                         f"candidate pin is {pin['source'][:12]}")
+    return lines
+
+
+def require_consistent_pins(manifest: dict[str, Any], hosts: list[str]) -> None:
+    """Refuse before any gate when a touched class's acceptance and pin disagree; the message names the fix."""
+    lines = class_pin_mismatches(manifest, hosts)
+    if lines:
+        raise Failure("the manifest disagrees with itself: " + "; ".join(lines) + ". Fix: glaeda-mini-fleet upgrade "
+                      "--candidate-run RUN re-accepts the class on one candidate, or pin the class to the candidate "
+                      "it was accepted on (hardware.<class>.candidate, same shape as candidate)")
 
 
 def sha256_file(path: Path) -> str:
@@ -3892,8 +3930,8 @@ def fetch_candidate(candidate: dict[str, str], log: Any) -> Path:
 
 
 def stage_candidate(name: str, user: str, action: dict[str, Any], log: Any,
-                    options: tuple[str, ...] = ()) -> tuple[bool, str]:
-    candidate = operator_candidate()
+                    options: tuple[str, ...] = (), manifest: dict[str, Any] | None = None) -> tuple[bool, str]:
+    candidate = operator_candidate(manifest, name)
     source12 = action["source12"]
     if candidate.get("source", "")[:12] != source12:
         return False, f"the host was probed for candidate {source12}, the manifest pins {candidate.get('source', 'none')[:12]}"
@@ -3957,7 +3995,7 @@ def run_repair(manifest: dict[str, Any], name: str, action: dict[str, Any], log:
     if kind == "python":
         return ship_python(name, user, action, log, route)
     if kind == "candidate":
-        return stage_candidate(name, user, action, log, route)
+        return stage_candidate(name, user, action, log, route, manifest)
     if kind in {"brew", "python_link"}:
         lines = brew_commands(action["owner"], action["formulas"], False,
                               zig=action.get("zig_series")) if kind == "brew" else \
@@ -4383,7 +4421,7 @@ def share_args(manifest: dict[str, Any], name: str, thing: str) -> list[str]:
             raise Failure("share metal needs the pinned Xcode (toolchain.xcode) in the manifest")
         return [f"{pin}/Contents/Developer"]
     if thing == "candidate":
-        candidate = operator_candidate()
+        candidate = operator_candidate(manifest, name)
         if not {"source", "sha256"} <= set(candidate):
             raise Failure(f"share candidate: {NO_CANDIDATE}")
         return [candidate["source"][:12], candidate_archive_name(candidate), candidate["sha256"]]
@@ -4552,7 +4590,7 @@ def class_acceptance(manifest: dict[str, Any], name: str) -> tuple[dict[str, Any
     klass = manifest["hosts"][name]["hardware"]
     recorded = manifest["hardware"][klass].get("acceptance")
     build = (toolchain(manifest, name).get("xcode") or {}).get("build")
-    source12 = operator_candidate().get("source", "")[:12]
+    source12 = operator_candidate(manifest, name).get("source", "")[:12]
     if not recorded:
         return None, f"class {klass} has no recorded acceptance"
     if recorded.get("xcode_build") != build or recorded.get("candidate") != source12:
@@ -4807,6 +4845,15 @@ def held_or(code: int, log_path: Path | None, what: str) -> str:
     return f"{what}: {line or f'exit {code}'}"
 
 
+def checkout_to_ref(manifest: dict[str, Any], name: str, log: Any) -> int:
+    """Bring the host's clean ~/cmux to toolchain.cmux.ref before accept-local builds from it (cmux_to_ref refuses a
+    dirty tree and never discards). 2026-11-29: a two-month-old checkout failed "No Xcode is pinned for macOS 27"."""
+    checkout = cmux_checkout(manifest, name)
+    return routed_fix_call(name, host_ssh_user(manifest, name), "cmux_to_ref",
+                           [checkout["repo"], checkout["ref"], checkout["root"], str(checkout["depth"])], log,
+                           FIX_TIMEOUTS["cmux_to_ref"], host_ssh_options(manifest, name))
+
+
 def renew_one(manifest: dict[str, Any], name: str, result: dict[str, Any], candidate: dict[str, str], glaeda_ref: str,
               receipt: tuple[str, str, bytes] | None, log_path: Path, seed: str | None = None,
               force_class_relink: bool = False, beside_lock: bool = False) -> tuple[bool, str, str]:
@@ -4831,6 +4878,11 @@ def renew_one(manifest: dict[str, Any], name: str, result: dict[str, Any], candi
         ok, detail = run_repair(manifest, name, {"kind": "candidate", "source12": candidate["source"][:12]}, log, seed)
         if not ok:
             return False, "stage", detail
+        if receipt is None:  # accept-local builds from ~/cmux: it moves to its ref first, before any runner stops
+            step("checkout: ~/cmux to its ref")
+            code = checkout_to_ref(manifest, name, log)
+            if code:
+                return False, "checkout", held_or(code, log_path, "~/cmux is not at its ref")
         step("drain: stop the runners once their current job ends")
         code = routed_fix_call(name, user, "runner_hold", [str(RUNNER_DRAIN_SECONDS)], log, RUNNER_DRAIN_SECONDS + 600, route)
         if code:
@@ -4889,6 +4941,11 @@ def _enroll_one(manifest: dict[str, Any], name: str, result: dict[str, Any], can
         code = routed_fix_call(name, host_ssh_user(manifest, name), "host_check", [], log, 120, route)
         if code:
             return code
+        if not no_accept and class_receipt is None:  # accept-local builds from ~/cmux
+            note(log, "== checkout: ~/cmux to its ref")
+            code = checkout_to_ref(manifest, name, log)
+            if code:
+                return code
         note(log, f"== enroll ({command})")
         return routed_ssh_stream(name, host_ssh_user(manifest, name), command, log,
                                  stdin=class_receipt[2] if class_receipt else b"", timeout=ENROLL_TIMEOUT,
@@ -4924,6 +4981,7 @@ def onboard_run(manifest: dict[str, Any], wanted: list[str] | None, yes: bool, s
     if yes and sudo == "run" and not sys.stdin.isatty():
         raise Failure(f"{mode} --sudo run asks for each host's password; run it from a terminal")
     targets, skipped = onboard_hosts(manifest, wanted)
+    require_consistent_pins(manifest, targets)  # before the gate: a host the pin refuses must not wait for it
     rows = {h: new_row(manifest, h, f"skipped: {why}") for h, why in skipped.items()}
     # The run's directory and each host's log exist from the start, so a run that stops at the gate or the
     # preflight still leaves the log its table names, with what happened and when.
@@ -5000,7 +5058,7 @@ def onboard_run(manifest: dict[str, Any], wanted: list[str] | None, yes: bool, s
     for name in list(live):
         if needs[name] == "enroll" and mode == "repair":
             settle(name, "enroll", f"not enrolled: glaeda-mini-fleet onboard {name} --yes")
-    candidate = operator_candidate()
+    candidates = {h: operator_candidate(manifest, h) for h in live}  # a class pin, else the fleet's
     receipts: dict[str, tuple[str, str, bytes]] = {}  # host: (class, receipt_sha256, receipt bytes)
     if acceptance == "class":
         for name in list(live):
@@ -5097,10 +5155,10 @@ def onboard_run(manifest: dict[str, Any], wanted: list[str] | None, yes: bool, s
     # Enroll new hosts and renew stale ones, all at once; node acceptance only when asked for.
     fresh = [h for h in live if needs[h] == "enroll"]
     stale = [h for h in live if needs[h] == "renew"]
-    if (fresh or stale) and not {"source", "sha256"} <= set(candidate):
-        for name in fresh + stale:
-            settle(name, "enroll", f"blocked: {NO_CANDIDATE}")
-        fresh, stale = [], []
+    unpinned = [h for h in fresh + stale if not {"source", "sha256"} <= set(candidates[h])]
+    for name in unpinned:
+        settle(name, "enroll", f"blocked: {NO_CANDIDATE}")
+    fresh, stale = [h for h in fresh if h not in unpinned], [h for h in stale if h not in unpinned]
     glaeda_ref = None
     if stale:
         try:
@@ -5113,9 +5171,9 @@ def onboard_run(manifest: dict[str, Any], wanted: list[str] | None, yes: bool, s
 
     def enroll_task(name: str) -> Any:
         if name in fresh:
-            return lambda: _enroll_one(manifest, name, results[name], candidate, acceptance == "class", logs[name],
+            return lambda: _enroll_one(manifest, name, results[name], candidates[name], acceptance == "class", logs[name],
                                        receipts.get(name))
-        return lambda: renew_one(manifest, name, results[name], candidate, glaeda_ref, receipts.get(name),
+        return lambda: renew_one(manifest, name, results[name], candidates[name], glaeda_ref, receipts.get(name),
                                  logs[name], seed, name in class_relinks, name in beside)
 
     outcomes = run_with_heartbeat({h: enroll_task(h) for h in fresh + stale}, logs, "enroll", heartbeat) \
@@ -5539,15 +5597,23 @@ def acceptance_entry(manifest: dict[str, Any], manifest_path: Path, seed: str, c
 
 def record_class_acceptance(manifest_path: Path, manifest: dict[str, Any], klass: str, entry: dict[str, str],
                             candidate: dict[str, str], write: bool = True) -> str:
-    """hardware.<klass>.acceptance and the fleet's candidate pin, in the operator's manifest file and in memory."""
+    """hardware.<klass>.acceptance and the candidate pin its hosts run (hardware.<klass>.candidate when the class
+    has one, else the fleet's), in the operator's manifest file and in memory."""
     def change(raw: dict[str, Any]) -> None:
         table = raw["hardware"] if "hardware" in raw else raw["classes"]  # a manifest from before #1169
         table[klass]["acceptance"] = entry
-        raw["candidate"] = candidate_pin(candidate)
+        if own:  # a class with its own pin moves that pin; the fleet's stays for every other class
+            table[klass]["candidate"] = candidate_pin(candidate)
+        else:
+            raw["candidate"] = candidate_pin(candidate)
+    own = "candidate" in (manifest["hardware"].get(klass) or {})
     diff = rewrite_manifest(manifest_path, change, write)
     if write:
         manifest["hardware"][klass]["acceptance"] = entry
-        manifest["candidate"] = candidate_pin(candidate)
+        if own:
+            manifest["hardware"][klass]["candidate"] = candidate_pin(candidate)
+        else:
+            manifest["candidate"] = candidate_pin(candidate)
     return diff
 
 
@@ -5630,6 +5696,10 @@ def upgrade_run(manifest: dict[str, Any], manifest_path: Path, wanted: list[str]
         with open(directory / "operator.log", "ab") as log:
             candidate["sha256"] = download_run_candidate(candidate, log)
     PINNED_CANDIDATE = candidate
+    for name in targets:  # a class with its own pin moves to the candidate this upgrade rolls out
+        spec = manifest["hardware"][manifest["hosts"][name]["hardware"]]
+        if "candidate" in spec:
+            spec["candidate"] = candidate_pin(candidate)
     source12 = candidate["source"][:12]
     say(f"candidate {source12} from run {run} ({repo}), sha256 "
         f"{candidate.get('sha256') or 'read from the run receipt at download (--yes)'}, expires {candidate.get('expires', '?')}")
