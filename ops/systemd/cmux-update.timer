@@ -12,4 +12,5 @@ RandomizedDelaySec=30s
 FixedRandomDelay=true
 
 [Install]
+Alias=glaeda-update.timer
 WantedBy=timers.target

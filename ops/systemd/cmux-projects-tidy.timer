@@ -7,4 +7,5 @@ Persistent=true
 RandomizedDelaySec=15m
 
 [Install]
+Alias=glaeda-projects-tidy.timer
 WantedBy=timers.target
