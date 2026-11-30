@@ -3677,7 +3677,9 @@ def close_drains(drains: dict[str, Any]) -> None:
 
 def close_drain(drains: dict[str, Any], names: list[str]) -> None:
     """Remove the waiter entries of just these hosts (their waiting is over)."""
-    close_drains({h: drains.pop(h) for h in names if h in drains})
+    ending = {h: drains.pop(h) for h in names if h in drains}
+    if ending:
+        close_drains(ending)
 
 
 def gate_hosts(manifest: dict[str, Any], names: list[str], wait: bool = False,
