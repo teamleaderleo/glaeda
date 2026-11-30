@@ -677,6 +677,65 @@ class HookTest(unittest.TestCase):
                                        "--no-disk", repo="manaflow-ai/cmux").returncode, 0,
                          "without --trusted-ref a same-repo PR is admitted as before")
 
+    def test_ios_internal_runner_admits_only_rc_builders_own_archive_dispatch(self) -> None:
+        # IOS_INTERNAL_DISPATCH: ultra2's ios-internal runner, trusted to cmux's rc/cnx-ios-builder, takes that
+        # branch's own ios-internal-nightly.yml archive on a workflow_dispatch (its only trigger)
+        cmux = {"full_name": "manaflow-ai/cmux", "fork": False, "default_branch": "main"}
+        rc = "refs/heads/rc/cnx-ios-builder"
+        wf = f"manaflow-ai/cmux/.github/workflows/ios-internal-nightly.yml@{rc}"
+        sha = "a" * 40
+        payload = {"ref": rc, "repository": cmux, "inputs": {"sha": sha, "base": "", "submittable": False}}
+        args = {"event_name": "workflow_dispatch", "ref": rc, "repository": "manaflow-ai/cmux", "event": payload,
+                "trusted_ref": rc, "trusted_repo": "manaflow-ai/cmux", "workflow_ref": wf, "job": "archive",
+                "run_attempt": "1"}
+        self.assertIsNone(hook.trusted_refusal(**args))
+        self.assertIsNone(hook.trusted_refusal(**{**args, "run_attempt": "2"}), "a re-run of the archive")
+        refused = {
+            "another job of the workflow": {"job": "upload"},
+            "the picker job": {"job": "pick-archive-runner"},
+            "another workflow of the branch": {"workflow_ref": wf.replace("ios-internal-nightly.yml", "nightly.yml")},
+            "the workflow file from feat-cmux-next": {"workflow_ref": wf.replace(rc, "refs/heads/feat-cmux-next")},
+            "a dispatch of another branch": {"ref": "refs/heads/feat-cmux-next",
+                                             "event": {**payload, "ref": "refs/heads/feat-cmux-next"}},
+            "ref env and payload differ": {"event": {**payload, "ref": "refs/heads/main"}},
+            "no sha": {"event": {**payload, "inputs": {}}},
+            "a short sha": {"event": {**payload, "inputs": {"sha": "abc123"}}},
+            "a branch name as sha": {"event": {**payload, "inputs": {"sha": "refs/pull/1/head"}}},
+            "an uppercase sha": {"event": {**payload, "inputs": {"sha": "A" * 40}}},
+            "a pull_request key in the payload": {"event": {**payload, "pull_request": {"number": 1}}},
+            "another repository": {"repository": "manaflow-ai/cmuxterm-hq"},
+            "a smuggled @": {"workflow_ref": f"{wf}@refs/heads/lane/x"},
+        }
+        for why, change in refused.items():
+            self.assertIsNotNone(hook.trusted_refusal(**{**args, **change}), why)
+        # a runner trusted to cmux main (the nightly signer, nightly-only) still refuses this dispatch
+        main = {**args, "trusted_ref": "refs/heads/main"}
+        self.assertIsNotNone(hook.trusted_refusal(**main))
+        # and an hq-main trusted runner is unchanged
+        self.assertIsNotNone(hook.trusted_refusal(**{**args, "trusted_repo": "manaflow-ai/cmuxterm-hq"}))
+        # push and schedule of the trusted ref keep the plain rule
+        self.assertIsNone(hook.trusted_refusal(**{**args, "event_name": "push", "event": {"ref": rc, "repository": cmux}}))
+
+    def test_ios_internal_unmerged_reads_compare_and_fails_closed(self) -> None:
+        sha = "b" * 40
+        urls = []
+
+        def answer(status):
+            def fetch(url):
+                urls.append(url)
+                return {"status": status}
+            return fetch
+        self.assertIsNone(hook.ios_internal_unmerged(sha, answer("ahead")))
+        self.assertEqual(urls[-1], f"https://api.github.com/repos/manaflow-ai/cmux/compare/{sha}...feat-cmux-next")
+        self.assertIsNone(hook.ios_internal_unmerged(sha, answer("identical")))
+        for status in ("behind", "diverged", None, "weird"):
+            self.assertIsNotNone(hook.ios_internal_unmerged(sha, answer(status)), status)
+
+        def broken(url):
+            raise OSError("no network")
+        self.assertIn("could not read", hook.ios_internal_unmerged(sha, broken))
+        self.assertIsNotNone(hook.ios_internal_unmerged(sha, lambda url: ["not", "a", "dict"]))
+
     def test_hq_trusted_runner_admits_only_mains_own_dispatch(self) -> None:
         # HQ_MAIN_DISPATCH: a runner trusted for cmuxterm-hq's main also takes a main workflow_dispatch of HQ
         hq = {"full_name": "manaflow-ai/cmuxterm-hq", "fork": False, "default_branch": "main"}

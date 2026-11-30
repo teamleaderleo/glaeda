@@ -1384,6 +1384,14 @@ take PR numbers and phases as inputs, never a ref to run. A dispatch of another 
 merge_group and workflow_run (as events or payload keys), stay refused, and cmux's trusted runners refuse every
 dispatch as before. HQ sends a dispatch here only while `vars.HQ_OWNED_DISPATCH` is `live`.
 
+A second exception, `IOS_INTERNAL_DISPATCH` (2026-11-29, cmuxterm-hq#41540): a runner trusted for `manaflow-ai/cmux`
+on `refs/heads/rc/cnx-ios-builder` (ultra2's ios-internal runner, in its own account `cmuxci-gui-01`) takes a
+`workflow_dispatch` of that branch when the workflow file is that branch's own `ios-internal-nightly.yml` and the job is
+`archive`. That workflow has no other trigger. The archive builds `inputs.sha`, so that input must be 40 lowercase hex,
+and the hook then reads GitHub's public compare (`sha...feat-cmux-next`): it admits only a commit already on
+feat-cmux-next and refuses when the read fails. A dispatch of another job, workflow, ref or repository stays refused, and
+cmux's main-trusted runners refuse every dispatch as before.
+
 `runner.trustedNextNightly: true` is a separate, default-off trust decision for cmux's NEXT nightly.
 It requires a dedicated `manaflow-ai/cmux` trusted main runner with no `dev-builds` role, adds
 `--trusted-next-nightly` to its host hook, and adds the `glaeda-trusted-next-nightly` capability label.
