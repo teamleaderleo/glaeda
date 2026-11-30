@@ -1583,6 +1583,44 @@ class ClassAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(f.FleetError, "this node is class light"):
             self.adopt(klass, fleet_class="light")
 
+    def test_a_brew_git_upgrade_keeps_a_node_in_its_class(self):
+        # CLASS_GIT_DRIFT: 2026-11-30, 3 of 12 m4pro-48 minis ran Homebrew git 2.56.0 and the class receipt was
+        # seeded on a 2.55.0 host, so adopt-class refused them ("Differs in: toolchain.gitVersion ...;
+        # toolchainGeneration") and they were quarantined. Git builds nothing, and the runner gate never probes it,
+        # so the class binds git's major version only; any other field still refuses.
+        seeded = dict(TOOLCHAIN_OBS, gitVersion="git version 2.55.0")
+        generation = f.toolchain_generation_of(seeded)
+        accepting = class_enrollment()
+        accepting["supportedToolchainGenerations"] = [generation]
+        post = class_bootstrap(accepting, toolchain=seeded)
+        local = finalized(accepting, toolchain=generation, post_bootstrap=post)
+        klass = f.build_class_acceptance(accepting, local, post, "std", CANDIDATE)
+        for here in ("git version 2.56.0", "git version 2.55.1", "git version 2.54.0 (Apple Git-160)"):
+            with self.subTest(git=here):
+                node = class_enrollment("cmux-fixture-002", state="enrolling")
+                bootstrap = class_bootstrap(node, toolchain=dict(seeded, gitVersion=here))
+                node["supportedToolchainGenerations"] = [bootstrap["toolchainGeneration"]]
+                receipt = self.adopt(klass, node, bootstrap=bootstrap)
+                self.assertEqual(receipt["toolchainGeneration"], bootstrap["toolchainGeneration"])
+                self.assertEqual(receipt["classAcceptanceSha256"], klass["receiptSha256"])
+                eligible = f.transition(node, "eligible", None, [receipt])
+                self.assertTrue(f.node_status(eligible, [receipt])["routingCandidateEligible"])
+        for here, field in ((dict(seeded, gitVersion="git version 3.0.0"), "toolchain.gitVersion"),
+                            (dict(seeded, gitVersion="not git"), "toolchain.gitVersion"),
+                            ({k: v for k, v in seeded.items() if k != "gitVersion"}, "toolchain.gitVersion"),
+                            (dict(seeded, gitVersion="git version 2.56.0", xcodeBuild="17F200"),
+                             "toolchain.xcodeBuild")):
+            with self.subTest(refused=here.get("gitVersion"), field=field):
+                node = class_enrollment("cmux-fixture-002", state="enrolling")
+                bootstrap = class_bootstrap(node, toolchain=here)
+                node["supportedToolchainGenerations"] = [bootstrap["toolchainGeneration"]]
+                with self.assertRaisesRegex(f.FleetError, "run accept-local") as caught:
+                    self.adopt(klass, node, bootstrap=bootstrap)
+                self.assertIn(field, str(caught.exception))
+                self.assertIn("toolchainGeneration", str(caught.exception))
+                if field == "toolchain.xcodeBuild":
+                    self.assertNotIn("gitVersion", str(caught.exception))
+
     def test_a_node_must_pass_its_own_bootstrap(self):
         klass, _ = std_class_receipt()
         node = class_enrollment("cmux-fixture-002", state="enrolling")
