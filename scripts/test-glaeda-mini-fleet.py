@@ -104,6 +104,44 @@ class ManifestTests(unittest.TestCase):
     def test_example_loads(self) -> None:
         self.assertEqual(set(self.manifest["hosts"]), {"build-mini-1", "build-mini-2", "small-mini"})
 
+    def test_never_touch_inventory_is_never_selected_or_probed(self) -> None:
+        data = copy.deepcopy(self.manifest)
+        host = copy.deepcopy(data["hosts"]["build-mini-1"])
+        host.update({"hostname": "coordinator-mini", "node_id": "cmux-mac-099",
+                     "roles": [], "alias": "personal", "lan_ip": "192.0.2.34"})
+        host.setdefault("overrides", {})["apply"] = False
+        data["hosts"]["coordinator-mini"] = host
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.json"
+            path.write_text(json.dumps(data))
+            loaded = mf.load_manifest(path)
+        self.assertIn("coordinator-mini", loaded["hosts"])
+        self.assertNotIn("coordinator-mini", mf.select_hosts(loaded, None))
+        for name in ("coordinator-mini", "Coordinator-Mini.local", "personal"):
+            with self.subTest(name=name), self.assertRaisesRegex(mf.Failure, "never_touch"):
+                mf.select_hosts(loaded, [name])
+        with mock.patch.object(mf.socket, "create_connection") as connect:
+            self.assertEqual(mf.lan_fallback(loaded, ["coordinator-mini"]), (None, []))
+        connect.assert_not_called()
+        loaded["hosts"]["personal-entry"] = loaded["hosts"].pop("coordinator-mini")
+        loaded["hosts"]["personal-entry"]["hostname"] = "Coordinator-Mini.local"
+        self.assertNotIn("personal-entry", mf.select_hosts(loaded, None))
+        for name in ("personal-entry", "personal"):
+            with self.assertRaisesRegex(mf.Failure, "never_touch"):
+                mf.select_hosts(loaded, [name])
+        with mock.patch.object(mf.socket, "create_connection") as connect:
+            self.assertEqual(mf.lan_fallback(loaded, ["personal-entry"]), (None, []))
+        connect.assert_not_called()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.json"
+            path.write_text(json.dumps(loaded))
+            mf.load_manifest(path)
+            for roles, apply in ((["ci-runner"], False), ([], True)):
+                loaded["hosts"]["personal-entry"].update({"roles": roles, "overrides": {"apply": apply}})
+                path.write_text(json.dumps(loaded))
+                with self.assertRaisesRegex(mf.Failure, "also in never_touch"):
+                    mf.load_manifest(path)
+
     def test_host_jump_route_is_validated_and_emitted(self) -> None:
         self.manifest["hosts"]["build-mini-1"]["ssh_jump_host"] = "cmux-lawrence"
         self.assertEqual(mf.host_ssh_options(self.manifest, "build-mini-1"),
