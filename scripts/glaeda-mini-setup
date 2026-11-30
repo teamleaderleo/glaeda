@@ -105,9 +105,10 @@ the runner registration or controller credentials.
 
 Linux (owned Linux machines, Linux VMs on the fleet) gets the hygiene profile, the
 only one written for it so far, with or without the flag. It installs the same tools and
-the systemd user units in ops/systemd (glaeda-disk-pressure, glaeda-worktree-reclaim and
-glaeda-update, each a service and a timer, and the long-running glaeda-gh service) into
-~/.config/systemd/user, reloads the user manager and enables the timers and glaeda-gh. There is no disk-dedupe unit (it watches Xcode DerivedData). A missing systemd user
+the systemd user units in ops/systemd (cmux-disk-pressure, cmux-worktree-reclaim and
+cmux-update, each a service and a timer, and the long-running cmux-gh service) into
+~/.config/systemd/user, reloads the user manager and enables the timers and cmux-gh. Each unit keeps its
+old glaeda-* name as an Alias= link, and setup retires the old-named unit file it installed. There is no disk-dedupe unit (it watches Xcode DerivedData). A missing systemd user
 manager blocks; lingering off is reported, since timers then stop at logout.
 
 Machine enrollment stays with scripts/glaeda-mini-enroll, which drives
@@ -182,19 +183,19 @@ def update_every_s() -> int:
         raise RuntimeError("scripts/glaeda-update defines no PROBE_EVERY_S")
     return int(match.group(1))
 LINUX_UNITS = (
-    "glaeda-disk-pressure.service",
-    "glaeda-disk-pressure.timer",
-    "glaeda-idle-repair.service",
-    "glaeda-idle-repair.timer",
-    "glaeda-projects-tidy.service",
-    "glaeda-projects-tidy.timer",
-    "glaeda-worktree-reclaim.service",
-    "glaeda-worktree-reclaim.timer",
-    "glaeda-update.service",
-    "glaeda-update.timer",
-    "glaeda-gh.service",
+    "cmux-disk-pressure.service",
+    "cmux-disk-pressure.timer",
+    "cmux-idle-repair.service",
+    "cmux-idle-repair.timer",
+    "cmux-projects-tidy.service",
+    "cmux-projects-tidy.timer",
+    "cmux-worktree-reclaim.service",
+    "cmux-worktree-reclaim.timer",
+    "cmux-update.service",
+    "cmux-update.timer",
+    "cmux-gh.service",
 )
-DEVBOX_LINUX_UNITS = frozenset({"glaeda-projects-tidy.service", "glaeda-projects-tidy.timer"})
+DEVBOX_LINUX_UNITS = frozenset({"cmux-projects-tidy.service", "cmux-projects-tidy.timer"})
 # --gh-only: the shared GitHub watcher, the updater that keeps it on its release ring, and glaeda-disk's pressure
 # pass, which acts only below the free-space floor (Leo, 2026-11-08: cleanup "on every machine ... this is what
 # glaeda is for"). For a host that runs agent lanes whose worktree reclaim is its own.
@@ -216,10 +217,20 @@ def primary_name(name: str) -> str:
     tool, plan_install), else the old one. The old name counts its uses (cmuxterm-hq docs/design/glaeda-into-cmux.md)."""
     alias = TOOL_ALIASES.get(name)
     return alias if alias and (SCRIPT_DIR / alias).is_file() else name
-GH_ONLY_LINUX_UNITS = frozenset({"glaeda-update.service", "glaeda-update.timer", "glaeda-gh.service",
-                                 "glaeda-disk-pressure.service", "glaeda-disk-pressure.timer"})
+GH_ONLY_LINUX_UNITS = frozenset({"cmux-update.service", "cmux-update.timer", "cmux-gh.service",
+                                 "cmux-disk-pressure.service", "cmux-disk-pressure.timer"})
 # long-running Linux services with no timer: enabled and started themselves
-DAEMON_UNITS = frozenset({"glaeda-gh.service"})
+DAEMON_UNITS = frozenset({"cmux-gh.service"})
+# The Linux units took their cmux-* names on 2026-11-30 (Leo: "we can start transitioning to cmux-aliased names and
+# whatnot"). Each unit file names its old glaeda-* name as Alias=, so `systemctl --user ... glaeda-X.timer` and every
+# health check that asks by the old name still resolve. Setup retires the old-named unit file it owned (agent_retire),
+# then enabling the cmux-* unit writes the old name as a symlink to it.
+LEGACY_UNIT_PREFIX, UNIT_PREFIX = "glaeda-", "cmux-"
+
+
+def legacy_unit_name(name: str) -> str | None:
+    """glaeda-X.timer for cmux-X.timer: the name a unit had before the rename, now its Alias=."""
+    return LEGACY_UNIT_PREFIX + name[len(UNIT_PREFIX):] if name.startswith(UNIT_PREFIX) else None
 # the Claude Code skill installed beside the tools
 SKILL_SOURCE = REPO / "skills/github-ci-wait/SKILL.md"
 DAEMON_POLICY_SOURCE = REPO / "config/macos-daemons.json"  # desired state of macOS system daemons
@@ -1208,7 +1219,7 @@ def glaeda_runner_present(home: Path) -> bool:
 def agent_names(ctx: Context) -> list[str]:
     """LaunchAgent labels on macOS; systemd unit file names on Linux."""
     if ctx.update_only:
-        return (["glaeda-update.service", "glaeda-update.timer"] if ctx.platform == "linux"
+        return (["cmux-update.service", "cmux-update.timer"] if ctx.platform == "linux"
                 else [LABEL_PREFIX + "update"])
     if ctx.platform != "linux":
         runner_only_ok = not ctx.hygiene_only or has_glaeda_runner(ctx)
@@ -1260,6 +1271,8 @@ def stale_agent_actions(ctx: Context, desired: set[str], owned: dict[str, str | 
         if not label or label in desired:
             continue
         path = agent_path(ctx, label)
+        if ctx.platform == "linux" and path.is_symlink():
+            continue  # the Alias= link of a renamed unit (glaeda-X.timer -> cmux-X.timer): systemctl owns it
         current = sha256_file(path)
         if current is None:
             continue
@@ -1304,11 +1317,11 @@ def agent_bytes(ctx: Context, label: str) -> bytes:
 
 
 def is_disk_agent(label: str) -> bool:
-    return label.startswith((LABEL_PREFIX + "disk", "glaeda-disk"))
+    return label.startswith((LABEL_PREFIX + "disk", "glaeda-disk", "cmux-disk"))
 
 
 def is_gh_agent(label: str) -> bool:
-    return label == LABEL_PREFIX + "gh-watch" or label.startswith("glaeda-gh.")
+    return label == LABEL_PREFIX + "gh-watch" or label.startswith(("glaeda-gh.", "cmux-gh."))
 
 
 def skill_path(ctx: Context) -> Path:
@@ -1341,7 +1354,7 @@ def intent_dir(ctx: Context) -> Path:
 
 
 def is_update_agent(label: str) -> bool:
-    return label == LABEL_PREFIX + "update" or label.startswith("glaeda-update.")
+    return label == LABEL_PREFIX + "update" or label.startswith(("glaeda-update.", "cmux-update."))
 
 
 def update_config(ctx: Context) -> dict[str, Any]:
@@ -1433,7 +1446,7 @@ def update_config_action(ctx: Context) -> dict[str, Any]:
 
 
 def is_reclaim_agent(label: str) -> bool:
-    return label == LABEL_PREFIX + "worktree-reclaim" or label.startswith("glaeda-worktree-reclaim.")
+    return label == LABEL_PREFIX + "worktree-reclaim" or label.startswith(("glaeda-worktree-reclaim.", "cmux-worktree-reclaim."))
 
 
 def directories(ctx: Context) -> list[tuple[Path, int]]:
@@ -1716,6 +1729,10 @@ def plan_agents(ctx: Context, actions: list[dict[str, Any]]) -> None:
                        if a.get("kind") == "agent" and a.get("owned")}
     if not ctx.update_only:  # enrollment never retires a service installed by another profile
         actions.extend(stale_agent_actions(ctx, set(agent_names(ctx)), previous_agents))
+    elif ctx.platform == "linux":  # but every profile retires the old name of a unit it installs under its cmux-* name
+        renamed = {legacy_unit_name(label) for label in agent_names(ctx)} - {None}
+        actions.extend(stale_agent_actions(ctx, set(agent_names(ctx)),
+                                           {k: v for k, v in previous_agents.items() if k in renamed}))
         actions.extend(gui_agent_retire_actions(ctx, set(agent_names(ctx))))
     # Keep Spotlight off the two canonical build roots. Markers are ordinary user-owned
     # files, so this remains idempotent and never changes the host-wide indexing policy.
@@ -2050,7 +2067,11 @@ def apply_install(ctx: Context, actions: list[dict[str, Any]]) -> None:
         if kind == "agent" and state == "remove":
             unloaded = True
             if ctx.platform == "linux" and not ctx.sandbox:
-                code, _ = run([systemctl(), "--user", "disable", "--now", act["label"]])
+                # glaeda-update.service is the unit running this setup when glaeda-update ran it: stopping it would
+                # kill both. Its file goes; the running job finishes, and cmux-update.timer starts the next one.
+                keep_running = is_update_agent(act["label"]) and act["label"].endswith(".service") \
+                    and bool(os.environ.get(UPDATE_ENV))
+                code, _ = run([systemctl(), "--user", "disable", *(() if keep_running else ("--now",)), act["label"]])
                 unloaded = code == 0
             elif ctx.platform != "linux" and act.get("loaded"):
                 unloaded = bootout(ctx, act["label"])
@@ -2195,6 +2216,15 @@ def activate_systemd(ctx: Context, actions: list[dict[str, Any]]) -> None:
                 act["note"] = (f"systemctl --user {' '.join(verb)} failed: " + out)[:400]
                 break
         act["enabled"] = act["state"] != "failed"
+    # A timer's service has no WantedBy; enabling it only writes its Alias= (the old glaeda-* name) as a link.
+    for act in agents:
+        old = legacy_unit_name(act["label"])
+        if (old and act["label"].endswith(".service") and act["label"] not in DAEMON_UNITS
+                and act["state"] in {"create", "update", "unchanged"} and not (ctx.agents / old).is_symlink()):
+            code, out = run([systemctl(), "--user", "enable", act["label"]])
+            if code != 0:
+                act["state"] = "failed"
+                act["note"] = (f"systemctl --user enable failed (it links {old}): " + out)[:400]
 
 
 def find_cargo(ctx: Context) -> str | None:
@@ -2220,7 +2250,9 @@ def apply_uninstall(ctx: Context, actions: list[dict[str, Any]]) -> None:
             if act["state"] == "remove" and ctx.platform == "linux" and not ctx.skip_launchctl:
                 # Whatever is_enabled/is_active said: a stopped-but-enabled timer leaves a wants
                 # link, and an active-but-disabled one keeps firing after its file is gone.
-                verb = ["disable", "--now"] if act["label"].endswith(".timer") or act["label"] in DAEMON_UNITS else ["stop"]
+                # a renamed unit's service is enabled too (its Alias= link): disable removes that link
+                verb = (["disable", "--now"] if act["label"].endswith(".timer") or act["label"] in DAEMON_UNITS
+                        or legacy_unit_name(act["label"]) else ["stop"])
                 run([systemctl(), "--user", *verb, act["label"]])
             elif act.get("loaded") and act["state"] == "remove" and ctx.platform != "linux":
                 bootout(ctx, act["label"])

@@ -1,5 +1,5 @@
 [Unit]
-Description=Shared GitHub CI watcher: the one process that polls GitHub for this user (cmux-gh, formerly glaeda-gh; the unit keeps its name)
+Description=Shared GitHub CI watcher: the one process that polls GitHub for this user (cmux-gh, formerly glaeda-gh; glaeda-gh.service is its alias)
 Wants=network-online.target
 After=network-online.target
 # No start limit: with systemd's default (5 starts in 10 s) a crash that met a repair's own restart
@@ -24,4 +24,5 @@ StandardOutput=append:%h/.local/state/glaeda-gh.jsonl
 StandardError=append:%h/.local/state/glaeda-gh.err
 
 [Install]
+Alias=glaeda-gh.service
 WantedBy=default.target

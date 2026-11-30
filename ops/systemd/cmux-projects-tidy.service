@@ -9,3 +9,7 @@ IOSchedulingClass=idle
 ExecStart=%h/.local/bin/glaeda-projects tidy --apply
 StandardOutput=append:%h/.local/state/glaeda-projects-tidy.jsonl
 StandardError=append:%h/.local/state/glaeda-projects-tidy.err
+
+[Install]
+# no WantedBy: the timer starts it. Enabling it only links its old name (glaeda-mini-setup enables it).
+Alias=glaeda-projects-tidy.service

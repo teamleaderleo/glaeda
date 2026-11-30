@@ -7,4 +7,5 @@ OnUnitActiveSec=15min
 AccuracySec=1min
 
 [Install]
+Alias=glaeda-disk-pressure.timer
 WantedBy=timers.target
