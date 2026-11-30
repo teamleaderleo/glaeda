@@ -165,7 +165,8 @@ def smoke(archive: Path, target: str, source: str, python: str = sys.executable)
         env = {"HOME": str(home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
         runs = [[python, str(scripts / name), "--help"]
                 for name in ("glaeda-disk", "glaeda-worktree", "glaeda-projects", "glaeda-gh", "glaeda-mini-health",
-                             "cmux-disk", "cmux-procs", "cmux-disk-registry", "cmux-idle-repair", "cmux-mini-health", "cmux-local-guard")]
+                             "cmux-disk", "cmux-procs", "cmux-disk-registry", "cmux-idle-repair", "cmux-mini-health", "cmux-local-guard",
+                             "cmux-worktree", "cmux-projects")]
         runs += [[str(root / "gen/bin/glaeda-worktree-reclaim"), "--help"],
                  [python, str(scripts / "glaeda-update"), "--channel-dir", str(channel)]]
         for argv in runs:

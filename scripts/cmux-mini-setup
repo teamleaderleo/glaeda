@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""cmux-mini-setup: the primary name of glaeda-mini-setup (Leo, 2026-11-25: "start migrating off glaeda and into cmux-prefixed naming
+tooling"; 2026-11-30: "we can start transitioning to cmux-aliased names and whatnot"). It runs glaeda-mini-setup beside it in this
+same process (no second interpreter) with sys.argv[0] left as cmux-mini-setup. The code stays in one file so every updater and the
+open PRs on it reach both names at once. glaeda-mini-setup keeps working and prints nothing about the rename; it counts its own
+uses in ~/.local/state/cmux-names/glaeda-mini-setup.json (scripts/cmux_names.py) so the old name can be retired once nothing calls
+it (cmuxterm-hq docs/design/glaeda-into-cmux.md, Rename map)."""
+import __main__
+import os
+import sys
+
+os.environ["CMUX_NAME_AS"] = "cmux-mini-setup"
+_target = os.path.join(os.path.dirname(os.path.abspath(__file__)), "glaeda-mini-setup")
+sys.path[0] = os.path.dirname(_target)
+__main__.__file__ = _target  # the program finds its siblings beside its own file
+with open(_target, "rb") as _source:
+    _code = compile(_source.read(), _target, "exec")
+exec(_code, __main__.__dict__)  # noqa: S102  runpy.run_path would reset sys.argv[0] to the old name

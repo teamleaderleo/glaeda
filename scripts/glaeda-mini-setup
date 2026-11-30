@@ -198,16 +198,37 @@ DEVBOX_LINUX_UNITS = frozenset({"glaeda-projects-tidy.service", "glaeda-projects
 # --gh-only: the shared GitHub watcher, the updater that keeps it on its release ring, and glaeda-disk's pressure
 # pass, which acts only below the free-space floor (Leo, 2026-11-08: cleanup "on every machine ... this is what
 # glaeda is for"). For a host that runs agent lanes whose worktree reclaim is its own.
-GH_ONLY_TOOLS = ("glaeda-update", "glaeda-gh", "glaeda-disk", "disk-pressure.sh")
+GH_ONLY_TOOLS = ("glaeda-update", "glaeda-gh", "glaeda-disk", "disk-pressure.sh", "cmux_names.py")
 # cmux-gh is glaeda-gh's primary name (Leo, 2026-11-25: "what if we start calling these cmux-gh?"). Installed beside
 # the tool it renames (scripts/cmux-gh, a shim that runs glaeda-gh beside it), so the old name keeps working for every caller, timer and skill. The service
 # labels, the LaunchAgent and the daemon's own command stay glaeda-gh: hosts have them loaded. cmux-disk, cmux-procs
 # and cmux-disk-registry are the same for their glaeda-* programs (Leo, 2026-11-25: "start migrating off glaeda and
 # into cmux-prefixed naming tooling"); the old names count their uses in ~/.local/state/cmux-names for retirement.
-TOOL_ALIASES = {"glaeda-gh": "cmux-gh", "glaeda-disk": "cmux-disk", "glaeda-procs": "cmux-procs",
-                "glaeda-disk-registry": "cmux-disk-registry",
-                "glaeda-idle-repair": "cmux-idle-repair", "glaeda-mini-health": "cmux-mini-health",
-                "glaeda-local-guard": "cmux-local-guard"}
+# every glaeda-* tool's cmux-* primary name (cmuxterm-hq docs/design/glaeda-into-cmux.md, Rename map; Leo, 2026-11-30:
+# "we can start transitioning to cmux-aliased names and whatnot"); each scripts/cmux-* shim runs the glaeda-* program
+TOOL_ALIASES = {"glaeda-capture-admit": "cmux-capture-admit", "glaeda-cmux-runner": "cmux-runner",
+                "glaeda-cmux-runner-fleet": "cmux-runner-fleet", "glaeda-cmux-runner-hook": "cmux-runner-hook",
+                "glaeda-cmux-tour-floor-check": "cmux-tour-floor-check", "glaeda-daemon-heal": "cmux-daemon-heal",
+                "glaeda-disk": "cmux-disk", "glaeda-disk-registry": "cmux-disk-registry",
+                "glaeda-fleet-cas": "cmux-fleet-cas", "glaeda-fleet-cas-prune": "cmux-fleet-cas-prune",
+                "glaeda-fleet-cas-rollout": "cmux-fleet-cas-rollout", "glaeda-fleet-status": "cmux-fleet-status",
+                "glaeda-gh": "cmux-gh", "glaeda-git-mirror": "cmux-git-mirror",
+                "glaeda-idle-repair": "cmux-idle-repair", "glaeda-idle-warm": "cmux-idle-warm",
+                "glaeda-lan-fetch": "cmux-lan-fetch", "glaeda-linux-vm-base": "cmux-linux-vm-base",
+                "glaeda-linux-vm-rollout": "cmux-linux-vm-rollout", "glaeda-linux-vm-serve": "cmux-linux-vm-serve",
+                "glaeda-local-guard": "cmux-local-guard", "glaeda-macos-vm": "cmux-macos-vm",
+                "glaeda-mini-enroll": "cmux-mini-enroll", "glaeda-mini-fleet": "cmux-mini-fleet",
+                "glaeda-mini-health": "cmux-mini-health", "glaeda-mini-setup": "cmux-mini-setup",
+                "glaeda-nightly-only-admit": "cmux-nightly-only-admit", "glaeda-procs": "cmux-procs",
+                "glaeda-projects": "cmux-projects", "glaeda-promotion-admit": "cmux-promotion-admit",
+                "glaeda-route": "cmux-route", "glaeda-runner-daemon-root": "cmux-runner-daemon-root",
+                "glaeda-runner-hook-lag": "cmux-runner-hook-lag", "glaeda-runner-hygiene": "cmux-runner-hygiene",
+                "glaeda-runner-log-handoff": "cmux-runner-log-handoff", "glaeda-seed-archive": "cmux-seed-archive",
+                "glaeda-seed-lan": "cmux-seed-lan", "glaeda-seed-prefetch": "cmux-seed-prefetch",
+                "glaeda-seed-serve": "cmux-seed-serve", "glaeda-sync-main": "cmux-sync-main",
+                "glaeda-update": "cmux-update", "glaeda-wallpaper-rotate": "cmux-wallpaper-rotate",
+                "glaeda-worktree": "cmux-worktree", "glaeda-worktree-reclaim": "cmux-worktree-reclaim",
+                "glaeda-worktree-reclaim-all": "cmux-worktree-reclaim-all"}
 PROFILE_FLAGS = ("--update-only", "--gh-only", "--hygiene-only")
 
 
@@ -1625,7 +1646,8 @@ def plan_install(ctx: Context) -> list[dict[str, Any]]:
         "glaeda-disk", "glaeda-worktree", "glaeda-projects", "glaeda-runner-hygiene", "disk-pressure.sh", "glaeda-procs",
         "glaeda-local-guard", "glaeda-worktree-reclaim-all", "glaeda-fleet-cas-prune", "glaeda-seed-prefetch",
         "glaeda-git-mirror", "glaeda-lan-fetch", "glaeda-idle-warm", "glaeda-mini-health", "glaeda-idle-repair",
-        "glaeda-update", "glaeda-gh", "glaeda-wallpaper-rotate", "glaeda-daemon-heal", "glaeda-disk-registry")
+        "glaeda-update", "glaeda-gh", "glaeda-wallpaper-rotate", "glaeda-daemon-heal", "glaeda-disk-registry",
+        "cmux_names.py")  # the rename's use counter, loaded from beside each glaeda-* tool
     for name in tools:
         act = file_action(ctx, "tool", ctx.bin / name, (SCRIPT_DIR / name).read_bytes(), 0o755)
         act["source"] = os.fspath(SCRIPT_DIR / name)
@@ -1682,6 +1704,12 @@ def plan_hygiene_tools(ctx: Context) -> list[dict[str, Any]]:
         act = file_action(ctx, "tool", dest, data, 0o755, note)
         act["source"] = os.fspath(source) if source else None
         actions.append(act)
+    # the Rust binary's cmux-* name: an sh shim beside it (scripts/cmux-worktree-reclaim), installed with any binary
+    if mode != "blocked" and (SCRIPT_DIR / "cmux-worktree-reclaim").is_file():
+        alias = file_action(ctx, "tool", ctx.bin / "cmux-worktree-reclaim",
+                            (SCRIPT_DIR / "cmux-worktree-reclaim").read_bytes(), 0o755)
+        alias["source"] = os.fspath(SCRIPT_DIR / "cmux-worktree-reclaim")
+        actions.append(alias)
     return actions
 
 
@@ -1863,7 +1891,8 @@ def plan_uninstall(ctx: Context) -> list[dict[str, Any]]:
                         "loaded": agent_loaded(ctx, label)})
     for name in ("glaeda-disk", "glaeda-worktree", "glaeda-projects", "glaeda-runner-hygiene", "glaeda-procs", "glaeda-local-guard", "glaeda-worktree-reclaim", "glaeda-worktree-reclaim-all", "glaeda-fleet-cas-prune",
                  "glaeda-seed-prefetch", "glaeda-git-mirror", "glaeda-lan-fetch", "glaeda-idle-warm", "glaeda-mini-health", "glaeda-idle-repair",
-                 "glaeda-update", "glaeda-gh", "glaeda-wallpaper-rotate", "glaeda-daemon-heal", "glaeda-disk-registry"):
+                 "glaeda-update", "glaeda-gh", "glaeda-wallpaper-rotate", "glaeda-daemon-heal", "glaeda-disk-registry",
+        "cmux_names.py")  # the rename's use counter, loaded from beside each glaeda-* tool:
         actions.append({"kind": "tool", "path": os.fspath(ctx.bin / name)})
         if name in TOOL_ALIASES:
             actions.append({"kind": "tool", "path": os.fspath(ctx.bin / TOOL_ALIASES[name])})
@@ -2613,4 +2642,14 @@ def git_revision() -> str | None:
 
 
 if __name__ == "__main__":
+    try:  # the rename to cmux-mini-setup (cmuxterm-hq docs/design/glaeda-into-cmux.md): an old-name use is counted, silently
+        import importlib.util as _cmux_names_util
+        import os.path as _cmux_names_path
+        _cmux_names_spec = _cmux_names_util.spec_from_file_location(
+            "cmux_names", _cmux_names_path.join(_cmux_names_path.dirname(_cmux_names_path.abspath(__file__)), "cmux_names.py"))
+        _cmux_names = _cmux_names_util.module_from_spec(_cmux_names_spec)
+        _cmux_names_spec.loader.exec_module(_cmux_names)
+        _cmux_names.count_old_name("glaeda-mini-setup", "cmux-mini-setup")
+    except Exception:  # noqa: BLE001  a missing or failing counter never costs the call
+        pass
     raise SystemExit(main())
