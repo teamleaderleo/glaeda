@@ -9915,6 +9915,7 @@ class VolumeCensusTest(unittest.TestCase):
         fs = gd.Fs(1, "/", 0, 100 * gd.GIB, 0, 0)
         real = gd.mounts_over
         with mock.patch.object(gd, "open_deleted_held", return_value=({"7": 2 * gd.GIB, "9": 2048}, 0)), \
+                mock.patch.object(gd, "other_tenant_bytes", return_value=[]), \
                 mock.patch.object(gd, "mounts_over", lambda m: real(m, str(info))):
             label = gd.linux_gap_residual(fs, 50 * gd.GIB)
         self.assertTrue(label.startswith("open-deleted 2.0G measured in /proc (top holders: pid 7 2.0G)"), label)
@@ -9922,6 +9923,31 @@ class VolumeCensusTest(unittest.TestCase):
                       label)
         self.assertNotIn("pid 9", label)  # a few KB is no holder worth naming
         self.assertEqual(gd.linux_gap_residual(fs, 0), gd.OPEN_DELETED)
+
+    def test_a_linux_gap_names_the_other_tenants_on_the_disk(self) -> None:
+        # hosted#1796: owned boxes filled while the gap said only "under mount points or unmeasured"
+        fs = gd.Fs(1, "/", 0, 245 * gd.GIB, 0, 0)
+        rows = [("/home/runner*", 75 * gd.GIB), ("/var/lib/cmux-vmd", 31 * gd.GIB)]
+        with mock.patch.object(gd, "open_deleted_held", return_value=({}, 0)), \
+                mock.patch.object(gd, "other_tenant_bytes", return_value=rows), \
+                mock.patch.object(gd, "mounts_over", return_value=collections.Counter()):
+            label = gd.linux_gap_residual(fs, 110 * gd.GIB)
+        self.assertIn("other tenants /home/runner* 75.0G, /var/lib/cmux-vmd 31.0G", label)
+        self.assertIn("4.0G under mount points or unmeasured", label)
+
+    def test_other_tenant_sizes_sum_runner_homes_and_cache(self) -> None:
+        fs = gd.Fs(7, "/", 0, 245 * gd.GIB, 0, 0)
+        cache = self.root / "other-tenants.json"
+        sizes = {"/home/runner": 3 * gd.GIB, "/home/runner2": 5 * gd.GIB, "/var/lib/docker": 512 * 2**20}
+        with mock.patch.object(gd, "OTHER_TENANT_CACHE", cache), mock.patch.object(gd, "DARWIN", False), \
+                mock.patch.object(gd, "_other_tenant_roots", return_value=list(sizes)), \
+                mock.patch.object(gd, "sudo_reads", return_value=True), \
+                mock.patch.object(gd, "_sudo_du_bytes", side_effect=sizes.get) as du:
+            self.assertEqual(gd.other_tenant_bytes(fs, now=1000.0), [("/home/runner*", 8 * gd.GIB)])
+            self.assertEqual(gd.other_tenant_bytes(fs, now=2000.0), [("/home/runner*", 8 * gd.GIB)])
+            self.assertEqual(du.call_count, 3)  # the second read came from the cache
+            gd.other_tenant_bytes(fs, now=1000.0 + gd.OTHER_TENANT_CACHE_S + 1)
+            self.assertEqual(du.call_count, 6)
 
     def test_open_deleted_counts_a_held_file_once(self) -> None:
         held = self.write("held", 4096 * 8)

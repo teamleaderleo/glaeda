@@ -14774,6 +14774,68 @@ def mounts_over(mount: str, mountinfo: str = "/proc/self/mountinfo") -> collecti
     return collections.Counter(kind for _, parent, point, kind in rows if parent in ids and point != mount)
 
 
+# hosted#1796: three owned OVH boxes filled while glaeda-disk named 45-64 GiB only "under mount points or unmeasured".
+# An owned box shares its one disk with tenants this account's families never size: pool.sh's CI runners
+# (/home/runner, /home/runnerN, /home/ghrun), cmux-vmd's machines and snapshots, docker, and the git mirror. Each is
+# sized as root (`sudo -n du -xs`, bounded) when sudo needs no password, cached OTHER_TENANT_CACHE_S, and named in
+# the gap with its bytes, so the gap says which tenant grew. It never deletes: each tenant has its own cleaner.
+OTHER_TENANT_GLOBS = ("/home/runner", "/home/runner[0-9]*", "/home/ghrun", "/var/lib/cmux-vmd", "/var/lib/docker",
+                      "/var/lib/cmux-git", "/srv/cmux-owned", "/var/lib/lane-data.img")
+OTHER_TENANT_CACHE = HOME / ".cache/glaeda-disk/other-tenants.json"
+OTHER_TENANT_CACHE_S = 6 * 3600
+OTHER_TENANT_DU_TIMEOUT_S = 90
+
+
+def _other_tenant_roots(dev: int) -> list[str]:
+    roots = []
+    for pattern in OTHER_TENANT_GLOBS:
+        for path in sorted(glob.glob(pattern)) if any(c in pattern for c in "*?[") else [pattern]:
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if st.st_dev == dev and not stat.S_ISLNK(st.st_mode) and not Path(HOME).is_relative_to(path):
+                roots.append(path)
+    return roots
+
+
+def _sudo_du_bytes(path: str) -> int | None:
+    try:
+        out = subprocess.run(["sudo", "-n", "timeout", "-k", "5", str(OTHER_TENANT_DU_TIMEOUT_S), "du", "-xsB1", path],
+                             capture_output=True, text=True, timeout=OTHER_TENANT_DU_TIMEOUT_S + 15)
+        return int(out.stdout.split()[0]) if out.returncode == 0 and out.stdout else None
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
+def other_tenant_bytes(fs: "Fs", now: float | None = None) -> list[tuple[str, int]]:
+    """Bytes of each other tenant's root on this filesystem, largest first, runner homes summed as one row."""
+    if DARWIN:
+        return []
+    now = time.time() if now is None else now
+    try:
+        cached = json.loads(OTHER_TENANT_CACHE.read_text())
+        if cached.get("dev") == fs.dev and now - float(cached.get("at", 0)) < OTHER_TENANT_CACHE_S:
+            return [(r, int(b)) for r, b in cached.get("rows", [])]
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    roots = _other_tenant_roots(fs.dev)
+    if not roots or not sudo_reads():
+        return []
+    sizes: dict[str, int] = {}
+    for root in roots:
+        size = _sudo_du_bytes(root)
+        if size is None:
+            continue
+        name = "/home/runner*" if re.fullmatch(r"/home/runner[0-9]*", root) else root
+        sizes[name] = sizes.get(name, 0) + size
+    rows = sorted(((r, b) for r, b in sizes.items() if b >= 2**30), key=lambda rb: -rb[1])
+    with contextlib.suppress(OSError):
+        OTHER_TENANT_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        OTHER_TENANT_CACHE.write_text(json.dumps({"dev": fs.dev, "at": now, "rows": rows}))
+    return rows
+
+
 def linux_gap_residual(fs: "Fs", gap: int, shown: int = 3) -> str:
     """Name a Linux volume's gap by measuring it: open-deleted bytes from /proc with their top holders,
     and the rest as bytes under this filesystem's mount points or unmeasured."""
@@ -14786,6 +14848,11 @@ def linux_gap_residual(fs: "Fs", gap: int, shown: int = 3) -> str:
              + (f" (top holders: {', '.join(f'pid {p} {gib(b).strip()}' for p, b in top)})" if top else "")
              + (f", {denied} pids unreadable" if denied else "")]
     rest = max(0, gap - total)
+    if rest:
+        named = other_tenant_bytes(fs)
+        if named:
+            parts.append("other tenants " + ", ".join(f"{root} {gib(b).strip()}" for root, b in named[:shown + 2]))
+            rest = max(0, rest - sum(b for _, b in named))
     if rest:
         over = mounts_over(fs.mount)
         kinds = ", ".join(f"{n} {k}" for k, n in over.most_common(4))
