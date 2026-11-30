@@ -1041,7 +1041,7 @@ class MiniSetupTest(unittest.TestCase):
     def test_the_gh_daemon_unit_never_parks_in_failed_and_rows_each_stop(self) -> None:
         # A crash that met a repair's own restart hit systemd's default start limit (5 in 10 s): the
         # unit sat in failed with Restart=always never running again. Each stop leaves a row too.
-        text = (ROOT / "ops/systemd/glaeda-gh.service").read_text()
+        text = (ROOT / "ops/systemd/cmux-gh.service").read_text()
         unit, service = text.split("[Service]", 1)
         self.assertIn("\nStartLimitIntervalSec=0\n", unit)
         self.assertIn("\nRestart=always\n", service)
@@ -1072,7 +1072,7 @@ class MiniSetupTest(unittest.TestCase):
             self.assertEqual((units / name).read_bytes(), expected, name)
         self.assertIn(
             b"Environment=PATH=%h/.local/lib/gh-quota/bin:%h/.local/bin:",
-            (units / "glaeda-gh.service").read_bytes(),
+            (units / "cmux-gh.service").read_bytes(),
         )
         for name in ("glaeda-disk", "glaeda-worktree-reclaim", "glaeda-worktree-reclaim-all"):
             self.assertTrue(os.access(self.home / ".local/bin" / name, os.X_OK), name)
@@ -1096,7 +1096,7 @@ class MiniSetupTest(unittest.TestCase):
         self.assertTrue(receipt["ready"], receipt["blocking"])
         self.assertEqual(receipt["profile"], "update")
         self.assertEqual(sorted(p.name for p in unrelated.parent.iterdir()),
-                         ["glaeda-custom.service", "glaeda-update.service", "glaeda-update.timer"])
+                         ["glaeda-custom.service", "cmux-update.service", "cmux-update.timer"])
         self.assertEqual(unrelated.read_bytes(), before)
         self.assertEqual(sorted(p.name for p in (self.home / ".local/bin").iterdir()), ["glaeda-update"])
         config = json.loads((self.home / ".config/glaeda/update.json").read_text())
@@ -1170,9 +1170,9 @@ class MiniSetupTest(unittest.TestCase):
         self.assertTrue(receipt["ready"], receipt["blocking"])
         units = self.home / ".config/systemd/user"
         self.assertEqual(sorted(p.name for p in units.iterdir()),
-                         ["glaeda-disk-pressure.service", "glaeda-disk-pressure.timer", "glaeda-gh.service",
-                          "glaeda-update.service", "glaeda-update.timer"])
-        self.assertNotIn("--idle", (units / "glaeda-disk-pressure.service").read_text())
+                         ["cmux-disk-pressure.service", "cmux-disk-pressure.timer", "cmux-gh.service",
+                          "cmux-update.service", "cmux-update.timer"])
+        self.assertNotIn("--idle", (units / "cmux-disk-pressure.service").read_text())
         self.assertEqual(sorted(p.name for p in (self.home / ".local/bin").iterdir()),
                          ["cmux-disk", "cmux-gh", "disk-pressure.sh", "glaeda-disk", "glaeda-gh", "glaeda-update"])
         config = json.loads((self.home / ".config/glaeda/update.json").read_text())
@@ -1229,8 +1229,8 @@ class MiniSetupTest(unittest.TestCase):
                                       "--reclaim-binary", os.fspath(self.reclaim), "--role", "fleet-mini",
                                       "--apply"]), 0)
         units = self.home / ".config/systemd/user"
-        self.assertFalse((units / "glaeda-projects-tidy.service").exists())
-        self.assertFalse((units / "glaeda-projects-tidy.timer").exists())
+        self.assertFalse((units / "cmux-projects-tidy.service").exists())
+        self.assertFalse((units / "cmux-projects-tidy.timer").exists())
 
     def test_fleet_role_update_config_uses_valid_single_argument(self) -> None:
         ctx = self.ctx_for_steps()
@@ -1247,12 +1247,12 @@ class MiniSetupTest(unittest.TestCase):
         self.linux()
         self.invoke("--apply")
         units = self.home / ".config/systemd/user"
-        (units / "glaeda-disk-pressure.timer").write_text("[Timer]\nOnCalendar=daily\n")
+        (units / "cmux-disk-pressure.timer").write_text("[Timer]\nOnCalendar=daily\n")
         receipt = self.invoke("--uninstall", "--apply")
         by_path = {Path(a["path"]).name: a["state"] for a in receipt["actions"] if a["kind"] == "agent"}
-        self.assertEqual(by_path["glaeda-disk-pressure.timer"], "kept")
-        self.assertEqual(by_path["glaeda-worktree-reclaim.timer"], "remove")
-        self.assertEqual([p.name for p in units.iterdir()], ["glaeda-disk-pressure.timer"])
+        self.assertEqual(by_path["cmux-disk-pressure.timer"], "kept")
+        self.assertEqual(by_path["cmux-worktree-reclaim.timer"], "remove")
+        self.assertEqual([p.name for p in units.iterdir()], ["cmux-disk-pressure.timer"])
 
     def test_linux_reclaim_units_block_without_a_reclaim_binary(self) -> None:
         self.linux()
@@ -1261,8 +1261,8 @@ class MiniSetupTest(unittest.TestCase):
             ms.main(["--output", "json", "--python", "/usr/bin/python3", "--apply"])
         receipt = json.loads(out.getvalue())
         states = {a.get("label"): a["state"] for a in receipt["actions"] if a["kind"] == "agent"}
-        self.assertEqual(states["glaeda-worktree-reclaim.timer"], "blocked")
-        self.assertEqual(states["glaeda-disk-pressure.timer"], "create")
+        self.assertEqual(states["cmux-worktree-reclaim.timer"], "blocked")
+        self.assertEqual(states["cmux-disk-pressure.timer"], "create")
 
     def test_linux_activation_reloads_then_enables_or_restarts_timers(self) -> None:
         self.linux()
@@ -1279,30 +1279,30 @@ class MiniSetupTest(unittest.TestCase):
             return {"kind": "agent", "label": label, "state": state, "applied": applied, "loaded": loaded}
 
         actions = [
-            agent("glaeda-disk-pressure.service", "unchanged", False, None),
-            agent("glaeda-disk-pressure.timer", "unchanged", False, True),  # running, untouched: left alone
-            agent("glaeda-worktree-reclaim.service", "update", True, None),
-            agent("glaeda-worktree-reclaim.timer", "unchanged", False, True),  # its service changed
+            agent("cmux-disk-pressure.service", "unchanged", False, None),
+            agent("cmux-disk-pressure.timer", "unchanged", False, True),  # running, untouched: left alone
+            agent("cmux-worktree-reclaim.service", "update", True, None),
+            agent("cmux-worktree-reclaim.timer", "unchanged", False, True),  # its service changed
         ]
         with mock.patch.object(ms, "run", systemctl_run), mock.patch.object(ms, "systemctl", lambda: "systemctl"):
             ms.activate_systemd(ctx, actions)
         self.assertEqual(commands, [
             ["--user", "daemon-reload"],
-            ["--user", "restart", "glaeda-worktree-reclaim.timer"],
-            ["--user", "enable", "glaeda-worktree-reclaim.timer"],
+            ["--user", "restart", "cmux-worktree-reclaim.timer"],
+            ["--user", "enable", "cmux-worktree-reclaim.timer"],
         ])
         commands.clear()
-        fresh = [agent("glaeda-disk-pressure.timer", "create", True, False),
-                 agent("glaeda-worktree-reclaim.timer", "blocked", False, False)]
+        fresh = [agent("cmux-disk-pressure.timer", "create", True, False),
+                 agent("cmux-worktree-reclaim.timer", "blocked", False, False)]
         with mock.patch.object(ms, "run", systemctl_run), mock.patch.object(ms, "systemctl", lambda: "systemctl"):
             ms.activate_systemd(ctx, fresh)
         self.assertEqual(commands, [["--user", "daemon-reload"],
-                                    ["--user", "enable", "--now", "glaeda-disk-pressure.timer"]])
+                                    ["--user", "enable", "--now", "cmux-disk-pressure.timer"]])
         commands.clear()
         # the long-running glaeda-gh service has no timer: it is enabled and started itself
         with mock.patch.object(ms, "run", systemctl_run), mock.patch.object(ms, "systemctl", lambda: "systemctl"):
-            ms.activate_systemd(ctx, [agent("glaeda-gh.service", "create", True, False)])
-        self.assertEqual(commands, [["--user", "daemon-reload"], ["--user", "enable", "--now", "glaeda-gh.service"]])
+            ms.activate_systemd(ctx, [agent("cmux-gh.service", "create", True, False)])
+        self.assertEqual(commands, [["--user", "daemon-reload"], ["--user", "enable", "--now", "cmux-gh.service"]])
 
     def test_linux_activation_failure_fails_the_run(self) -> None:
         self.linux()
@@ -1313,9 +1313,9 @@ class MiniSetupTest(unittest.TestCase):
         def refusing_run(argv, *args, **kwargs):
             return (1, "Failed to enable unit") if "enable" in argv else (0, "")
 
-        blocked = {"kind": "agent", "label": "glaeda-worktree-reclaim.timer", "state": "blocked",
+        blocked = {"kind": "agent", "label": "cmux-worktree-reclaim.timer", "state": "blocked",
                    "applied": False, "loaded": False, "note": "glaeda-worktree-reclaim could not be installed"}
-        timer = {"kind": "agent", "label": "glaeda-disk-pressure.timer", "state": "create",
+        timer = {"kind": "agent", "label": "cmux-disk-pressure.timer", "state": "create",
                  "applied": True, "loaded": False}
         with mock.patch.object(ms, "run", refusing_run):
             ms.activate_systemd(ctx, [timer, blocked])
@@ -1339,9 +1339,9 @@ class MiniSetupTest(unittest.TestCase):
             actions = ms.plan_uninstall(ctx)
             commands.clear()
             ms.apply_uninstall(ctx, actions)
-        self.assertIn(["--user", "disable", "--now", "glaeda-worktree-reclaim.timer"], commands)
-        self.assertIn(["--user", "stop", "glaeda-worktree-reclaim.service"], commands)
-        self.assertIn(["--user", "disable", "--now", "glaeda-gh.service"], commands)
+        self.assertIn(["--user", "disable", "--now", "cmux-worktree-reclaim.timer"], commands)
+        self.assertIn(["--user", "stop", "cmux-worktree-reclaim.service"], commands)
+        self.assertIn(["--user", "disable", "--now", "cmux-gh.service"], commands)
         self.assertEqual(commands[-1], ["--user", "daemon-reload"])
 
     def test_ota_updater_installed_and_ring_written_once(self) -> None:
@@ -1519,7 +1519,7 @@ class MiniSetupTest(unittest.TestCase):
         deleted it after every sync, and a run whose unit vanished mid-sweep died at the default start timeout."""
         for platform, marker, reclaim in (
                 ("linux", ".config/systemd/user/ai.leo-workspace.hygiene-reconciler.timer",
-                 {"glaeda-worktree-reclaim.service", "glaeda-worktree-reclaim.timer"}),
+                 {"cmux-worktree-reclaim.service", "cmux-worktree-reclaim.timer"}),
                 ("macos", "Library/LaunchAgents/ai.leo-workspace.hygiene-reconciler.plist",
                  {"com.teamleaderleo.glaeda.worktree-reclaim"})):
             with self.subTest(platform=platform):
@@ -1534,7 +1534,7 @@ class MiniSetupTest(unittest.TestCase):
                     path.unlink()
                 self.assertFalse(reclaim & names)
                 self.assertTrue(names)  # the rest of the profile stays
-        unit = (ms.REPO / "ops/systemd/glaeda-worktree-reclaim.service").read_text()
+        unit = (ms.REPO / "ops/systemd/cmux-worktree-reclaim.service").read_text()
         self.assertIn("TimeoutStartSec=", unit)
 
     def test_macos_disk_pressure_agent_is_left_to_the_hygiene_reconciler_where_it_is_installed(self) -> None:
@@ -1550,7 +1550,7 @@ class MiniSetupTest(unittest.TestCase):
                     ("macos", "Library/LaunchAgents/ai.leo-workspace.hygiene-reconciler.plist",
                      {"com.teamleaderleo.glaeda.disk-pressure"}, retired_on_macos),
                     ("linux", ".config/systemd/user/ai.leo-workspace.hygiene-reconciler.timer",
-                     {"glaeda-disk-pressure.timer"}, {"glaeda-worktree-reclaim.service", "glaeda-worktree-reclaim.timer"})):
+                     {"cmux-disk-pressure.timer"}, {"cmux-worktree-reclaim.service", "cmux-worktree-reclaim.timer"})):
                 with self.subTest(platform=platform, gh_only=gh_only):
                     ctx = ms.Context(self.home, gh_only, "/usr/bin/python3", True, self.reclaim, None, None,
                                      ms.CMUX_XCODE_APP, 50, hygiene_only=True, platform_name=platform)
@@ -1574,7 +1574,7 @@ class MiniSetupTest(unittest.TestCase):
                     self.assertFalse(left_out & names)
                     self.assertEqual(removed, without & left_out)
                     if platform == "linux" and not gh_only:
-                        self.assertIn("glaeda-disk-pressure.timer", names)
+                        self.assertIn("cmux-disk-pressure.timer", names)
 
     def test_git_below_2_55_is_installed_with_our_brew_or_handed_to_the_operator(self) -> None:
         ctx = ms.Context(self.home, False, "/usr/bin/python3", True, self.reclaim, None, None,
