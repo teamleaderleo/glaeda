@@ -3565,6 +3565,10 @@ ONCE_DRAIN_MARKER = re.compile(r"([1-9][0-9]*)-[0-9]+-[a-z_][a-z0-9_-]*-drain")
 # runner take a new job on every cycle, so the host was never free. A build waiter with no such bound is still
 # waived (the 2026-10-26 incident above).
 ONBOARD_WAITER_MARKER = re.compile(r"([1-9][0-9]*)-onboard")
+# An onboard waiter older than this is no longer honoured always: host_drain removes its own entry at 15300 s, so a
+# older one outlived every bound (a caller that never closed its stdin; 2026-11-30, 10 Macs claim-paused 1.5-18 h)
+# and is waived like any other build waiter.
+ONBOARD_WAITER_MAX_AGE_S = 15300 + 600
 WAITER_SPANS_FILE = "fleet-waiter-spans.json"  # in the state dir, shared by every runner's gate and job-started
 # Nightly jobs come first on the fleet (Leo, 2026-10-27): a nightly-tier job is admitted ahead of a waiting fleet build
 # (take_capacity), and each such admission counts against NIGHTLY_WAITER_PASSES per waiter, which the nightly slot's
@@ -11988,10 +11992,11 @@ def drain_lock_waiters(path: str) -> set[int]:
     return found
 
 
-def onboard_lock_waiters(path: str) -> set[int]:
+def onboard_lock_waiters(path: str, now: float | None = None) -> set[int]:
     """The pids whose host.lock.waiters entry is an onboard waiter's (ONBOARD_WAITER_MARKER), a regular file whose
-    pid lives. Read only."""
+    pid lives and which is younger than ONBOARD_WAITER_MAX_AGE_S (by mtime, the registration). Read only."""
     found: set[int] = set()
+    now = time.time() if now is None else now
     directory = Path(path + ".waiters")
     try:
         if directory.is_symlink():
@@ -12001,7 +12006,8 @@ def onboard_lock_waiters(path: str) -> set[int]:
                 if i >= 1024:
                     break
                 match = ONBOARD_WAITER_MARKER.fullmatch(entry.name)
-                if match and entry.is_file(follow_symlinks=False) and pid_alive(int(match.group(1))):
+                if match and entry.is_file(follow_symlinks=False) and pid_alive(int(match.group(1))) \
+                        and now - entry.stat(follow_symlinks=False).st_mtime < ONBOARD_WAITER_MAX_AGE_S:
                     found.add(int(match.group(1)))
     except OSError:
         pass

@@ -5643,6 +5643,12 @@ class StartDrainTest(unittest.TestCase):
         self.assertIsNone(proc)
         self.assertNotIn("could not", out)
 
+    def test_the_holder_gets_a_bound_and_unlinks_at_it(self) -> None:
+        with mock.patch.object(mf.subprocess, "Popen") as popen:
+            mf.start_drain({"hosts": {"h": {"ssh_user": "u"}}}, "h", 123)
+        self.assertIn("host_drain 123", popen.call_args.args[0][-1])
+        self.assertIn("alarm(", mf.FIX_LIBRARY.read_text())
+
     def test_gate_hosts_respawns_a_drain_whose_ssh_ended(self) -> None:
         dead, live = mock.Mock(), mock.Mock()
         dead.poll.return_value = 255
@@ -5654,7 +5660,7 @@ class StartDrainTest(unittest.TestCase):
                 mock.patch.object(mf, "start_drain", return_value=live) as start, \
                 mock.patch.object(mf.time, "sleep"), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             self.assertEqual(mf.gate_hosts({}, ["a"], wait=True, poll=0, drains=drains), {})
-        start.assert_called_once_with({}, "a")
+        self.assertEqual(start.call_args.args[:2], ({}, "a"))
         self.assertIs(drains["a"], live)
         self.assertIn("a: the drain ssh ended (exit 255); holding new jobs off again", out.getvalue())
 

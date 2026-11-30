@@ -76,20 +76,23 @@ host_check() {  # [reservation]: exit 0 when the host is free, 20 (and why on st
   say "free"
 }
 
-host_drain() {  # hold new jobs off the fleet host lock until stdin closes (glaeda-mini-fleet onboard --wait)
+host_drain() {  # [max seconds]: hold new jobs off the fleet host lock until stdin closes (glaeda-mini-fleet onboard --wait)
   # A host.lock.waiters entry <pid>-onboard, live while perl's pid is: the build worker then leases no new job or
   # step here, and what runs finishes, so the lock frees between jobs. It takes no lock itself. The caller closes
-  # stdin (or its ssh drops) to remove the entry; no waiters dir means nothing to drain.
+  # stdin (or its ssh drops) to remove the entry; no waiters dir means nothing to drain. It also removes the entry
+  # itself after max seconds (default 15300, the caller's 4 h --wait limit and slack): perl exits only on stdin EOF,
+  # so a caller that never closes it (a run busy on other hosts, or an orphan under a live sshd) held a Mac forever.
   [ -d "$GLAEDA_FLEET_DIR/host.lock.waiters" ] || { say "no host.lock.waiters here, nothing to drain"; return 0; }
   perl -e '
     my $waiter = "$ARGV[0]/host.lock.waiters/$$-onboard";
     open(my $w, ">", $waiter) or do { print STDERR "glaeda-mini-fleet: cannot write $waiter ($!)\n"; exit 3 };
     close($w);
-    $SIG{$_} = sub { unlink $waiter; exit 0 } for qw(TERM INT HUP);
+    $SIG{$_} = sub { unlink $waiter; exit 0 } for qw(TERM INT HUP ALRM);
+    alarm($ARGV[1] =~ /^[1-9][0-9]*$/ ? $ARGV[1] : 15300);
     $| = 1; print "draining\n";
     my $buf; 1 while sysread(STDIN, $buf, 4096);
     unlink $waiter;
-  ' "$GLAEDA_FLEET_DIR"
+  ' "$GLAEDA_FLEET_DIR" "${1:-}"
 }
 
 # One changing step at a time per host: an SSH timeout on the operator side does not stop the remote

@@ -11853,6 +11853,12 @@ class GateTest(unittest.TestCase):
         self.assertEqual(onboards, {55})
         with mock.patch.object(hook, "pid_alive", return_value=False):
             self.assertEqual(hook.onboard_lock_waiters(os.fspath(self.lock)), set())
+        # One registered longer ago than host_drain's own bound outlived every caller: not honoured for ever.
+        old = time.time() - hook.ONBOARD_WAITER_MAX_AGE_S - 60
+        os.utime(waiters / "55-onboard", (old, old))
+        with mock.patch.object(hook, "pid_alive", return_value=True):
+            self.assertEqual(hook.onboard_lock_waiters(os.fspath(self.lock)), set())
+        os.utime(waiters / "55-onboard")
         t0, notes = 9_000_000.0, []
         for t in range(0, 4 * 3600, 30):
             owed = hook.bounded_waiters(self.state, [44, 55], now=t0 + t, log=notes.append,

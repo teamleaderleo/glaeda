@@ -3602,6 +3602,7 @@ def host_check(manifest: dict[str, Any], name: str) -> str | None:
 
 
 DRAIN_CONFIRM_SECONDS = 20
+DRAIN_SLACK_SECONDS = 900  # the holder outlives the wait limit by this much, so the caller's own close comes first
 
 
 def drain_exit(proc: Any) -> int | None:
@@ -3610,18 +3611,23 @@ def drain_exit(proc: Any) -> int | None:
     return code if isinstance(code, int) else None
 
 
-def start_drain(manifest: dict[str, Any], name: str) -> Any:
+def start_drain(manifest: dict[str, Any], name: str, seconds: int | None = None) -> Any:
     """A host.lock.waiters entry on the host, so its build worker leases no new job while the running ones finish.
 
     The entry lives while the returned ssh does: close_drains ends it. None when ssh cannot start or the remote
     holder never says "draining" (host_drain prints it once the waiter file exists). 2026-11-29: repair --wait on
     two fleet minis from an operator Mac with a read-only ~/.ssh and no MINI_OPS_SSH_CONFIG; ssh's ControlPath bind
     failed, the drain ssh died at once, this said "holding new jobs off" anyway, and both hosts admitted new jobs
-    for 68 minutes with no waiter entry. So a drain counts only once the holder confirms."""
+    for 68 minutes with no waiter entry. So a drain counts only once the holder confirms.
+
+    seconds: the holder removes its own entry after this long, whatever this process does (DRAIN_SLACK_SECONDS
+    past the wait limit by default): a run busy on other hosts never closed a skipped host's drain, and 10 Macs sat
+    claim-paused for 1.5 h to 18 h, 2026-11-30."""
     try:
         proc = subprocess.Popen([*ssh_argv(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30",
                                  *host_ssh_options(manifest, name), "-l", host_ssh_user(manifest, name), name,
-                                 remote_command(library_command("host_drain", [], keep_stdin=True))],
+                                 remote_command(library_command("host_drain", [str(seconds or HOLD_WAIT_SECONDS + DRAIN_SLACK_SECONDS)],
+                                                                keep_stdin=True))],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         return None
@@ -3699,7 +3705,7 @@ def gate_hosts(manifest: dict[str, Any], names: list[str], wait: bool = False,
                 # its ssh dropped, so the waiter entry is gone and the host leases jobs again: hold it off anew
                 say(f"{h}: the drain ssh ended (exit {drain_exit(drains.pop(h))}); holding new jobs off again")
             if drains is not None and h not in drains and why.startswith(BUSY_HOST_LOCK):
-                proc = start_drain(manifest, h)
+                proc = start_drain(manifest, h, int(max(0.0, deadline - time.monotonic())) + DRAIN_SLACK_SECONDS)
                 if proc:
                     drains[h] = proc
                     say(f"{h}: holding new jobs off (host.lock.waiters entry) until its upgrade ends")
@@ -5020,6 +5026,9 @@ def onboard_run(manifest: dict[str, Any], wanted: list[str] | None, yes: bool, s
     # continues only when its one need is adopting the class receipt (a file write), else it is skipped as held below.
     beside = {h: why for h, why in held.items() if acceptance == "class" and why.startswith(BUSY_HOST_LOCK)}
     held = {h: why for h, why in held.items() if h not in beside}
+    # A skipped host's waiting is over: its waiter entry goes now, not when the whole run ends (the rest of the run
+    # took hours with each skipped Mac claim-paused).
+    close_drain(drains, sorted(held))
     rows.update({h: new_row(manifest, h, f"held: {why}, skipped", step="gate") for h, why in held.items()})
     for name in targets:
         record(name, f"gate: held: {held[name]}, skipped" if name in held else "gate: free; preflight")
@@ -5759,6 +5768,8 @@ def upgrade_run(manifest: dict[str, Any], manifest_path: Path, wanted: list[str]
                           stop_when_free=True)
         free = [h for h in pending if h not in held]
         final = not (waiting and held and free)
+        if final:
+            close_drain(drains, sorted(held))  # skipped for good: no reason to keep it claim-paused
         for name, why in held.items():
             if not waiting and name in chosen.values():
                 raise Failure(f"--seed-per-class {name} is held ({why}); pick another or pass --wait")
