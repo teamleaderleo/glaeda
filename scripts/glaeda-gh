@@ -34112,18 +34112,31 @@ def lock_replaced(lock: Any) -> bool:
     return (here.st_dev, here.st_ino) != (mine.st_dev, mine.st_ino)
 
 
-SYSTEMD_UNIT = "glaeda-gh.service"
+# The unit's name since 2026-11-30 (Leo: "we can start transitioning to cmux-aliased names and whatnot"); its file
+# names the old one as Alias=, so systemctl resolves either. A host glaeda-mini-setup has not migrated yet still has
+# only the old unit, and the cgroup there carries the old name.
+SYSTEMD_UNIT = "cmux-gh.service"
+LEGACY_SYSTEMD_UNIT = "glaeda-gh.service"
+
+
+def systemd_unit() -> str:
+    """The name to ask systemctl by: the cmux-* unit when it is installed (either name reaches it then), else the
+    old one."""
+    units = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user"
+    return SYSTEMD_UNIT if (units / SYSTEMD_UNIT).exists() or not (units / LEGACY_SYSTEMD_UNIT).exists() \
+        else LEGACY_SYSTEMD_UNIT
 
 
 def under_service() -> bool:
     """Whether this process is the service manager's glaeda-gh (launchd names its job in
-    XPC_SERVICE_NAME; systemd puts its unit in the process's cgroup)."""
+    XPC_SERVICE_NAME; systemd puts its unit in the process's cgroup, under either name)."""
     if os.environ.get("XPC_SERVICE_NAME") == LAUNCH_LABEL:
         return True
     try:
-        return SYSTEMD_UNIT in Path("/proc/self/cgroup").read_text()
+        cgroup = Path("/proc/self/cgroup").read_text()
     except OSError:
         return False
+    return SYSTEMD_UNIT in cgroup or LEGACY_SYSTEMD_UNIT in cgroup
 
 
 def service_loaded() -> bool:
@@ -34156,8 +34169,9 @@ def service_probed() -> bool:
                 return True
         return False
     else:
-        probes = [["systemctl", "--user", "--quiet", "is-enabled", SYSTEMD_UNIT],
-                  ["systemctl", "--user", "--quiet", "is-active", SYSTEMD_UNIT]]
+        unit = systemd_unit()
+        probes = [["systemctl", "--user", "--quiet", "is-enabled", unit],
+                  ["systemctl", "--user", "--quiet", "is-active", unit]]
     for probe in probes:
         try:
             if run_bounded(probe, 10).returncode == 0:
@@ -34169,7 +34183,7 @@ def service_probed() -> bool:
 
 def serve_refusal() -> str:
     where = (f"the LaunchAgent {LAUNCH_LABEL} is loaded" if sys.platform == "darwin"
-             else f"the systemd user unit {SYSTEMD_UNIT} is enabled")
+             else f"the systemd user unit {systemd_unit()} is enabled")
     return (f"serve: refusing to start: {where}, and it runs the daemon. A serve started from a shell only "
             "waits for its lock, or takes it and stops every session's waits when it hangs or its shell goes "
             "away (10-20). Do not run serve yourself. If the daemon is down or hung: "
@@ -34255,9 +34269,10 @@ def start_hint(restart: bool = False, domain: str | None = None) -> str:
         return (f"launchctl kickstart gui/$(id -u)/{LAUNCH_LABEL} (if launchctl cannot find the service, load it: "
                 f"launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{LAUNCH_LABEL}.plist). "
                 f"{LAUNCHCTL_ERROR_5}. Its log is ~/Library/Logs/glaeda-gh.err")
+    unit = systemd_unit().removesuffix(".service")
     if restart:
-        return "systemctl --user restart glaeda-gh"
-    return "systemctl --user start glaeda-gh (systemctl --user status glaeda-gh says why it stopped)"
+        return f"systemctl --user restart {unit}"
+    return f"systemctl --user start {unit} (systemctl --user status {unit} says why it stopped)"
 
 
 # Every client message names this one command, never launchctl or systemctl: on 10-20 about ten
@@ -34361,7 +34376,7 @@ def unit_active_for() -> tuple[float, int] | None:
     if sys.platform == "darwin":
         return None
     try:
-        result = run_bounded(["systemctl", "--user", "show", SYSTEMD_UNIT, "-p", "ActiveState",
+        result = run_bounded(["systemctl", "--user", "show", systemd_unit(), "-p", "ActiveState",
                               "-p", "ActiveEnterTimestampMonotonic", "-p", "MainPID"], SUBPROCESS_DEADLINE)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -45042,8 +45057,9 @@ def restart_service(hung: bool) -> tuple[bool, str]:
     """Restart (hung) or start the service once. (started, what was run)."""
     if sys.platform != "darwin":
         # a unit that hit its start limit refuses start and restart until this
-        run_bounded(["systemctl", "--user", "reset-failed", SYSTEMD_UNIT], SUBPROCESS_DEADLINE)
-        argv = ["systemctl", "--user", "restart" if hung else "start", SYSTEMD_UNIT]
+        unit = systemd_unit()
+        run_bounded(["systemctl", "--user", "reset-failed", unit], SUBPROCESS_DEADLINE)
+        argv = ["systemctl", "--user", "restart" if hung else "start", unit]
         result = run_bounded(argv, SUBPROCESS_DEADLINE)
         return result.returncode == 0, typed_line(argv)
     domain = launchd_domain()
