@@ -576,6 +576,19 @@ SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}")
 MAX_CLASS_RECEIPT_BYTES = 64 * 1024
 
 
+def receipt_rust_toolchain(receipt: bytes) -> str | None:
+    """The rustup toolchain name ('1.88.0') for the class receipt's toolchain.rustcVersion, named as the
+    runner hook does; None when the receipt names no parsable rustc."""
+    try:
+        doc = json.loads(receipt)
+    except ValueError:
+        return None
+    toolchain = doc.get("toolchain") if isinstance(doc, dict) else None
+    match = re.fullmatch(r"rustc (\d+\.\d+\.\d+)(?: .*)?",
+                         str(toolchain.get("rustcVersion") or "") if isinstance(toolchain, dict) else "")
+    return match.group(1) if match else None
+
+
 def read_class_receipt(value: str) -> bytes:
     """The class receipt's bytes; cmux_fleet.py checks everything in them."""
     if value == "-":
@@ -629,6 +642,11 @@ def main(argv: list[str] | None = None) -> int:
         except Stop as stop:
             print(f"glaeda-mini-enroll: {stop}", file=sys.stderr)
             return 2
+    if class_bytes is not None and (rust := receipt_rust_toolchain(class_bytes)):
+        # The shared rustup default is flipped by CI jobs; every child (bootstrap, renew, adopt) probes by name.
+        os.environ["RUSTUP_TOOLCHAIN"] = rust
+        print(f"glaeda-mini-enroll: probing rust as {rust} (RUSTUP_TOOLCHAIN) from the class receipt, "
+              "not the ambient rustup default", flush=True)
     paths = Paths(Path.home())
     cmux_root = args.cmux_root.expanduser().resolve()
     generation = paths.generation(args.source) if args.source else None

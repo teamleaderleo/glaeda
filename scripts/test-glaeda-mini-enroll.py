@@ -504,5 +504,61 @@ class BootstrapProblem(unittest.TestCase):
                          "bootstrap exited 1 without a verdict: Boom")
 
 
+class RustProbedByName(unittest.TestCase):
+    """glaeda#3314: a class adoption observes the receipt's rust, not the shared rustup default CI jobs flip."""
+    SHA = "sha256:" + "a" * 64
+    RECEIPT = {"toolchain": {"rustcVersion": "rustc 1.88.0 (6b00bc388 2025-06-23)"}}
+
+    def stubs(self, directory: Path) -> None:
+        # rustc/cargo/rustup answer for $RUSTUP_TOOLCHAIN, else for the "default" 1.95.0.
+        for tool in ("rustc", "cargo", "rustup"):
+            path = directory / tool
+            path.write_text(f'#!/bin/sh\nv="${{RUSTUP_TOOLCHAIN:-1.95.0}}"\necho "{tool} $v (stub)"\n', encoding="utf-8")
+            path.chmod(0o755)
+
+    def adopt(self, receipt: dict, ambient: dict[str, str]) -> tuple[str, int, str]:
+        import tempfile
+        import cmux_fleet
+        seen = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            self.stubs(Path(tmp))
+            base = {"PATH": f"{tmp}:/usr/bin:/bin", "HOME": tmp}
+
+            def adopt_class(*_args):
+                # What adopt-class-acceptance does: cmux_fleet's closed bootstrap environment, then the
+                # bootstrap's own probe.
+                with mock.patch.dict(os.environ, cmux_fleet.bootstrap_environment(), clear=True):
+                    seen["rustc"] = me.fleet_bootstrap.run([os.path.join(tmp, "rustc"), "--version"])
+
+            runner = mock.Mock()
+            runner.adopt_class.side_effect = adopt_class
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {**base, **ambient}, clear=True), \
+                 mock.patch.object(me, "DARWIN_REQUIRED", False), mock.patch.object(me, "pick_python", return_value="/py"), \
+                 mock.patch.object(me, "Runner", return_value=runner), mock.patch.object(me, "plan", return_value=["adopt-class"]), \
+                 mock.patch.object(me, "read_json", return_value=None), mock.patch.object(me.Path, "exists", return_value=False), \
+                 mock.patch.object(me, "read_class_receipt", return_value=json.dumps(receipt).encode()), \
+                 contextlib.redirect_stdout(out):
+                code = me.main(["--cmux-root", "/c", "--apply", "--node-id", "n", "--candidate", "/a", "--sha256", "s",
+                                "--source", "3" * 40, "--class-receipt", "-", "--class-receipt-sha256", self.SHA,
+                                "--fleet-class", "std"])
+        return seen["rustc"].strip(), code, out.getvalue()
+
+    def test_adoption_observes_the_receipts_rust_whatever_the_default(self) -> None:
+        for ambient in ({}, {"RUSTUP_TOOLCHAIN": "1.98.1"}):
+            with self.subTest(ambient=ambient):
+                rustc, code, out = self.adopt(self.RECEIPT, ambient)
+                self.assertEqual(code, 0)
+                self.assertEqual(rustc, "rustc 1.88.0 (stub)")
+                self.assertIn("probing rust as 1.88.0", out)
+
+    def test_a_receipt_without_a_parsable_rustc_changes_nothing(self) -> None:
+        for receipt in ({}, {"toolchain": {"rustcVersion": "rustc nightly"}}, {"toolchain": "x"}):
+            with self.subTest(receipt=receipt):
+                rustc, code, out = self.adopt(receipt, {})
+                self.assertEqual(rustc, "rustc 1.95.0 (stub)")
+                self.assertNotIn("probing rust as", out)
+
+
 if __name__ == "__main__":
     unittest.main()

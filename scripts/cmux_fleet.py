@@ -1990,6 +1990,10 @@ def bootstrap_environment() -> dict[str, str]:
         value = os.environ.get(name)
         if name != "PATH" and value:
             environment[name] = value
+    # Only the bootstrap's probes, not the accept-local build: glaeda-mini-enroll names the class receipt's
+    # rust here so the observation does not follow the shared rustup default.
+    if os.environ.get("RUSTUP_TOOLCHAIN"):
+        environment["RUSTUP_TOOLCHAIN"] = os.environ["RUSTUP_TOOLCHAIN"]
     return environment
 
 
