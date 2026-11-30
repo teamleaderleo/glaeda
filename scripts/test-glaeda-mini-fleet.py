@@ -5638,6 +5638,7 @@ class LanFallbackTests(unittest.TestCase):
 
     def test_only_a_silent_name_goes_to_its_lan_address(self):
         with mock.patch.object(mf.socket, "create_connection", side_effect=self.probe), \
+                mock.patch.object(mf, "system_ssh_include", return_value="Include /etc/ssh/ssh_config\n"), \
                 mock.patch.dict(os.environ, {"GLAEDA_MINI_FLEET_LAN": "1"}):
             path, names = mf.lan_fallback(self.MANIFEST, ["new", "up", "aws", "bare"])
         self.assertEqual(names, ["new"])
@@ -5645,6 +5646,29 @@ class LanFallbackTests(unittest.TestCase):
         self.assertIn("Host new\n  HostName 172.20.22.58\n  HostKeyAlias new\n", text)
         self.assertNotIn("Host up", text)
         self.assertTrue(text.rstrip().endswith("Include /etc/ssh/ssh_config"))
+
+    ROOT_OWNED = mock.Mock(st_uid=0, st_mode=0o100644)
+
+    def test_a_system_config_ssh_would_refuse_is_not_included(self):
+        """huge-blue maps root to nobody: an Include of its /etc/ssh/ssh_config failed every host's ssh."""
+        foreign = mock.Mock(st_uid=65534, st_mode=0o100644)
+        real_stat = os.stat
+        with mock.patch.object(mf.socket, "create_connection", side_effect=self.probe), \
+                mock.patch.object(mf.os, "stat", side_effect=lambda p, *a, **k: foreign if p == mf.SYSTEM_SSH_CONFIG
+                                  else real_stat(p, *a, **k)), \
+                mock.patch.dict(os.environ, {"GLAEDA_MINI_FLEET_LAN": "1"}):
+            path, names = mf.lan_fallback(self.MANIFEST, ["new"])
+        self.assertEqual(names, ["new"])
+        self.assertNotIn("/etc/ssh/ssh_config", Path(path).read_text())
+
+    def test_the_system_include_follows_ssh_own_permission_rule(self):
+        writable = mock.Mock(st_uid=0, st_mode=0o100666)
+        with mock.patch.object(mf.os, "stat", return_value=self.ROOT_OWNED):
+            self.assertEqual(mf.system_ssh_include(), "Include /etc/ssh/ssh_config\n")
+        with mock.patch.object(mf.os, "stat", return_value=writable):
+            self.assertEqual(mf.system_ssh_include(), "")
+        with mock.patch.object(mf.os, "stat", side_effect=FileNotFoundError()):
+            self.assertEqual(mf.system_ssh_include(), "")
 
     def test_nothing_when_every_name_answers_or_it_is_off(self):
         with mock.patch.object(mf.socket, "create_connection", return_value=mock.Mock()):
@@ -5681,7 +5705,8 @@ class SshConfigOverrideTests(unittest.TestCase):
     def test_the_lan_fallback_includes_it_in_place_of_the_home_config(self):
         with mock.patch.object(mf.socket, "create_connection", side_effect=OSError("timed out")), \
                 mock.patch.dict(os.environ, {"GLAEDA_MINI_FLEET_LAN": "1", "MINI_OPS_SSH_CONFIG": "/tmp/heal-ssh.conf"}):
-            path, names = mf.lan_fallback(self.MANIFEST, ["new"])
+            with mock.patch.object(mf, "system_ssh_include", return_value="Include /etc/ssh/ssh_config\n"):
+                path, names = mf.lan_fallback(self.MANIFEST, ["new"])
             self.assertEqual(names, ["new"])
             with mock.patch.object(mf, "SSH_LAN", ["-F", path]):
                 self.assertEqual(mf.ssh_argv(), [mf.SSH, "-F", path], "one -F: the LAN config, which includes it")

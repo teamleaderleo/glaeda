@@ -11078,7 +11078,7 @@ class LinuxLayoutTest(unittest.TestCase):
         for fam in fams.values():
             fam.root.mkdir(parents=True, exist_ok=True)
         keep = {"user-cache": ["glaeda", "glaeda-disk", "glaeda-fullapp", "glaeda-fleet-cas", "cmux-job",
-                               "huggingface", "codex-runtimes"],
+                               "huggingface", "codex-runtimes", "cmux-projection"],
                 "library-caches": ["glaeda", "cmux-next-ci", "PassKit", "tidy-branches", "CloudKit", "com.apple.Safari"]}
         for fid, names in keep.items():
             fam = fams.get(fid)
@@ -11087,6 +11087,25 @@ class LinuxLayoutTest(unittest.TestCase):
             for n in names:
                 self.assertTrue(n in fam.skip or n.startswith(fam.skip_prefixes), f"{fid}/{n}")
             self.assertTrue(fam.reclaimable)
+
+    def test_user_cache_never_judges_projection_keeps(self) -> None:
+        # A projected checkout's keep dir is its written files, not a cache: the survey must not list it,
+        # and must not start the whole-tree du that timed out into eviction_stuck.
+        keep = self.home / ".cache/cmux-projection/wt/manaflow-ai/cmux/lane--x-0123456789/real"
+        keep.mkdir(parents=True)
+        (keep / "edit.txt").write_text("uncommitted\n")
+        (self.home / ".cache/pip").mkdir(parents=True)
+        fam = next(f for f in gd.default_families() if f.id == "user-cache")
+        walked: list[str] = []
+        real_du = gd.du_bytes
+        def spy(path, **kw):
+            walked.append(str(path))
+            return real_du(path, **kw)
+        with mock.patch.object(gd, "du_bytes", spy):
+            items = {i.path for i in gd.survey([fam], 0, 0)}
+        projection = str(self.home / ".cache/cmux-projection")
+        self.assertNotIn(projection, items)
+        self.assertFalse([w for w in walked if w.startswith(projection)], walked)
 
     def test_linux_families(self) -> None:
         for rel in ("Projects/glaeda", "Projects/glaeda-worktrees/a", "Projects/botany-sim-worktrees/b",

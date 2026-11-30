@@ -6382,8 +6382,14 @@ def default_families(role: str = "fleet-mini") -> list[Family]:
         # while a Go build runs) stays recent. Any git data inside keeps it, as everywhere else.
         Family("user-cache", HOME / ".cache", True, "the tool re-downloads or rebuilds it",
                # glaeda* holds glaeda-gh daemon state, the minis' native cache root, fleet-cas deployments
-               # and benchmark receipts; huggingface keeps its token; codex-runtimes is an install
-               skip=("cmux-job", "huggingface", "codex-runtimes", JOURNEY_CACHE.parts[-1]), skip_prefixes=("glaeda",),
+               # and benchmark receipts; huggingface keeps its token; codex-runtimes is an install;
+               # cmux-projection holds the keep dirs of projected wt checkouts (<owner>/<repo>/<name>-<hash>/real is
+               # the checkout's written files), owned by leo-workspace tools/wt and reclaimed by worktree_reclaim
+               # once no worktree names them. As one cache item it was uncommitted checkout state judged as a
+               # cache, and its single du (16 GB, 112 checkouts on a lane host) outran DU_TIMEOUT_S every
+               # pass: eviction_stuck on a lane host, 2026-11-29, 13.1 GB never sized or owned.
+               skip=("cmux-job", "huggingface", "codex-runtimes", "cmux-projection", JOURNEY_CACHE.parts[-1]),
+               skip_prefixes=("glaeda",),
                owner="tools (XDG cache)", rebuild_minutes=5, pressure_only=role == "devbox", platform=host_cache_platform()),
         Family("library-caches", HOME / "Library/Caches", True, "the app re-downloads or rebuilds it",
                mirror_idle_hours=CMUX_JOB_MIRROR_HOURS if mirror_host else None, mirror_include=("cmux",),
