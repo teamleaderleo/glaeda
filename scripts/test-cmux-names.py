@@ -20,7 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 NAMES = {"glaeda-disk": "cmux-disk", "glaeda-procs": "cmux-procs", "glaeda-disk-registry": "cmux-disk-registry",
          "glaeda-idle-repair": "cmux-idle-repair", "glaeda-mini-health": "cmux-mini-health",
-         "glaeda-local-guard": "cmux-local-guard"}
+         "glaeda-local-guard": "cmux-local-guard", "glaeda-update": "cmux-update",
+         "glaeda-git-mirror": "cmux-git-mirror", "glaeda-fleet-cas-prune": "cmux-fleet-cas-prune",
+         "glaeda-route": "cmux-route", "glaeda-mini-setup": "cmux-mini-setup"}
 
 
 class CmuxNamesTest(unittest.TestCase):
@@ -33,7 +35,9 @@ class CmuxNamesTest(unittest.TestCase):
         for old, new in NAMES.items():
             shutil.copy2(SCRIPTS / old, self.bin / old)
             shutil.copy2(SCRIPTS / new, self.bin / new)
-        shutil.copy2(SCRIPTS / "intent.py", self.bin / "intent.py") if (SCRIPTS / "intent.py").is_file() else None
+        for module in SCRIPTS.glob("*.py"):  # route and mini-setup import their sibling modules, as they do in a release tree
+            if not module.name.startswith("test-"):
+                shutil.copy2(module, self.bin / module.name)
         self.env = {"HOME": os.fspath(self.home), "PATH": f"{self.bin}:/usr/bin:/bin"}
         self.state = self.home / ".local/state/cmux-names"
 

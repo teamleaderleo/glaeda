@@ -1458,6 +1458,7 @@ CMUX_NEXT_DRAIN_HOOK_SHA256 = frozenset({
     "46a93adb1df767f0ab880081fb4f91cf79122e77395e0669621cf43b3a0d0297",
     "f673fcf3ff0fa05157237a8018914e63bdc36eaf20e1d60b29a1ffcea1a07ecc",
     "9f07e825243c7b77bde78ac1b7efab4c6772b04074bfca7861b1babf150b56fa",
+    "cc123b36e57902b5196a4159dcbd7fc4cf4e9106107e3ed6a7d8a1e6cd41267c",
 })
 CMUX_NEXT_CI_PRESERVED_NAMES = frozenset({
     "SourcePackages", "ModuleCache.noindex", "SDKStatCaches.noindex",
@@ -3338,6 +3339,11 @@ SIM_DEVICE_FAMILY = "simulator-device-data"
 SIM_DEVICE_IDLE_HOURS = DEFAULT_AGE_HOURS  # since simctl's lastBootedAt
 SIM_DEVICE_MIN_BYTES = 512 * 1024 ** 2  # dataPathSize under this: a fresh or erased device, nothing to gain
 SIM_DEVICE_BUDGET_S = 300.0  # one pass erases for at most this long; the next pass continues
+# cmux CI's warm simulator pool (cmuxterm-hq build-fleet/cmd/worker/sim_warm.go, hq#42384) keeps slim simulators named
+# cmux-ci-warm booted in the build user's default set, for steps to lease. A free one is booted, so simctl refuses to
+# erase it, but one that crashed or is between shutdown and the worker's delete is the pool's own: the worker deletes
+# it and boots a fresh clone. Erasing it would race that and wipe a phone the pool may still hand out.
+SIM_WARM_PREFIX = "cmux-ci-warm"
 
 
 def _device_plist_age_hours(home: str, now: float) -> float | None:
@@ -3393,6 +3399,8 @@ def sim_device_items(devices: object, cmds: str, opened: frozenset[str], now: fl
             name = d.get("name")
             if not isinstance(name, str) or not name:
                 keep.append("its name cannot be read")
+            elif name.startswith(SIM_WARM_PREFIX):
+                keep.append("cmux CI's warm simulator pool owns it")
             if re.search(re.escape(udid), cmds, re.I) or (
                     isinstance(name, str) and name and re.search(
                         r"(?:^|[\s'\"=,])" + re.escape(name) + r"(?=$|[\s'\",])", cmds, re.M)):

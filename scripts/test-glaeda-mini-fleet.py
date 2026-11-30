@@ -104,6 +104,49 @@ class ManifestTests(unittest.TestCase):
     def test_example_loads(self) -> None:
         self.assertEqual(set(self.manifest["hosts"]), {"build-mini-1", "build-mini-2", "small-mini"})
 
+    def test_never_touch_inventory_is_never_selected_or_probed(self) -> None:
+        data = copy.deepcopy(self.manifest)
+        host = copy.deepcopy(data["hosts"]["build-mini-1"])
+        host.update({"hostname": "coordinator-mini", "node_id": "cmux-mac-099",
+                     "roles": [], "alias": "personal", "lan_ip": "192.0.2.34"})
+        host.setdefault("overrides", {})["apply"] = False
+        data["hosts"]["coordinator-mini"] = host
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.json"
+            path.write_text(json.dumps(data))
+            loaded = mf.load_manifest(path)
+        self.assertIn("coordinator-mini", loaded["hosts"])
+        self.assertNotIn("coordinator-mini", mf.select_hosts(loaded, None))
+        for name in ("coordinator-mini", "Coordinator-Mini.local", "personal"):
+            with self.subTest(name=name), self.assertRaisesRegex(mf.Failure, "never_touch"):
+                mf.select_hosts(loaded, [name])
+        with mock.patch.object(mf.socket, "create_connection") as connect:
+            self.assertEqual(mf.lan_fallback(loaded, ["coordinator-mini"]), (None, []))
+        connect.assert_not_called()
+        loaded["hosts"]["personal-entry"] = loaded["hosts"].pop("coordinator-mini")
+        loaded["hosts"]["personal-entry"]["hostname"] = "Coordinator-Mini.local"
+        self.assertNotIn("personal-entry", mf.select_hosts(loaded, None))
+        for name in ("personal-entry", "personal"):
+            with self.assertRaisesRegex(mf.Failure, "never_touch"):
+                mf.select_hosts(loaded, [name])
+        with mock.patch.object(mf.socket, "create_connection") as connect:
+            self.assertEqual(mf.lan_fallback(loaded, ["personal-entry"]), (None, []))
+        connect.assert_not_called()
+        with mock.patch.object(mf, "observe") as observe:
+            for name in ("personal-entry", "Coordinator-Mini.local", "personal"):
+                with self.assertRaisesRegex(mf.Failure, "never_touch"):
+                    mf.cmd_admit(Path("unused"), loaded, [name], None, "std", None, False)
+        observe.assert_not_called()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.json"
+            path.write_text(json.dumps(loaded))
+            mf.load_manifest(path)
+            for roles, apply in ((["ci-runner"], False), ([], True)):
+                loaded["hosts"]["personal-entry"].update({"roles": roles, "overrides": {"apply": apply}})
+                path.write_text(json.dumps(loaded))
+                with self.assertRaisesRegex(mf.Failure, "also in never_touch"):
+                    mf.load_manifest(path)
+
     def test_host_jump_route_is_validated_and_emitted(self) -> None:
         self.manifest["hosts"]["build-mini-1"]["ssh_jump_host"] = "cmux-lawrence"
         self.assertEqual(mf.host_ssh_options(self.manifest, "build-mini-1"),
@@ -4338,6 +4381,39 @@ class UpgradeTests(unittest.TestCase):
         return {"build-mini-1": on_candidate(staged=False),
                 "build-mini-2": on_candidate(staged=False, node_id="cmux-mac-002")}
 
+    def test_xcode_pin_drift_refuses_a_receipt_on_another_build(self) -> None:
+        # XCODE_PIN_DRIFT: the receipt's live xcodebuild -version must equal the fleet's one Xcode pin.
+        manifest = json.loads(EXAMPLE.read_text())
+        on = lambda build: {"toolchain": {"xcodeBuild": build}}
+        self.assertIsNone(mf.xcode_pin_drift(manifest, "build-mini-1", on("17C529")))
+        why = mf.xcode_pin_drift(manifest, "build-mini-1", on("17F113"))
+        self.assertIn("reports 17F113, but the fleet's Xcode pin is 17C529", why)
+        self.assertIn("/Applications/Xcode.app", why)
+        self.assertIn("reports nothing", mf.xcode_pin_drift(manifest, "build-mini-1", {}))
+        # The bump is one edit: move the pin and the same receipt now passes, the old one fails.
+        manifest["defaults"]["toolchain"]["xcode"]["build"] = "17F113"
+        self.assertIsNone(mf.xcode_pin_drift(manifest, "build-mini-1", on("17F113")))
+        self.assertIsNotNone(mf.xcode_pin_drift(manifest, "build-mini-1", on("17C529")))
+        # A manifest that pins no Xcode has nothing to drift from.
+        manifest["defaults"]["toolchain"] = {}
+        manifest["defaults"]["xcode"] = {}
+        self.assertIsNone(mf.xcode_pin_drift(manifest, "build-mini-1", on("17F113")))
+
+    def test_seed_export_on_a_drifted_xcode_records_nothing(self) -> None:
+        before = self.manifest.read_text()
+        drifted = mf.Failure("build-mini-1: xcodebuild -version reports 17F113, but the fleet's Xcode pin is 17C529")
+        with mock.patch.object(mf, "resolve_candidate_run", return_value=dict(self.RUN)), \
+                mock.patch.object(mf, "download_run_candidate", return_value="a" * 64), \
+                mock.patch.object(mf, "export_class_receipt", side_effect=drifted):
+            after = {"build-mini-1": on_candidate(generation=NEW_GEN),
+                     "build-mini-2": on_candidate(generation=NEW_GEN, node_id="cmux-mac-002")}
+            code, out, calls = run_command(self.fleet(), "--candidate-run", "36018123850", "--yes",
+                                           command="upgrade", manifest=self.manifest, after=after)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("the class receipt was not recorded", out)
+        self.assertIn("pin is 17C529", out)
+        self.assertNotIn('"receipt_sha256": "' + RECEIPT_SHA, self.manifest.read_text())
+
     def test_dry_run_plans_one_seed_per_class_and_shows_the_manifest_change(self) -> None:
         before = self.manifest.read_text()
         code, out, calls, export = self.upgrade(self.fleet())
@@ -5574,6 +5650,62 @@ class StartDrainTest(unittest.TestCase):
         command = popen.call_args.args[0][-1]
         self.assertIn("KEEP_STDIN=1", command)
         self.assertIn("host_drain", command)
+
+    def host_drain(self, fleet: str, **env: str) -> subprocess.Popen:
+        script = f'WORKLOAD_PATH=/usr/bin:/bin KEEP_STDIN=1; . {shlex.quote(os.fspath(mf.FIX_LIBRARY))}; host_drain'
+        proc = subprocess.Popen(["bash", "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env={**os.environ, "GLAEDA_FLEET_DIR": fleet, **env})
+        self.addCleanup(lambda: [f.close() for f in (proc.stdin, proc.stdout, proc.stderr)])
+        self.addCleanup(proc.kill)
+        self.assertIn(b"draining", proc.stdout.readline())
+        return proc
+
+    def test_a_drain_whose_keepalive_stops_removes_its_waiter(self) -> None:
+        # 2026-11-30: an onboard --wait drain's operator went away without the remote seeing EOF; its <pid>-onboard
+        # entry stayed live for hours, and the host's worker paused on host_lock_waiter with no lock holder.
+        with tempfile.TemporaryDirectory() as fleet:
+            waiters = Path(fleet, "host.lock.waiters")
+            waiters.mkdir()
+            proc = self.host_drain(fleet, DRAIN_SILENCE_S="1", DRAIN_MAX_S="60")
+            try:
+                self.assertEqual(len(list(waiters.iterdir())), 1)
+                proc.stdin.write(b"\n")
+                proc.stdin.flush()
+                proc.wait(timeout=20)
+                err = proc.stderr.read()
+            finally:
+                proc.kill()
+            self.assertEqual(list(waiters.iterdir()), [])
+            self.assertIn(b"no keepalive for 1s", err)
+
+    def test_a_drain_never_outlives_its_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as fleet:
+            waiters = Path(fleet, "host.lock.waiters")
+            waiters.mkdir()
+            proc = self.host_drain(fleet, DRAIN_SILENCE_S="60", DRAIN_MAX_S="1")
+            try:
+                proc.wait(timeout=20)
+                err = proc.stderr.read()
+            finally:
+                proc.kill()
+            self.assertEqual(list(waiters.iterdir()), [])
+            self.assertIn(b"drain ended at its 1s bound", err)
+
+    def test_a_drain_ends_when_its_stdin_closes(self) -> None:
+        with tempfile.TemporaryDirectory() as fleet:
+            waiters = Path(fleet, "host.lock.waiters")
+            waiters.mkdir()
+            proc = self.host_drain(fleet)
+            proc.stdin.close()
+            proc.wait(timeout=20)
+            self.assertEqual(list(waiters.iterdir()), [])
+
+    def test_a_confirmed_drain_gets_a_keepalive(self) -> None:
+        proc, _ = self.drain_with("echo 'glaeda-mini-fleet: draining'; head -c 1 >/dev/null; echo got >&2")
+        try:
+            self.assertEqual(proc.wait(timeout=10), 0)  # the keepalive byte reached the holder
+        finally:
+            mf.close_drains({"h": proc})
 
     def drain_with(self, script: str) -> tuple:
         real = subprocess.Popen

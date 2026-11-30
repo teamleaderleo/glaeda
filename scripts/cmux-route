@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""cmux-route: the primary name of glaeda-route (Leo, 2026-11-25: "start migrating off glaeda and into cmux-prefixed naming
-tooling"; 2026-11-30: "we can start transitioning to cmux-aliased names and whatnot"). It runs glaeda-route beside it in this
-same process (no second interpreter) with sys.argv[0] left as cmux-route. The code stays in one file so every updater and the
-open PRs on it reach both names at once. glaeda-route keeps working and prints nothing about the rename; it counts its own
-uses in ~/.local/state/cmux-names/glaeda-route.json (scripts/cmux_names.py) so the old name can be retired once nothing calls
-it (cmuxterm-hq docs/design/glaeda-into-cmux.md, Rename map)."""
+"""cmux-route: the primary name of glaeda-route (Leo, 2026-11-25: "start migrating off glaeda and into cmux-prefixed
+naming tooling"). It runs glaeda-route beside it in this same process (no second interpreter) with sys.argv[0] left as
+cmux-route, so help and usage say cmux-route. The code stays in one file so every updater (OTA, fast-patch) and the
+open PRs on it reach both names at once. Python, not sh, because launchd agents and glaeda-update's health check run
+these tools as `python3 PATH`. glaeda-route keeps working and prints nothing about the rename; it counts its own uses
+in ~/.local/state/cmux-names/glaeda-route.json so the old name can be retired once nothing calls it (cmuxterm-hq
+docs/design/glaeda-into-cmux.md, Rename map)."""
 import __main__
 import os
 import sys
@@ -12,7 +13,7 @@ import sys
 os.environ["CMUX_NAME_AS"] = "cmux-route"
 _target = os.path.join(os.path.dirname(os.path.abspath(__file__)), "glaeda-route")
 sys.path[0] = os.path.dirname(_target)
-__main__.__file__ = _target  # the program finds its siblings beside its own file
+__main__.__file__ = _target  # the program finds its siblings (intent.py, glaeda-disk-registry) beside its own file
 with open(_target, "rb") as _source:
     _code = compile(_source.read(), _target, "exec")
 exec(_code, __main__.__dict__)  # noqa: S102  runpy.run_path would reset sys.argv[0] to the old name
