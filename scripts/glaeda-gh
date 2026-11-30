@@ -19091,6 +19091,11 @@ LAND_UNRELATED_KEEP = 20  # (head, run) reruns an entry remembers
 LAND_UNEXCUSED_KINDS = (
     ("infra", re.compile(r"^is infra, not a verdict|^: the test process crashed \(signal 15\)")),
     ("setup_refused", re.compile(r"was refused at setup")),
+    # The judge could not tie a ws-check commit status to the run it names (base_red_excuse.py's ws_check status read:
+    # "'ws-check' on SHA: its status (...) does not match run N's WS_CHECK_RESULT", "...: failure \"...\" names no
+    # failed steps", "...: its status links X, not a HOST Actions run", "...: an unknown status state"): a status that
+    # could not be read, not a verdict on the head. 2026-11-30: 12 of the 19 "other" rows in 24 h were these.
+    ("ws_status_unread", re.compile(r"^on [0-9a-f]{7,40}: (?:its status |failure \"|an unknown status state)")),
     # The head's red run tested a merge ref built on an older base than the base pass it was judged against
     # (base_red_excuse.py's "'NAME' tested a stale base: its run N merged this head into C, behind P"): merge the
     # base and rerun, not a red of the head's own.

@@ -34517,6 +34517,25 @@ class LandTest(Base):
                          [("Skill test scope", "stale_tested_base"), ("tests", "no_base_red")], rows)
         self.assertEqual(more, 0)
 
+    def test_an_unexcused_ws_check_whose_status_could_not_be_read_is_ws_status_unread(self):
+        # 2026-11-30: 12 of the 19 "other" rows in 24 h were ws-check refusals whose commit status the judge could not
+        # tie to its run ("'ws-check' on SHA: its status (...) does not match run N's WS_CHECK_RESULT"); no kind
+        # matched the "on SHA: " prefix. They are ws_status_unread, not a verdict on the head.
+        sha = "7a35dbbcef53e0f4a042f36cd3f50f5c1dc45d43"
+        why = (f"land-judge: refused: base_red_excuse.py exit 1: not excused: 'ws-check' on {sha}: its status (\"14 "
+               "failed after discounting 19 on main 8ea92e3c: test_fable_analysis.py [h1; log x]\") does not match "
+               "run 46230000001's WS_CHECK_RESULT\n"
+               f"not excused: 'ws-a' on {sha}: failure \"boom\" names no failed steps; only 'N of M steps failed: "
+               "...' or 'N failed after discounting K on main SHA8: UNIT' is read per test\n"
+               f"not excused: 'ws-b' on {sha}: its status links nothing, not a o/r Actions run, and this repo\n"
+               f"not excused: 'ws-c' on {sha}: an unknown status state 'weird'\n"
+               "not excused: 'tests' is not red on main run 45841773842 (success)")
+        rows, more = gg.land_unexcused(why)
+        self.assertEqual([(r["name"], r["kind"]) for r in rows],
+                         [("ws-check", "ws_status_unread"), ("ws-a", "ws_status_unread"), ("ws-b", "ws_status_unread"),
+                          ("ws-c", "ws_status_unread"), ("tests", "no_base_red")], rows)
+        self.assertEqual(more, 0)
+
     def test_a_judgment_logs_the_wait_it_ended(self):
         # "woke" alone did not say which wait's timer ran (queue host, 2026-11-22: 42 checks_running rows why=woke).
         self.pr(LA)
