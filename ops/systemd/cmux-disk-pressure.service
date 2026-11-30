@@ -5,7 +5,7 @@ Documentation=https://github.com/teamleaderleo/glaeda/blob/main/scripts/glaeda-d
 #   scripts/glaeda-mini-setup --apply
 # which installs every unit in ops/systemd verbatim and enables the timers. Its preflight
 # reports lingering, which must be on to run without a login session.
-# Output goes to the journal (journalctl --user -u glaeda-disk-pressure); deletions are also
+# Output goes to the journal (journalctl --user -u cmux-disk-pressure); deletions are also
 # appended to ~/Projects/recovery/disk-reclaim/receipts.jsonl.
 
 [Service]
@@ -21,3 +21,7 @@ Environment=GLAEDA_DISK_PASS_S=1500
 Nice=19
 IOSchedulingClass=idle
 TimeoutStartSec=30min
+
+[Install]
+# no WantedBy: the timer starts it. Enabling it only links its old name (glaeda-mini-setup enables it).
+Alias=glaeda-disk-pressure.service
