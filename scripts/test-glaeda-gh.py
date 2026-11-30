@@ -35961,6 +35961,35 @@ class LandTest(Base):
                                                     "status": "IN_PROGRESS", "conclusion": None}]}
         self.assertEqual(judged(run), (0, True))
 
+    def test_a_truncated_rollups_lander_verdict_past_page_one_holds_no_base_merge(self):
+        # commit_statuses: manaflow-ai/cmux#66657 at 16f4543f (2026-11-29). 856 check runs, all finished; the rollup's
+        # first page named no status, its counts said one pending ("next-autoland / verdict"), and the base update
+        # land_judge named was deferred "checks still running at the head" four times until a person sent it.
+        runs = [{"name": f"job {i}", "workflow": "CI", "id": f"CR_{i}", "runId": 1, "status": "COMPLETED",
+                 "conclusion": "SUCCESS"} for i in range(100)]
+        verdict = {"name": "next-autoland / verdict", "workflow": None, "status": "PENDING",
+                   "description": "next-autoland did not judge this head within 60m; queued for next pass"}
+        land_tier = {"name": "cmux/land-tier", "workflow": None, "status": "COMPLETED", "description": "full"}
+        counts = {"runs": {"SUCCESS": 856}, "statuses": {"SUCCESS": 1, "PENDING": 1}}
+        cut = {"headRefOid": LA, "state": "OPEN", "checksTruncated": True, "checkCounts": counts, "checks": runs}
+        self.assertTrue(gg.land_update_held(cut, LA))  # an older copy cannot name it: it still holds, as before
+        named = {**cut, "statusesAll": [land_tier, verdict]}
+        self.assertFalse(gg.land_update_held(named, LA))  # named in the commit's own list: another lander's answer
+        job = {**cut, "statusesAll": [land_tier, verdict, {"name": "ws-check", "workflow": None, "status": "PENDING",
+                                                           "description": "cmux-ci run 1 running"}]}
+        self.assertTrue(gg.land_update_held(job, LA))  # a pool job's pending status still defers it
+        # the read asks for the list, and parse_pr carries it
+        self.assertIn("status { contexts { context state description } }", gg.PR_FIELDS)
+        node = {"number": 1, "state": "OPEN", "headRefOid": LA, "commits": {"nodes": [{"commit": {
+            "oid": LA, "status": {"contexts": [{"context": "next-autoland / verdict", "state": "PENDING",
+                                                 "description": "x"},
+                                                {"context": "cmux/land-tier", "state": "SUCCESS"}]},
+            "statusCheckRollup": {"state": "PENDING", "contexts": {"totalCount": 0, "nodes": []}}}}]}}
+        self.assertEqual([(c["name"], c["status"]) for c in gg.parse_pr(node)["statusesAll"]],
+                         [("next-autoland / verdict", "PENDING"), ("cmux/land-tier", "COMPLETED")])
+        self.assertNotIn("statusesAll", gg.parse_pr({**node, "commits": {"nodes": [{"commit": {
+            "oid": LA, "statusCheckRollup": {"state": "PENDING", "contexts": {"nodes": []}}}}]}}))
+
     def test_a_base_update_the_merge_train_holds_says_so_in_its_judged_row(self):
         # manaflow-ai/cmux#61375, 2026-11-27: four "judged base_update step=retry" rows with no update read as the
         # daemon's miss; each was land_judge's merge-train wait (its action carried "train"/"board_train").
