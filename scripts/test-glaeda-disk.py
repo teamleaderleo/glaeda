@@ -17095,6 +17095,29 @@ class OwnedElsewhereTest(unittest.TestCase):
             text = "\n".join(gd.owned_elsewhere_lines())
         self.assertIn("did not run (skipped: locked); no pass that ran in the log's last 1 MiB", text)
 
+    def test_the_lock_line_reads_the_real_holder_not_fixed_text(self) -> None:
+        # hosted#1796: the line said "skipped while the hygiene reconciler holds the cleaner lock" held or not.
+        lock = self.home / gd.WORKTREE_RECLAIM_STATE_REL / "lock"
+        proc = self.home / "proc"
+        (proc / "4242").mkdir(parents=True)
+        (proc / "4242" / "cmdline").write_bytes(b"python3\0hygiene_reconciler.py\0reconcile\0")
+        (proc / "4242" / "stat").write_text("4242 (python3) S " + " ".join(["0"] * 18) + " 100 0\n")
+        (proc / "uptime").write_text("6100.0 1.0\n")
+        self.assertEqual(gd.cleaner_lock_state(lock, proc), "the cleaner lock file does not exist yet: nothing holds it")
+        lock.write_text("")
+        st = lock.stat()
+        dev = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+        (proc / "locks").write_text("1: FLOCK  ADVISORY  WRITE 99 00:01:1 0 EOF\n")
+        self.assertEqual(gd.cleaner_lock_state(lock, proc), "the cleaner lock is free now")
+        (proc / "locks").write_text(f"1: FLOCK  ADVISORY  WRITE 4242 {dev} 0 EOF\n")
+        tck = os.sysconf("SC_CLK_TCK")
+        (proc / "4242" / "stat").write_text("4242 (python3) S " + " ".join(["0"] * 18) + f" {100 * tck} 0\n")
+        self.assertEqual(gd.cleaner_lock_state(lock, proc),
+                         "the cleaner lock is held now by pid 4242 (python3 hygiene_reconciler.py reconcile, "
+                         "running 100 min): the plan waits for it")
+        with mock.patch.object(gd, "acpmux_rows", return_value=[]):
+            self.assertNotIn("skipped while", "\n".join(gd.owned_elsewhere_lines()))
+
     def test_an_unreadable_session_list_is_named_not_guessed(self) -> None:
         gd.ACPMUX_ROWS_ERROR = "`acpmux ls` exited 3: no daemon"
         self.addCleanup(setattr, gd, "ACPMUX_ROWS_ERROR", "")

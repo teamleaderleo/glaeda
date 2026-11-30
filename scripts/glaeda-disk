@@ -16679,6 +16679,47 @@ def acpmux_store_lines() -> list[str]:
             f"(acpmux_store_reclaim takes only {HOME / ACPMUX_SUPERVISED_REL}, the app's daemon; acpmux has no purge command)"]
 
 
+def _proc_age_s(pid: int, proc: Path) -> float | None:
+    """Seconds since pid started, from /proc (None off Linux or when it is gone)."""
+    try:
+        fields = (proc / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+        uptime = float((proc / "uptime").read_text().split()[0])
+        return max(0.0, uptime - int(fields[19]) / os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def cleaner_lock_state(lock: Path, proc: Path = Path("/proc")) -> str:
+    """Who holds the cleaner lock now, read from /proc/locks (never takes the lock).
+
+    hosted#1796: this line used to say "skipped while the hygiene reconciler holds the cleaner lock" on every
+    report, held or not, and a disk-full triage took it as the reason a pressure pass freed nothing."""
+    try:
+        st = lock.stat()
+    except FileNotFoundError:
+        return "the cleaner lock file does not exist yet: nothing holds it"
+    except OSError as err:
+        return f"cleaner lock unreadable: {err.strerror}"
+    try:
+        locks = (proc / "locks").read_text()
+    except OSError:
+        return "cleaner lock holder unknown here (no /proc/locks); a held lock makes the plan wait"
+    want = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    for row in locks.splitlines():
+        parts = row.split()
+        if len(parts) < 6 or "->" in parts or parts[5].lower() != want:
+            continue
+        pid = int(parts[4]) if parts[4].isdigit() else 0
+        try:
+            cmd = (proc / str(pid) / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            cmd = "exited"
+        age = _proc_age_s(pid, proc)
+        aged = f", running {age / 60:.0f} min" if age is not None else ""
+        return f"the cleaner lock is held now by pid {pid} ({cmd[:120] or '?'}{aged}): the plan waits for it"
+    return "the cleaner lock is free now"
+
+
 def owned_elsewhere_lines(now: float | None = None) -> list[str]:
     """The report's 'owned elsewhere' section (see WORKTREE_RECLAIM_STATE_REL)."""
     now = time.time() if now is None else now
@@ -16690,7 +16731,7 @@ def owned_elsewhere_lines(now: float | None = None) -> list[str]:
         out += acpmux_store_lines()
     if (HOME / WORKTREE_RECLAIM_TOOL_REL).is_file():
         tool = os.fspath(HOME / WORKTREE_RECLAIM_TOOL_REL).replace(os.fspath(HOME), "~", 1)
-        out.append(f"  dry run: python3 {tool} plan   (skipped while the hygiene reconciler holds the cleaner lock)")
+        out.append(f"  dry run: python3 {tool} plan   ({cleaner_lock_state(HOME / WORKTREE_RECLAIM_STATE_REL / 'lock')})")
         out.append(f"  apply:   python3 {tool} pressure   (its timer: ai.leo-workspace.hygiene-reconciler)")
     else:
         out.append(f"  worktree_reclaim is not installed here ({HOME / WORKTREE_RECLAIM_TOOL_REL})")
