@@ -120,7 +120,8 @@ SMOKE_PY_ALIASES = ("cmux-daemon-heal", "cmux-fleet-cas-prune", "cmux-fleet-stat
                     "cmux-route", "cmux-runner", "cmux-runner-fleet", "cmux-runner-hook", "cmux-runner-hook-lag",
                     "cmux-runner-hygiene", "cmux-runner-log-handoff", "cmux-seed-archive", "cmux-seed-lan",
                     "cmux-seed-prefetch", "cmux-seed-serve", "cmux-sync-main", "cmux-worktree")
-SMOKE_SH_ALIASES = ("cmux-gh", "cmux-fleet", "cmux-fleet-bootstrap-linux", "cmux-fleet-bootstrap-macos")
+SMOKE_SH_ALIASES = ("cmux-gh",)  # #!/bin/sh
+SMOKE_BASH_ALIASES = ("cmux-fleet", "cmux-fleet-bootstrap-linux", "cmux-fleet-bootstrap-macos")  # #!/usr/bin/env bash
 HOOK_FILES = ("glaeda-cmux-runner-hook", "glaeda_reservation.py")
 # glaeda-update installs ~/.local/bin/glaeda-promotion-admit on runner minis by the same never-downgrade rule
 HISTORY_FILES = (*HOOK_FILES, "glaeda-promotion-admit")
@@ -180,10 +181,11 @@ def smoke(archive: Path, target: str, source: str, python: str = sys.executable)
         # capture/promotion-admit, fleet-cas, fleet-cas-rollout) or run a built binary (worktree-reclaim)
         runs += [[python, str(scripts / name), "--help"] for name in SMOKE_PY_ALIASES]
         runs += [["/bin/sh", str(scripts / name), "--help"] for name in SMOKE_SH_ALIASES]
+        runs += [["/bin/bash", str(scripts / name), "--help"] for name in SMOKE_BASH_ALIASES]
         runs += [[str(root / "gen/bin/glaeda-worktree-reclaim"), "--help"],
                  [python, str(scripts / "glaeda-update"), "--channel-dir", str(channel)]]
         for argv in runs:
-            name = Path(argv[1] if argv[0] in (python, "/bin/sh") else argv[0]).name
+            name = Path(argv[1] if argv[0] in (python, "/bin/sh", "/bin/bash") else argv[0]).name
             result = subprocess.run(argv, capture_output=True, text=True, timeout=120, env=env,
                                     stdin=subprocess.DEVNULL)
             if result.returncode != 0:
