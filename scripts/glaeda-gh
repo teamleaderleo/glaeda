@@ -32697,13 +32697,13 @@ def land_carry(repo: str, number: int, sha: str) -> tuple[str, str]:
     return f"{upstream}#{twin}", head
 
 
-# Merge now (Leo, 2026-11-30 ~18:25Z: "WHY DO WE HAVE THIS LAND QUEUE" / "IF YOU CAN MERGE WHY NOT JUST FUCKING MERGE").
+# Merge now (Leo, 2026-11-30 ~18:25Z: "WHY DO WE HAVE THIS LAND QUEUE" / "IF YOU CAN MERGE WHY NOT JUST F***ING MERGE").
 # A `land --sha SHA` whose PR can merge now merges in the calling process, in the same call, and says its merge commit:
 # open, not a draft, GitHub's mergeable MERGEABLE, its head SHA, and its required checks finished and green (a base that
 # requires none: every check finished and none red, at least one reported). The merge is the pinned squash the queue
 # sends, through the same gh-quota shim, so land_judge judges it exactly as it judges the queue's. Anything else (checks
 # still running, a conflict, a head behind, a land_judge refusal, an unread PR) is queued as before, and the queue
-# merges it once its last check is green. The land queue on cmux-cp-1, 7 days to 2026-11-30 18:30Z: 4,309 of 19,945
+# merges it once its last check is green. The fleet land queue, 7 days to 2026-11-30 18:30Z: 4,309 of 19,945
 # requests were green and judged "ok" at their first judgment, and still waited p50 206 s, p95 3,834 s for the queue's
 # merge (queued -> merged), 651 of them behind the next-autoland train's 40-min join.
 # GLAEDA_LAND_MERGE_NOW=0 queues every land as before.

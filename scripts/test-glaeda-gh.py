@@ -55010,7 +55010,7 @@ class NoTopLevelNameDefinedTwiceTest(unittest.TestCase):
 
 
 class LandMergeNowTest(unittest.TestCase):
-    """Leo, 2026-11-30: "IF YOU CAN MERGE WHY NOT JUST FUCKING MERGE". A `land --sha` whose PR is open, MERGEABLE, at
+    """Leo, 2026-11-30: "IF YOU CAN MERGE WHY NOT JUST F***ING MERGE". A `land --sha` whose PR is open, MERGEABLE, at
     that head and green merges in the calling process, in the same call, and prints its merge commit; one whose checks
     still run (or that GitHub or land_judge refuses) is queued as before."""
     HEAD = "c" * 40
