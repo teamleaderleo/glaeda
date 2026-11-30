@@ -418,7 +418,11 @@ def load_manifest(path: Path, text: str | None = None) -> dict[str, Any]:
         if name.startswith("-") or not name:
             raise Failure(f"{path}: host name {name!r} is not usable as an SSH destination")
         if host_key(name) in never or host_key(host.get("hostname") or "") in never:
-            raise Failure(f"{path}: host {name} is also in never_touch")
+            # HQ keeps personal Macs in its inventory for display. They may be described here,
+            # but never selected, probed or changed by the fleet operator.
+            if host.get("roles") != [] or host.get("overrides", {}).get("apply") is not False:
+                raise Failure(f"{path}: host {name} is also in never_touch; inventory-only hosts need "
+                              "roles: [] and overrides.apply: false")
         alias = host.get("alias")
         if alias is not None:
             if not isinstance(alias, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", alias):
@@ -803,6 +807,19 @@ def host_key(name: str) -> str:
     return name[: -len(".local")] if name.endswith(".local") else name
 
 
+def protected_host(manifest: dict[str, Any], name: str) -> bool:
+    """Never-touch covers the inventory key, SSH hostname and operator alias."""
+    never = {host_key(n) for n in manifest.get("never_touch", [])}
+    wanted = host_key(name)
+    if wanted in never:
+        return True
+    for key, host in manifest.get("hosts", {}).items():
+        identities = {host_key(n) for n in (key, host.get("hostname") or "", host.get("alias") or "")}
+        if wanted in identities and identities & never:
+            return True
+    return False
+
+
 def host_ssh_user(manifest: dict[str, Any], name: str) -> str:
     """SSH login for one host, allowing non-office nodes such as AWS EC2 Macs to declare theirs."""
     host = manifest["hosts"].get(name) or {}
@@ -838,7 +855,7 @@ def lan_fallback(manifest: dict[str, Any], names: list[str]) -> tuple[str | None
     name answers. A host with a jump route (the AWS Macs) keeps its route."""
     hosts = manifest.get("hosts") or {}
     want = [n for n in names if isinstance(hosts.get(n), dict) and hosts[n].get("lan_ip")
-            and not hosts[n].get("ssh_jump_host")]
+            and not protected_host(manifest, n) and not hosts[n].get("ssh_jump_host")]
 
     def down(name: str) -> bool:
         try:
@@ -985,7 +1002,7 @@ def ssh_result(manifest: dict[str, Any], name: str, proc: subprocess.CompletedPr
 
 
 def select_hosts(manifest: dict[str, Any], wanted: list[str] | None) -> list[str]:
-    names = list(manifest["hosts"])
+    names = [n for n in manifest["hosts"] if not protected_host(manifest, n)]
     if not wanted:
         return names
     never = {host_key(n) for n in manifest.get("never_touch", [])}
@@ -995,6 +1012,8 @@ def select_hosts(manifest: dict[str, Any], wanted: list[str] | None) -> list[str
         if host_key(name) in never:
             raise Failure(f"{name} is in never_touch; this tool does not connect to it")
         name = aliases.get(host_key(name), name)
+        if protected_host(manifest, name):
+            raise Failure(f"{name} is in never_touch; this tool does not connect to it")
         if name not in manifest["hosts"]:
             raise Failure(f"{name} is not in the manifest")
         resolved.add(name)
@@ -3602,7 +3621,6 @@ def host_check(manifest: dict[str, Any], name: str) -> str | None:
 
 
 DRAIN_CONFIRM_SECONDS = 20
-DRAIN_SLACK_SECONDS = 900  # the holder outlives the wait limit by this much, so the caller's own close comes first
 
 
 def drain_exit(proc: Any) -> int | None:
@@ -3611,23 +3629,18 @@ def drain_exit(proc: Any) -> int | None:
     return code if isinstance(code, int) else None
 
 
-def start_drain(manifest: dict[str, Any], name: str, seconds: int | None = None) -> Any:
+def start_drain(manifest: dict[str, Any], name: str) -> Any:
     """A host.lock.waiters entry on the host, so its build worker leases no new job while the running ones finish.
 
     The entry lives while the returned ssh does: close_drains ends it. None when ssh cannot start or the remote
     holder never says "draining" (host_drain prints it once the waiter file exists). 2026-11-29: repair --wait on
     two fleet minis from an operator Mac with a read-only ~/.ssh and no MINI_OPS_SSH_CONFIG; ssh's ControlPath bind
     failed, the drain ssh died at once, this said "holding new jobs off" anyway, and both hosts admitted new jobs
-    for 68 minutes with no waiter entry. So a drain counts only once the holder confirms.
-
-    seconds: the holder removes its own entry after this long, whatever this process does (DRAIN_SLACK_SECONDS
-    past the wait limit by default): a run busy on other hosts never closed a skipped host's drain, and 10 Macs sat
-    claim-paused for 1.5 h to 18 h, 2026-11-30."""
+    for 68 minutes with no waiter entry. So a drain counts only once the holder confirms."""
     try:
         proc = subprocess.Popen([*ssh_argv(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30",
                                  *host_ssh_options(manifest, name), "-l", host_ssh_user(manifest, name), name,
-                                 remote_command(library_command("host_drain", [str(seconds or HOLD_WAIT_SECONDS + DRAIN_SLACK_SECONDS)],
-                                                                keep_stdin=True))],
+                                 remote_command(library_command("host_drain", [], keep_stdin=True))],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         return None
@@ -3648,6 +3661,7 @@ def start_drain(manifest: dict[str, Any], name: str, seconds: int | None = None)
     reader.start()
     reader.join(DRAIN_CONFIRM_SECONDS)
     if said and b"draining" in said[-1]:
+        keep_drain_alive(proc)
         return proc
     if said and b"nothing to drain" in said[-1]:
         proc.wait(timeout=10)
@@ -3662,6 +3676,25 @@ def start_drain(manifest: dict[str, Any], name: str, seconds: int | None = None)
     code = drain_exit(proc)
     say(f"{name}: could not hold new jobs off (drain ssh exit {'?' if code is None else code}); retrying")
     return None
+
+
+DRAIN_KEEPALIVE_SECONDS = 30
+
+
+def keep_drain_alive(proc: Any) -> None:
+    """Write a byte to the drain every DRAIN_KEEPALIVE_SECONDS while it runs: host_drain ends its waiter entry after
+    120 s without one, so a drain whose operator vanished (asleep, offline) stops pausing the host's worker."""
+
+    def beat() -> None:
+        while drain_exit(proc) is None:
+            try:
+                proc.stdin.write(b"\n")
+                proc.stdin.flush()
+            except (OSError, ValueError, AttributeError):
+                return
+            time.sleep(DRAIN_KEEPALIVE_SECONDS)
+
+    threading.Thread(target=beat, daemon=True).start()
 
 
 def close_drains(drains: dict[str, Any]) -> None:
@@ -3707,7 +3740,7 @@ def gate_hosts(manifest: dict[str, Any], names: list[str], wait: bool = False,
                 # its ssh dropped, so the waiter entry is gone and the host leases jobs again: hold it off anew
                 say(f"{h}: the drain ssh ended (exit {drain_exit(drains.pop(h))}); holding new jobs off again")
             if drains is not None and h not in drains and why.startswith(BUSY_HOST_LOCK):
-                proc = start_drain(manifest, h, int(max(0.0, deadline - time.monotonic())) + DRAIN_SLACK_SECONDS)
+                proc = start_drain(manifest, h)
                 if proc:
                     drains[h] = proc
                     say(f"{h}: holding new jobs off (host.lock.waiters entry) until its upgrade ends")
@@ -6080,6 +6113,9 @@ def cmd_admit(path: Path, manifest: dict[str, Any], names: list[str], observed: 
               hardware: str | None, write: bool) -> int:
     if not names:
         raise Failure("admit needs the new hosts' names")
+    for name in names:
+        if protected_host(manifest, name):
+            raise Failure(f"{name} is in never_touch; this tool does not connect to it")
     if observed is None:
         # Probe the new names as stub members, so they get the fleet's ssh user.
         scratch = {**manifest, "hosts": {**manifest["hosts"], **{n: {} for n in names if n not in manifest["hosts"]}}}

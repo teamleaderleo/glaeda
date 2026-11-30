@@ -104,6 +104,49 @@ class ManifestTests(unittest.TestCase):
     def test_example_loads(self) -> None:
         self.assertEqual(set(self.manifest["hosts"]), {"build-mini-1", "build-mini-2", "small-mini"})
 
+    def test_never_touch_inventory_is_never_selected_or_probed(self) -> None:
+        data = copy.deepcopy(self.manifest)
+        host = copy.deepcopy(data["hosts"]["build-mini-1"])
+        host.update({"hostname": "coordinator-mini", "node_id": "cmux-mac-099",
+                     "roles": [], "alias": "personal", "lan_ip": "192.0.2.34"})
+        host.setdefault("overrides", {})["apply"] = False
+        data["hosts"]["coordinator-mini"] = host
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.json"
+            path.write_text(json.dumps(data))
+            loaded = mf.load_manifest(path)
+        self.assertIn("coordinator-mini", loaded["hosts"])
+        self.assertNotIn("coordinator-mini", mf.select_hosts(loaded, None))
+        for name in ("coordinator-mini", "Coordinator-Mini.local", "personal"):
+            with self.subTest(name=name), self.assertRaisesRegex(mf.Failure, "never_touch"):
+                mf.select_hosts(loaded, [name])
+        with mock.patch.object(mf.socket, "create_connection") as connect:
+            self.assertEqual(mf.lan_fallback(loaded, ["coordinator-mini"]), (None, []))
+        connect.assert_not_called()
+        loaded["hosts"]["personal-entry"] = loaded["hosts"].pop("coordinator-mini")
+        loaded["hosts"]["personal-entry"]["hostname"] = "Coordinator-Mini.local"
+        self.assertNotIn("personal-entry", mf.select_hosts(loaded, None))
+        for name in ("personal-entry", "personal"):
+            with self.assertRaisesRegex(mf.Failure, "never_touch"):
+                mf.select_hosts(loaded, [name])
+        with mock.patch.object(mf.socket, "create_connection") as connect:
+            self.assertEqual(mf.lan_fallback(loaded, ["personal-entry"]), (None, []))
+        connect.assert_not_called()
+        with mock.patch.object(mf, "observe") as observe:
+            for name in ("personal-entry", "Coordinator-Mini.local", "personal"):
+                with self.assertRaisesRegex(mf.Failure, "never_touch"):
+                    mf.cmd_admit(Path("unused"), loaded, [name], None, "std", None, False)
+        observe.assert_not_called()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.json"
+            path.write_text(json.dumps(loaded))
+            mf.load_manifest(path)
+            for roles, apply in ((["ci-runner"], False), ([], True)):
+                loaded["hosts"]["personal-entry"].update({"roles": roles, "overrides": {"apply": apply}})
+                path.write_text(json.dumps(loaded))
+                with self.assertRaisesRegex(mf.Failure, "also in never_touch"):
+                    mf.load_manifest(path)
+
     def test_host_jump_route_is_validated_and_emitted(self) -> None:
         self.manifest["hosts"]["build-mini-1"]["ssh_jump_host"] = "cmux-lawrence"
         self.assertEqual(mf.host_ssh_options(self.manifest, "build-mini-1"),
@@ -2938,7 +2981,7 @@ class FixLibraryTests(unittest.TestCase):
                           'rm -f "$(held_dir)/$(basename "$dir")"'])
         # ...and perl's unlink of the drain waiter entry ios_runtime itself published, and host_drain's own entry.
         self.assertEqual([line.strip() for line in body if "unlink" in line],
-                         ['$SIG{$_} = sub { unlink $waiter; exit 0 } for qw(TERM INT HUP ALRM);', 'unlink $waiter;',
+                         ['$SIG{$_} = sub { unlink $waiter; exit 0 } for qw(TERM INT HUP);', 'unlink $waiter;',
                           'sub leave { unlink $waiter if $waiter ne ""; print STDERR "glaeda-mini-fleet: $_[1]\\n" if $_[1]; exit $_[0] }'])
         self.assertFalse([line for line in body if "simctl runtime delete" in line or "simctl delete" in line])
 
@@ -4458,7 +4501,7 @@ class UpgradeTests(unittest.TestCase):
             def get(self, host):
                 return None if host == "build-mini-1" else next(answers)
         procs = []
-        def drain(manifest, host, seconds=None):
+        def drain(manifest, host):
             procs.append(mock.Mock())
             return procs[-1]
         with mock.patch.object(mf, "start_drain", side_effect=drain), mock.patch.object(mf.time, "sleep"):
@@ -5608,6 +5651,62 @@ class StartDrainTest(unittest.TestCase):
         self.assertIn("KEEP_STDIN=1", command)
         self.assertIn("host_drain", command)
 
+    def host_drain(self, fleet: str, **env: str) -> subprocess.Popen:
+        script = f'WORKLOAD_PATH=/usr/bin:/bin KEEP_STDIN=1; . {shlex.quote(os.fspath(mf.FIX_LIBRARY))}; host_drain'
+        proc = subprocess.Popen(["bash", "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env={**os.environ, "GLAEDA_FLEET_DIR": fleet, **env})
+        self.addCleanup(lambda: [f.close() for f in (proc.stdin, proc.stdout, proc.stderr)])
+        self.addCleanup(proc.kill)
+        self.assertIn(b"draining", proc.stdout.readline())
+        return proc
+
+    def test_a_drain_whose_keepalive_stops_removes_its_waiter(self) -> None:
+        # 2026-11-30: an onboard --wait drain's operator went away without the remote seeing EOF; its <pid>-onboard
+        # entry stayed live for hours, and the host's worker paused on host_lock_waiter with no lock holder.
+        with tempfile.TemporaryDirectory() as fleet:
+            waiters = Path(fleet, "host.lock.waiters")
+            waiters.mkdir()
+            proc = self.host_drain(fleet, DRAIN_SILENCE_S="1", DRAIN_MAX_S="60")
+            try:
+                self.assertEqual(len(list(waiters.iterdir())), 1)
+                proc.stdin.write(b"\n")
+                proc.stdin.flush()
+                proc.wait(timeout=20)
+                err = proc.stderr.read()
+            finally:
+                proc.kill()
+            self.assertEqual(list(waiters.iterdir()), [])
+            self.assertIn(b"no keepalive for 1s", err)
+
+    def test_a_drain_never_outlives_its_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as fleet:
+            waiters = Path(fleet, "host.lock.waiters")
+            waiters.mkdir()
+            proc = self.host_drain(fleet, DRAIN_SILENCE_S="60", DRAIN_MAX_S="1")
+            try:
+                proc.wait(timeout=20)
+                err = proc.stderr.read()
+            finally:
+                proc.kill()
+            self.assertEqual(list(waiters.iterdir()), [])
+            self.assertIn(b"drain ended at its 1s bound", err)
+
+    def test_a_drain_ends_when_its_stdin_closes(self) -> None:
+        with tempfile.TemporaryDirectory() as fleet:
+            waiters = Path(fleet, "host.lock.waiters")
+            waiters.mkdir()
+            proc = self.host_drain(fleet)
+            proc.stdin.close()
+            proc.wait(timeout=20)
+            self.assertEqual(list(waiters.iterdir()), [])
+
+    def test_a_confirmed_drain_gets_a_keepalive(self) -> None:
+        proc, _ = self.drain_with("echo 'glaeda-mini-fleet: draining'; head -c 1 >/dev/null; echo got >&2")
+        try:
+            self.assertEqual(proc.wait(timeout=10), 0)  # the keepalive byte reached the holder
+        finally:
+            mf.close_drains({"h": proc})
+
     def drain_with(self, script: str) -> tuple:
         real = subprocess.Popen
 
@@ -5643,12 +5742,6 @@ class StartDrainTest(unittest.TestCase):
         self.assertIsNone(proc)
         self.assertNotIn("could not", out)
 
-    def test_the_holder_gets_a_bound_and_unlinks_at_it(self) -> None:
-        with mock.patch.object(mf.subprocess, "Popen") as popen:
-            mf.start_drain({"hosts": {"h": {"ssh_user": "u"}}}, "h", 123)
-        self.assertIn("host_drain 123", popen.call_args.args[0][-1])
-        self.assertIn("alarm(", mf.FIX_LIBRARY.read_text())
-
     def test_gate_hosts_respawns_a_drain_whose_ssh_ended(self) -> None:
         dead, live = mock.Mock(), mock.Mock()
         dead.poll.return_value = 255
@@ -5660,7 +5753,7 @@ class StartDrainTest(unittest.TestCase):
                 mock.patch.object(mf, "start_drain", return_value=live) as start, \
                 mock.patch.object(mf.time, "sleep"), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             self.assertEqual(mf.gate_hosts({}, ["a"], wait=True, poll=0, drains=drains), {})
-        self.assertEqual(start.call_args.args[:2], ({}, "a"))
+        start.assert_called_once_with({}, "a")
         self.assertIs(drains["a"], live)
         self.assertIn("a: the drain ssh ended (exit 255); holding new jobs off again", out.getvalue())
 

@@ -3565,10 +3565,10 @@ ONCE_DRAIN_MARKER = re.compile(r"([1-9][0-9]*)-[0-9]+-[a-z_][a-z0-9_-]*-drain")
 # runner take a new job on every cycle, so the host was never free. A build waiter with no such bound is still
 # waived (the 2026-10-26 incident above).
 ONBOARD_WAITER_MARKER = re.compile(r"([1-9][0-9]*)-onboard")
-# An onboard waiter older than this is no longer honoured always: host_drain removes its own entry at 15300 s, so a
-# older one outlived every bound (a caller that never closed its stdin; 2026-11-30, 10 Macs claim-paused 1.5-18 h)
-# and is waived like any other build waiter.
-ONBOARD_WAITER_MAX_AGE_S = 15300 + 600
+# An onboard waiter older than this is no longer honoured always: host_drain removes its own entry by DRAIN_MAX_S
+# (18000 s, glaeda#3331), so an older one outlived every bound (a holder from before that bound, or one whose caller
+# never closed it; 2026-11-30, 10 Macs claim-paused 1.5-18 h) and is waived like any other build waiter.
+ONBOARD_WAITER_MAX_AGE_S = 18000 + 600
 WAITER_SPANS_FILE = "fleet-waiter-spans.json"  # in the state dir, shared by every runner's gate and job-started
 # Nightly jobs come first on the fleet (Leo, 2026-10-27): a nightly-tier job is admitted ahead of a waiting fleet build
 # (take_capacity), and each such admission counts against NIGHTLY_WAITER_PASSES per waiter, which the nightly slot's

@@ -21,6 +21,13 @@ If two surfaces disagree, refresh the observation first. Do not repair a host
 from a stale dashboard row or from a copied manifest that is not the current
 cmuxterm-hq `main` manifest.
 
+The manifest may retain a `never_touch` host as inventory only when it declares
+`roles: []` and `overrides.apply: false`. These entries remain available to
+inventory consumers but are excluded from default selection and LAN fallback
+probes. Selecting their key, hostname, or alias is refused. The
+`test_never_touch_inventory_is_never_selected_or_probed` contract test detects
+regressions in this boundary. Active protected entries still fail validation.
+
 ## One bounded status pass
 
 For a human-readable report with host checks, disk, recent job contention, and
