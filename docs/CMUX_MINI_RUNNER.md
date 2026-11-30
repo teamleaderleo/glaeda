@@ -400,6 +400,13 @@ What `--apply` does:
        the note is about itself), sends it SIGTERM and waits for the lock: 15 s under the
        capacity admission lock (half of what another admission waits for it), 90 s on the
        single-runner path. Then it runs. A pid without the lock open is never signalled.
+     - The signing runner also listens through `host.lock.yield-signing`
+       (`SIGNING_PREEMPTS_THE_SLOT`). The catch-up fill writes it for its whole slot:
+       the slot yields to no ordinary job, but a trusted-next-signing job preempts it the
+       same way. Before this, cmux15's signing listener stopped for each 20 min slot
+       (2026-11-29, 02:57:40Z to 03:17:22Z), and NOW read "glaeda-trusted-next-signing
+       1 of 2". The signing gate also leaves the slot out of its waiters. Every other
+       runner still waits for the slot.
        A fresh DerivedData seed saves more PR compile time than one more main fill, which
        a quiet tick redoes from the compile cache.
      - A reservation is active.
@@ -544,8 +551,13 @@ What `--apply` does:
        hold that long with no other listener known to keep up, and it listens until memory
        recovers: the job runs here, slower. When memory recovers, one held listener on a mini resumes at a time, 90 s apart (`mem-cap-start` in the state dir), as a new job's compile peaks minutes after it starts; `maxWaitMin` above 60 is not a setting. The nightly, freshness, gateway and dedicated runners
        are exempt; the gui and session runners are not, as they are held for memory pressure too.
+       **Swap used** (2026-11-21): the same hold applies while swap used is `swapUsedPct` (50) of the swap total or more
+       and at least `swapMinGiB` (2), and listens again under `resumeSwapUsedPct` (35); unreadable swap holds nothing, `swapUsedPct` 0 or
+       `GLAEDA_RUNNER_SWAP_USED_PCT=off` (or a percent) in the runner's environment turns it off or sets it. a 48 GiB mini (14
+       listeners) reached load 527 with 20.5 of 23.5 GB of swap used while pressure and reclaimable memory looked fine; macOS's
+       out-of-application-memory alert then wedged the GUI. It changes no capacity (listeners, 90%/95% targets); it only defers new starts.
        `memoryCap` in `config/runner-gate.json` (`true`, `false`, or a dict of `needPct` or `needGiB`,
-       `resumePct` or `resumeGiB`, and `maxWaitMin`; GiB wins) sets it by default or per host; `GLAEDA_RUNNER_MEMORY_CAP=off`
+       `resumePct` or `resumeGiB`, `maxWaitMin`, `swapUsedPct`, `resumeSwapUsedPct` and `swapMinGiB`; GiB wins) sets it by default or per host; `GLAEDA_RUNNER_MEMORY_CAP=off`
        in the runner LaunchAgent's environment turns it off.
      - **Starved-job reserve** (`STARVED_RESERVE`, cmux#45614). A large job can starve behind
        smaller ones that share its units: on 2026-11-17 cmux NEXT DEV's DMG build
@@ -1004,6 +1016,15 @@ Its generated files job waits at most `GENERATED_FILES_CAPACITY_WAIT_S` (240 s) 
 eight ran it out mostly waiting (up to 69.9 of 70 minutes). Past the bound it is admitted
 busy like the fast tier (FAST_TIER_BUSY), not refused.
 
+An ordinary home-repo isolated job whose need fills the mini (its units, with the idle
+reserve it must leave, are every unit there) waits at most `ISOLATED_CAPACITY_WAIT_S`
+(600 s) for the mini to empty, then is refused so cmux's owned-pool rescue places it again
+(ISOLATED_WAIT). A mini running PR work never empties: on 2026-11-22 generated-files waited
+4160 s on a 7-unit mini ("N of 7 units free ... needs 7") until its run was cancelled, and 9
+of 11 such jobs in 15:40-18:40Z were cancelled waiting. A smaller isolated job keeps its
+unbounded wait. `GLAEDA_RUNNER_ISOLATED_WAIT_S` on a runner sets the bound; `off` or `0`
+lifts it.
+
 Right after nightly jobs in that line come stack-blocker jobs: a `manaflow-ai/cmux`
 pull request job (same repository, not a fork) whose PR carries the `stack-blocker` label
 in the job's own event payload (`GITHUB_EVENT_PATH`, no API call). They go ahead of DEV
@@ -1072,6 +1093,17 @@ The plan names every label drift on the register step: `label drift (receipt)` o
 `label drift (GitHub)`, "registered labels differ from what this version would
 register: +added -removed". A re-run without `--manifest` still reports GitHub drift,
 and says to pass `--manifest` and `--member` to re-register.
+
+**The root step runs itself through fleet-sudo.** On a host whose sudo asks for a
+password, a gateway or small runner's `--apply` stages its daemon plist and fails with a
+`ROOT STEP NEEDED` note (every sudo in the installer is `-n`; none needs a terminal).
+`glaeda-cmux-runner-fleet --apply` then runs that step itself: one
+`{ echo 'set -- USER K...'; cat scripts/glaeda-runner-daemon-root; } | fleet-sudo HOST -f -`
+per member, naming every instance that asked (the root script rewrites one sudoers
+drop-in, so two at once would race), from its own checkout. If that works, it re-applies
+those instances. If it fails, or no fleet-sudo is on PATH, the instance keeps its failure
+and the reason. `$GLAEDA_FLEET_SUDO` names the tool; `$GLAEDA_FLEET_NO_ROOT_STEP=1` leaves
+the step to the operator.
 
 **Never relabel from a stale copy.** A copy's labels come from its own code: the Sep 24
 copy in cmux15's `~/glaeda-runner/scripts` planned "unchanged" because it predated the
@@ -1343,8 +1375,10 @@ One exception, `HQ_MAIN_DISPATCH` (2026-11-21): a runner trusted for `manaflow-a
 (cmux24's hq-fleet-route, hq-census, hq-report and hq-runner-maker; cmux17's and cmux22's hq-two-mac) also takes a
 `workflow_dispatch` of that repository when `GITHUB_REF`, the payload's `ref` and the `GITHUB_WORKFLOW_REF` branch are
 all `refs/heads/main` and the workflow file is one of HQ's that route there (`HQ_DISPATCH_WORKFLOWS`:
-`fleet-reconciler-*`, fleet-selfheal, freestyle-runners, next-dogfood, synthetic-probes and
-synthetic-probes-environments-production; not a workflow whose `runs-on` is a dispatch input). Such a run executes main's own workflow at main's head, and
+`fleet-reconciler-*`, fleet-selfheal, freestyle-runners, freestyle-loop, freestyle-pool, freestyle-template-store,
+next-dogfood, synthetic-probes, synthetic-probes-environments-production, screen-share-zero-touch-probe,
+new-tab-startup-probe, cloud-click-canary, ios-cold-launch-probe, ios-read-first-probe, screen-share-viewer-only-probe
+and app-chat-fault-production; not a workflow whose `runs-on` is a dispatch input). Such a run executes main's own workflow at main's head, and
 only someone with write access can start it, the same trust as a push to main; HQ's workflows routed to these runners
 take PR numbers and phases as inputs, never a ref to run. A dispatch of another ref or repository, and pull_request,
 merge_group and workflow_run (as events or payload keys), stay refused, and cmux's trusted runners refuse every
@@ -1668,6 +1702,26 @@ only while it waits (`YIELDER_KEEPS_ITS_TURN`). Before this, a pool gate's rule 
 free let the listener take the next seed the moment the fill got the lock, and that job preempted it. Seeds come back
 to back, so the fill never finished. The hold is bounded per holder by `GATE_YIELDER_MAX_HOLD_S` (20 min, then waived
 for `GATE_WAITER_WAIVE_S`; 0 turns it off). Pool runners and the nightly slot still listen through a yielding holder.
+
+### Nothing else beside the nightly (`NIGHTLY_ALONE`)
+
+Leo, 2026-11-12: "Nothing else on it: no light jobs on that machine during a nightly", and "THE WHOLE POINT IS
+'WHEN IT'S IDLE'". A dedicated builder (every runner.dedicated entry: the nightly-only and trusted nightly runners)
+holds nothing in the capacity ledger, so the pool runners beside it never saw it: on ultra2 at 2026-11-13 06:57Z the
+nightly's `build-nightly-app` ran on its nightly-only-xl runner while four pool runners there ran PR jobs and the idle
+catch-up ran too, at load 53. Now, while a dedicated builder (or a `--trusted-next-nightly` runner, NEXT's app build
+route) on a Mac has a `Runner.Worker`:
+
+- every other runner's listener gate there (`Gate.nightly_alone`, read again in `confirmed()` right before a stop)
+  stops an idle listener, and a busy one as its job ends (`JOB_END_FREEZE`), so GitHub hands the job to another Mac;
+  it listens again once the builder's job ends. A gate keeps its reading `NIGHTLY_ALONE_READ_S` (10 s);
+- `job-started` waits `NIGHTLY_ALONE_WAIT_S` (15 min) at most for that job to end, the backstop for a job handed over
+  in the gap, then admits with a note (a busy Mac makes a job slower, never fails it);
+- `glaeda-idle-warm` starts no catch-up or fuzz run, and stops a running catch-up.
+
+The nightly's own runners never wait: a dedicated runner, the nightly slot, the trusted nightly and signing runners,
+and any nightly-tier or signing job. The backstop's wait counts against the job's setup budget, like the disk turn's. A job already running when the builder starts finishes; nothing is preempted. A process
+table the gate cannot read holds nothing there (`job-started` still waits); `glaeda-idle-warm` counts it as busy.
 
 ### A LAN relay for an owner-only runner (`lanRelay`)
 
@@ -2466,6 +2520,8 @@ runners) looks for what stopped runner minis on 2026-09-25 and 26 without anythi
 | `tailscale_cli_missing`: a host with runner LaunchAgents has neither `/usr/local/bin/tailscale` (standalone) nor the Tailscale app's CLI | reported only (warn): the tunnel is not checked, so it is not counted healthy |
 | `sandboxd_wedged`: the root daemon-heal's sandbox probe hangs again on a mini it already rebooted for that within 7 days | none: a person (an error that ci-dash keeps as an HQ fleet-alert issue). The first time, the root daemon-heal reboots the idle mini itself (below) |
 | `tailscale_probe_error`: the Tailscale CLI gave no BackendState (timeout, error, no JSON), or `route -n get 100.100.100.100` named no interface | reported only: the check could not look, so the tunnel is not judged down |
+| `maxfiles_low:launchd`, `maxfiles_low:<agent>`: on a runner host, launchd's soft open-files limit (`launchctl limit maxfiles`) or a runner LaunchAgent's `SoftResourceLimits` `NumberOfFiles` is under 10240 (macOS's stock is 256; cmux24, 2026-11-29: the shutdown monitor, `/usr/sbin/spindump` (the system LaunchDaemon `com.apple.spindump`, which sets no limit of its own and so is covered by launchd's limit, not a runner plist), logged `Unable to spawn heap: 24 (Too many open files)` for every process it sampled, so the reboot that killed a job mid-step left no diagnosis) | reported only (error): launchd's is root's, raised at each boot by the fleet op `maxfiles-floor`; a runner LaunchAgent's is written by `glaeda-cmux-runner --apply` (`RUNNER_NOFILE`). A runner LaunchDaemon's plist stays the root step's and inherits launchd's limit |
+| `maxfiles_low:spindump`: launchd's limit is at the floor, but the running `spindump` (the shutdown monitor) started before the raise the fleet op stamps in `/var/run/maxfiles-floor.raised`, or that stamp is missing; a running process keeps the limit it started with, and its own rlimit is root's to read | reported only (error): root's `launchctl kickstart -k system/com.apple.spindump`, which the fleet op `maxfiles-floor` runs after each raise |
 | `runner_stopped:<agent>`: a runner LaunchAgent loaded but not running, two runs in a row | `launchctl kickstart` (nothing runs in it, so no job is cut) |
 | `runner_unloaded:<agent>` (not one `cmux_mini_fix.sh` holds) | none: `glaeda-cmux-runner-fleet --apply` |
 | `node_ineligible`: the runner hook's eligibility check, for the fleet class its job-started hook requires, refuses (for example the class receipt's staged generation is gone) | none: restage the generation or re-enroll ([enrollment](CMUX_FLEET_ENROLLMENT.md)) |
@@ -2706,6 +2762,16 @@ more verbs, so no new server, port or GitHub call is involved:
 Link speed (2026-09-26, every mini): the M4 Pro minis have the built-in 1 GbE port (Broadcom 57762,
 "Maximum Link Speed: 1 Gb/s", negotiated 1000baseT), not the 10 GbE option, and the Thunderbolt bridge is
 inactive. So a kept state (8-12 GB on disk) moves in about 35-50 s through zstd, or ~90 s as plain tar.
+
+## 2n. PREBUILD_RESERVE: the signer leaves room for one compile-only guest
+
+Leo, 2026-11-25: "the publishing notarizing step, like that doesn't need to take over the entire machine ... give it relatively ample for its needs, reservations ... Just keep the train going like 24/7, constantly. And, making sure that like these asynchronous things, like they don't randomly wait each other forever and deadlock".
+
+`nightly-next-one` (nightly.yml) is the one signing job in class `reserved`. When the reserve R is on and the mini has at least R+4 units, it takes `capacity_units - R` units plus every token an exclusive job takes (root, persistent-dd, gui, fast, gateway) plus a `reserve` token, and exports `GLAEDA_JOB_CLAIM=reserved` instead of `exclusive`. Every other signing job stays `exclusive` and takes the whole mini. R is read at each admission from `GLAEDA_PREBUILD_UNITS` or the fleet file `prebuild-units`; absent or 0 turns the feature off (the job is then exactly `exclusive`), and so does a mini under R+4 units, so a hook rollout changes nothing until R is set. RAM, when the ledger is on, splits the same way.
+
+`nightly-next-prebuild` is class `prebuild-guest`: R units drawn from the units the reserved job left, one prebuild token, no root, persistent-dd or gui token and no signing key. The `reserve` token closes the mini: while a reserved job runs, every class except the guest is refused, so the spare units are only the guest's. A guest is also admitted on a mini where no job runs, and never beside another exclusive job.
+
+No deadlock: the guest holds only units the signer does not need, so the signer is admitted beside a running guest and never waits for it or kills it. A guest waits at most PREBUILD_CAPACITY_WAIT_S (300 s) and is then refused, so it falls back to the in-job compile. PATCH: both waits are bounds on unleased capacity; the root fix is a per-run lease (a signer that declares its guest before admission), after which no bound is needed. A running guest can delay a different exclusive job by up to one compile (about 15 min).
 
 ## 3. Verify
 

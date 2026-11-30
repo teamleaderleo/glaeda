@@ -58,6 +58,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -123,7 +125,28 @@ CACHE_NS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 CACHE_FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,250}\.tar\.(?:zst|gz)")
 CACHE_DEADLINE = 5400.0  # the host's FILL_TIMEOUT: a first fill runs at the uplink's speed
 CACHE_STALL = 120.0  # the host reports a fill's progress every 10 s and streams at LAN speed
+# A transfer, fill or stream, that moves less than CACHE_FLOOR bytes a second over a CACHE_FLOOR_WINDOW is
+# given up: the job's own download is faster. A host that kept reporting a slow fill (a LAN cache host,
+# 2026-11-28: 394 MB of a 2.18 GB archive in 15 min, about 0.4 MB/s) held two iOS restores 1111 s and
+# 1129 s, where the job's direct download takes about 3 min (12 MB/s). Each window starts over at the stream, since the fill's bytes
+# and the stream's are counted apart.
+CACHE_FLOOR = 2 << 20
+CACHE_FLOOR_WINDOW = 60.0
 CACHE_CONCURRENCY = 8  # cache requests at a time, apart from product fetches (most only wait on a fill)
+# The broker keeps its own copy of each cache object it fetched, named by a digest of BUCKET/NS/FILE and the
+# object's size, and answers the next request for that name from it. A cache key names its inputs (the iOS SwiftPM
+# archive is ios-spm-<os>-<arch>-<hash of .xcode-version>-<hash of Package.resolved>), so the copy stays current
+# as long as the name does: the cache host makes the same assumption when it serves its own copy. Before this,
+# cmux8s and cmux10s fetched the same 2.18 GB archive from the cache host 24 times in two days (cmux15
+# serve.jsonl, 2026-11-27..29), each one 3 to 11 minutes of a job's restore, because glaeda-disk's pressure
+# passes kept taking the 6.1 GB package store the archive unpacks to (cmux8s, 39 receipts, idle 0.0-0.5 h).
+# The copies are a glaeda-disk family (lan-cache-objects) and a disk-registry cache; the broker also holds them to
+# LOCAL_COPY_BYTES, newest first, and keeps no copy that would leave the volume under LOCAL_COPY_FREE_FLOOR.
+LOCAL_COPIES = HOME / ".local/state/glaeda/lan-fetch/objects"
+LOCAL_COPY_BYTES = 12 * 1024**3  # about five iOS SwiftPM archives
+LOCAL_COPY_FREE_FLOOR = 32 * 1024**3  # glaeda-runner-gate's disk floor
+LOCAL_COPY_SUFFIX = ".obj"
+LOCAL_PART_SECONDS = 3600.0  # a part file this old is a killed broker's, never finished
 
 
 def load_config(path: Path | None = None) -> dict | None:
@@ -595,7 +618,8 @@ def cache_transfer(config: dict, address: str, name: str, partial: int, deadline
     wait seconds).
 
     The host answers `filling BYTES` lines while it fills the object from the bucket; the ssh is killed at
-    DEADLINE, as soon as CANCEL is set, or after CACHE_STALL seconds with neither a line nor a byte.
+    DEADLINE, as soon as CANCEL is set, after CACHE_STALL seconds with neither a line nor a byte, or when a
+    CACHE_FLOOR_WINDOW moves less than CACHE_FLOOR bytes a second of the fill or of the stream.
     """
     proc = subprocess.Popen(ssh_command(config, {"name": CACHE_HOST_KEY_ALIAS, "address": address},
                                         "cache-v1 " + name.replace("/", " ")),
@@ -603,12 +627,28 @@ def cache_transfer(config: dict, address: str, name: str, partial: int, deadline
                             start_new_session=True)
     started = time.monotonic()
     done, stopped, alive = threading.Event(), [], [started]
+    # progress: [phase, bytes] the reader updates ("fill" from the host's lines, "stream" as bytes land);
+    # window: [phase, start, bytes at start] the watcher keeps.
+    progress, window = ["fill", 0], ["fill", started, 0]
+
+    def too_slow(now: float) -> bool:
+        phase, moved = progress
+        if phase != window[0]:
+            window[:] = [phase, now, moved]
+            return False
+        if now - window[1] < CACHE_FLOOR_WINDOW:
+            return False
+        if moved - window[2] < CACHE_FLOOR * (now - window[1]):
+            return True
+        window[1:] = [now, moved]
+        return False
 
     def watch() -> None:
         while not done.wait(0.2):
             now = time.monotonic()
             why = ("cancelled" if cancel.is_set() else "timed out" if now >= deadline
-                   else "stalled" if now - alive[0] >= CACHE_STALL else "")
+                   else "stalled" if now - alive[0] >= CACHE_STALL
+                   else f"under {CACHE_FLOOR >> 20} MB/s for {CACHE_FLOOR_WINDOW:.0f} s" if too_slow(now) else "")
             if why:
                 stopped.append(why)
                 with contextlib.suppress(OSError):
@@ -622,6 +662,8 @@ def cache_transfer(config: dict, address: str, name: str, partial: int, deadline
             words = header_of(proc.stdout).decode(errors="replace").split()
             alive[0] = time.monotonic()
             if len(words) == 2 and words[0] == "filling":
+                if words[1].isdecimal():
+                    progress[1] = int(words[1])
                 continue
             break
         if words == ["miss"]:
@@ -631,6 +673,7 @@ def cache_transfer(config: dict, address: str, name: str, partial: int, deadline
         size, got, wait = int(words[1]), 0, time.monotonic() - started
         os.lseek(partial, 0, os.SEEK_SET)
         os.ftruncate(partial, 0)
+        progress[:] = ["stream", 0]
         while got < size:
             chunk = proc.stdout.read(min(1 << 20, size - got))
             if not chunk:
@@ -640,6 +683,7 @@ def cache_transfer(config: dict, address: str, name: str, partial: int, deadline
             while view:
                 view = view[os.write(partial, view):]
             got += len(chunk)
+            progress[1] = got
         os.fsync(partial)
         if stopped:
             return stopped[0], got, wait
@@ -668,8 +712,6 @@ def fetch_cache(name: str, dest: Path, config: dict | None, deadline: float | No
     record: dict = {"tool": "glaeda-lan-fetch", "verb": "cache", "object": name, "source": "lan-cache"}
     if not dest.is_absolute() or dest.exists() or dest.is_symlink() or not dest.parent.is_dir():
         return EXIT_ERROR, {**record, "error": "DEST must be an absolute, absent path in an existing directory"}
-    if config is None:
-        return EXIT_ERROR, {**record, "error": "no LAN cache config"}
     try:
         # Every name below is looked up in this one directory, so a job that swaps DEST's directory for a
         # symlink meanwhile moves nothing of ours anywhere else.
@@ -677,6 +719,12 @@ def fetch_cache(name: str, dest: Path, config: dict | None, deadline: float | No
     except OSError as error:
         return EXIT_ERROR, {**record, "error": f"DEST directory: {type(error).__name__}"}
     try:
+        size = from_local_copy(name, parent, dest.name)
+        if size is not None:
+            return EXIT_HIT, {**record, "source": "local-copy", "bytes": size,
+                              "seconds": round(time.monotonic() - started, 3)}
+        if config is None:
+            return EXIT_ERROR, {**record, "error": "no LAN cache config"}
         return fetch_cache_into(name, parent, dest.name, config, record, started, deadline, cancel)
     finally:
         os.close(parent)
@@ -705,6 +753,158 @@ def private_dir(fd: int) -> bool:
     between its mkdir and its open fails this."""
     info = os.fstat(fd)
     return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) & 0o077 == 0
+
+
+def local_key(name: str) -> str:
+    return hashlib.sha256(name.encode()).hexdigest()[:40]
+
+
+def open_local_copies(root: Path | None = None) -> int | None:
+    """The broker's private copies directory, opened (made 0700 if absent), or None when it is not ours."""
+    root = root or LOCAL_COPIES
+    try:
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    if not private_dir(fd):
+        os.close(fd)
+        return None
+    return fd
+
+
+def local_copies(store: int) -> list[tuple[str, int, float]]:
+    """(entry, size, mtime) of every whole copy in STORE, newest first. A copy whose size is not the one its name
+    records is removed (cut short, or written by someone else)."""
+    out = []
+    for entry in os.listdir(store):
+        if entry.startswith("."):
+            continue
+        stem, _, size = entry.removesuffix(LOCAL_COPY_SUFFIX).rpartition("-")
+        try:
+            info = os.stat(entry, dir_fd=store, follow_symlinks=False)
+        except OSError:
+            continue
+        if (not entry.endswith(LOCAL_COPY_SUFFIX) or not stem or not size.isdecimal()
+                or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size != int(size)):
+            with contextlib.suppress(OSError):
+                os.unlink(entry, dir_fd=store)
+            continue
+        out.append((entry, info.st_size, info.st_mtime))
+    return sorted(out, key=lambda c: c[2], reverse=True)
+
+
+def clone_file(src: int, dst_dir: int, dst: str) -> None:
+    """DST (in DST_DIR, absent) becomes a copy of the open file SRC: an APFS clone (no bytes written) where
+    fclonefileat exists, else a plain copy."""
+    clonefileat = getattr(_libc(), "fclonefileat", None)
+    if clonefileat is not None:
+        if clonefileat(src, dst_dir, os.fsencode(dst), 0) == 0:
+            return
+        if ctypes.get_errno() not in (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise OSError(ctypes.get_errno(), "fclonefileat")
+    out = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dst_dir)
+    try:
+        os.lseek(src, 0, os.SEEK_SET)
+        while chunk := os.read(src, 8 << 20):
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(out, view):]
+        os.fsync(out)
+    finally:
+        os.close(out)
+
+
+_LIBC: list = []
+
+
+def _libc():
+    if not _LIBC:
+        try:
+            _LIBC.append(ctypes.CDLL(None, use_errno=True) if sys.platform == "darwin" else None)
+        except OSError:
+            _LIBC.append(None)
+    return _LIBC[0]
+
+
+def keep_local_copy(name: str, staged: int, size: int, root: Path | None = None) -> str:
+    """Keep the whole object open at STAGED as NAME's local copy: '' when kept, else why not. Then hold the copies to
+    LOCAL_COPY_BYTES, newest first, and clear part files a killed broker left."""
+    if size > LOCAL_COPY_BYTES:
+        return "larger than the local copy budget"
+    store = open_local_copies(root)
+    if store is None:
+        return "no private copies directory"
+    try:
+        info = os.fstatvfs(store)
+        if info.f_bavail * info.f_frsize - size < LOCAL_COPY_FREE_FLOOR:
+            return "the volume is near its floor"
+        part = f".{local_key(name)}.{os.getpid()}-{threading.get_ident()}-{secrets.token_hex(4)}.part"
+        try:
+            clone_file(staged, store, part)
+            if os.stat(part, dir_fd=store, follow_symlinks=False).st_size != size:
+                raise OSError("the copy is not the object's size")
+            os.rename(part, f"{local_key(name)}-{size}{LOCAL_COPY_SUFFIX}", src_dir_fd=store, dst_dir_fd=store)
+        except OSError as error:
+            with contextlib.suppress(OSError):
+                os.unlink(part, dir_fd=store)
+            return f"copy failed: {type(error).__name__}"
+        total = 0
+        for entry, bytes_, _ in local_copies(store):
+            total += bytes_
+            if total > LOCAL_COPY_BYTES:
+                with contextlib.suppress(OSError):
+                    os.unlink(entry, dir_fd=store)
+        now = time.time()
+        for entry in os.listdir(store):
+            if entry.startswith(".") and entry.endswith(".part"):
+                with contextlib.suppress(OSError):
+                    if now - os.stat(entry, dir_fd=store, follow_symlinks=False).st_mtime > LOCAL_PART_SECONDS:
+                        os.unlink(entry, dir_fd=store)
+        return ""
+    except OSError as error:
+        return f"copies directory: {type(error).__name__}"
+    finally:
+        os.close(store)
+
+
+def from_local_copy(name: str, parent: int, dest: str, root: Path | None = None) -> int | None:
+    """Link DEST (in PARENT) to a private clone of NAME's local copy: its size, or None when there is no whole copy
+    (the caller asks the cache host). The copy's mtime is its last use, which the budget and glaeda-disk read."""
+    store = open_local_copies(root)
+    if store is None:
+        return None
+    prefix = local_key(name) + "-"
+    stage_name = f".{dest}.local-{os.getpid()}-{threading.get_ident()}-{secrets.token_hex(6)}"
+    try:
+        hit = next(((e, n) for e, n, _ in local_copies(store) if e.startswith(prefix)), None)
+        if hit is None:
+            return None
+        entry, size = hit
+        os.mkdir(stage_name, 0o700, dir_fd=parent)
+        stage = fd = None
+        try:
+            stage = os.open(stage_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            if not private_dir(stage):
+                return None
+            fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=store)
+            clone_file(fd, stage, STAGED)
+            if os.stat(STAGED, dir_fd=stage, follow_symlinks=False).st_size != size:
+                return None
+            os.chmod(STAGED, 0o644, dir_fd=stage)
+            os.link(STAGED, dest, src_dir_fd=stage, dst_dir_fd=parent, follow_symlinks=False)
+            with contextlib.suppress(OSError):
+                os.utime(entry, dir_fd=store, follow_symlinks=False)
+            return size
+        finally:
+            for held in (fd, stage):
+                if held is not None:
+                    os.close(held)
+            remove_stage(parent, stage_name)
+    except OSError:
+        return None
+    finally:
+        os.close(store)
 
 
 def fetch_cache_into(name: str, parent: int, dest: str, config: dict, record: dict, started: float,
@@ -737,8 +937,10 @@ def fetch_cache_into(name: str, parent: int, dest: str, config: dict, record: di
                 os.fchmod(fd, 0o644)
                 # no-replace: fails if DEST appeared meanwhile
                 os.link(STAGED, dest, src_dir_fd=stage, dst_dir_fd=parent, follow_symlinks=False)
+                kept = keep_local_copy(name, fd, size)
                 return EXIT_HIT, {**record, "address": address, "bytes": size, "wait_seconds": round(wait, 3),
-                                  "seconds": round(time.monotonic() - started, 3)}
+                                  "seconds": round(time.monotonic() - started, 3),
+                                  **({"local_copy": kept} if kept else {})}
             errors.append(f"{address}: {why}")
         except OSError as error:
             errors.append(f"{address}: {type(error).__name__}")
@@ -864,6 +1066,10 @@ def handle(conn: socket.socket, slots: threading.BoundedSemaphore) -> None:
                 finally:
                     slots.release()
                 answer = {"code": code, "record": {**record, "via": "broker"}}
+                if request["verb"] == "cache":
+                    # one line a request in the LaunchAgent's log: which object, from where, how long
+                    print(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "code": code,
+                                      **answer["record"]}, sort_keys=True), flush=True)
         try:
             conn.settimeout(10)
             conn.sendall((json.dumps(answer) + "\n").encode())

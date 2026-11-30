@@ -55,6 +55,9 @@ Stale copies and label drift. On a host with an over-the-air release installed (
 of this script whose runner files differ from that release's and are older than it (by its
 .glaeda-source.json stamp, its release, or its git commit date; unknown counts as older) blocks: the
 plan says which copy to run instead, and the release's plan labels are compared with this copy's.
+The copy the fleet staged (~/glaeda-runner/scripts, stamped) is a reference too: a ~/glaeda checkout
+older than it (an earlier day, or that day without the staged commit in its history) blocks the same
+way, so a stale checkout never reports `register unchanged` while the staged copy would relabel.
 --allow-stale overrides. The register step lists every label drift it sees: the receipt's or GitHub's
 registered labels against what this version would register.
 
@@ -177,6 +180,14 @@ HEADLESS_HELPER = (b"#!/bin/sh\nset -eu\nrunner=\"$1\"\n"
                    b"exec \"$runner/glaeda-hooks/listen.sh\"\n")
 ONLINE_WAIT_S = 90
 WORKLOAD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# The open files a runner and every job under it may hold (its LaunchAgent's or LaunchDaemon's SoftResourceLimits). A
+# launchd job without one gets launchd's stock soft limit, 256 on macOS, which a build or test that opens many files
+# or spawns many tools (xcodebuild, a simulator) runs out of. The same 256 is what made the shutdown monitor
+# (spindump, com.apple.spindump, a system LaunchDaemon outside this plist) log "Unable to spawn heap: 24 (Too many
+# open files)" on cmux24, 2026-11-29; that one is the fleet op maxfiles-floor's to raise. 10240 is OPEN_MAX, under
+# every Mac's kern.maxfilesperproc, so setrlimit never refuses it; the hard limit stays launchd's (unlimited).
+# glaeda-mini-health's maxfiles_low reads it back from each runner LaunchAgent and from launchd's own limit.
+RUNNER_NOFILE = 10240
 PUBLIC_API = "https://api.github.com/"
 TOKEN_RE = r"[A-Za-z0-9_.\-]+"
 LISTENING = "Listening for Jobs"
@@ -192,6 +203,7 @@ GATE_HELD = "glaeda-cmux-runner-gate: holding the listener off"  # the gate's li
 UPDATE_STATE = ".local/state/glaeda/update"
 RUNNER_FILES = ("glaeda-cmux-runner", "glaeda-cmux-runner-hook", "glaeda_fleet_labels.py", "glaeda_reservation.py")
 SOURCE_STAMP = ".glaeda-source.json"
+STAGED_DIR = "glaeda-runner/scripts"  # glaeda-cmux-runner-fleet REMOTE_DIR: where the fleet stages its copy
 NO_RELEASE_CHECK = "GLAEDA_CMUX_RUNNER_NO_RELEASE_CHECK"  # set for the release copy's own plan (no recursion)
 RELEASE_TAG_RE = r"r-(\d{4})(\d{2})(\d{2})-[0-9a-f]{12}"
 DAY_RE = r"\d{4}-\d{2}-\d{2}"
@@ -505,7 +517,11 @@ def member_labels(manifest: Any, member: str, prior_labels: list[str] | None = N
         hosts = manifest.get("hosts") if isinstance(manifest, dict) else None
         host = hosts.get(member) if isinstance(hosts, dict) else None
         hardware = host.get("hardware") if isinstance(host, dict) else None
-        extra["accepted_build"] = rule.accepted_xcode_build(manifest, hardware) or host_class_xcode_build(hardware)
+        # TOOLCHAIN_PIN_ORDER: the host's own class receipt first, the manifest's acceptance only where the host has
+        # none. The receipt is what the hook's gate judges on this Mac; the manifest's acceptance names the class's
+        # build, which a host whose receipt was re-run on another Xcode does not have, and labels from it put the
+        # runner on a pool whose jobs its gate then refuses.
+        extra["accepted_build"] = host_class_xcode_build(hardware) or rule.accepted_xcode_build(manifest, hardware)
     return rule.member_labels(manifest, member, lambda app: xcode_present(app), ios_sim_ok, macos_major=major,
                               **extra)
 
@@ -1076,6 +1092,11 @@ def agent_plist(ctx: Context) -> dict[str, Any]:
     }
     if ctx.headless:
         del plist["StandardOutPath"], plist["StandardErrorPath"]  # HEADLESS_HELPER opens them as the user
+    else:
+        # RUNNER_NOFILE, not launchd's stock 256. A LaunchAgent only: a LaunchDaemon's plist is the root step's
+        # (glaeda-runner-daemon-root accepts no other key), so a new key there would fail every headless host's apply
+        # on ROOT STEP NEEDED; it inherits launchd's own limit, which the fleet op maxfiles-floor raises.
+        plist["SoftResourceLimits"] = {"NumberOfFiles": RUNNER_NOFILE}
     if not console_session_runner(ctx):
         plist["SessionCreate"] = True
     if pool_user_of(ctx):
@@ -1122,14 +1143,58 @@ def daemon_path(ctx: Any) -> Path:
 
 
 def sudo_allows(ctx: Any, argv: list[str]) -> bool:
-    """sudo would run argv here without a password (`sudo -n -l`, which runs nothing). Cached per run."""
+    """sudo would run argv here without a password: `sudo -n -l`'s listing (which runs nothing) has a NOPASSWD rule
+    for exactly argv, or NOPASSWD: ALL, as its last match (sudo_nopasswd). Not `sudo -n -l ARGV`'s exit: that is 0 for
+    any rule that allows argv, a password one included. 2026-11-29: cmux11s's `cmux ALL=(ALL) ALL` passed that test,
+    so gateway instances 14-19 took the headless path, `sudo -n install` failed, and no plist was staged for the root
+    step its note named. Cached per run."""
     cache = getattr(ctx, "sudo_cache", None)
     if not isinstance(cache, dict):
         cache = ctx.sudo_cache = {}
-    key = tuple(argv)
-    if key not in cache:
-        cache[key] = run([SUDO, "-n", "-l", *argv], timeout=20)[0] == 0
-    return cache[key]
+    if "listing" not in cache:
+        code, out = run([SUDO, "-n", "-l"], timeout=20)
+        cache["listing"] = out if code == 0 else ""
+    return sudo_nopasswd(cache["listing"], " ".join(argv))
+
+
+SUDO_TAG = re.compile(r"([A-Z_]+):\s*")  # NOPASSWD:, SETENV:, ... before a command
+
+
+def sudo_nopasswd(listing: str, command: str) -> bool:
+    # glaeda-mini-health's sudo_nopasswd is the same rule; test-glaeda-cmux-runner.py holds the two to the same answers.
+    # Conservative by intent only (wildcard negation and runas !root are not modeled); `sudo -n` still enforces.
+    """Whether `sudo -n -l`'s listing lets this user run command as root without a password: the last rule that
+    matches it (exactly, or ALL) wins, as in sudoers, and must carry NOPASSWD; a negated match refuses. Anything
+    it cannot read is no."""
+    lines = listing.splitlines()
+    start = next((i + 1 for i, line in enumerate(lines) if "may run the following commands" in line), None)
+    if start is None:
+        return False
+    allowed = False
+    root = nopasswd = False
+    for line in lines[start:]:
+        if not line.strip():
+            continue
+        m = re.match(r"\s*\(([^)]*)\)\s*(.*)$", line)
+        if m:  # a new entry: its runas users, and tags that start from the defaults
+            users = {u.strip() for u in m.group(1).split(":")[0].split(",")}
+            root, nopasswd, rest = bool(users & {"root", "ALL"}), False, m.group(2)
+        elif line[:1].isspace():
+            rest = line  # a continuation of the entry above
+        else:
+            break  # another section
+        for item in (part.strip() for part in rest.split(",")):
+            while True:  # tags carry to the rest of the entry until another sets them
+                tag = SUDO_TAG.match(item)
+                if not tag:
+                    break
+                if tag.group(1) in {"NOPASSWD", "PASSWD"}:
+                    nopasswd = tag.group(1) == "NOPASSWD"
+                item = item[tag.end():]
+            negated = item.startswith("!")
+            if root and item.lstrip("!") in {command, "ALL"}:
+                allowed = nopasswd and not negated
+    return allowed
 
 
 def root_writes(ctx: Any) -> bool:
@@ -1165,6 +1230,26 @@ def daemon_plist_bytes(ctx: Context) -> bytes:
     as_daemon = copy.copy(ctx)
     as_daemon.headless = True
     return plistlib.dumps(agent_plist(as_daemon), sort_keys=True)
+
+
+SUDO_WANTS_PASSWORD_RE = re.compile(r"password is required|terminal is required|no tty present|askpass")
+
+
+def sudo_refusal(ctx: Context, out: str, what: str) -> str:
+    """Why a `sudo -n` step failed. Every sudo here is -n, so a host whose sudo asks for a password refuses at once
+    instead of prompting on a tty (an operator's ssh -t) or hanging an apply; that refusal names the root step, which
+    runs through fleet-sudo (the fleet password, piped, never a terminal)."""
+    if SUDO_WANTS_PASSWORD_RE.search(out or ""):
+        # The note says this apply staged the plist the root step installs: make it so, whichever step refused.
+        # 2026-11-29 cmux11s 14-19: install_service_file's refusal named the root step and staged nothing, and the
+        # root step refused ("no staged plist").
+        try:
+            ctx.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+            write_atomic(ctx.state / DAEMON_STAGE, daemon_plist_bytes(ctx), 0o644)
+        except OSError as error:
+            return f"staging the plist for the root step failed: {error}; {out or what}"
+        return root_step_note(ctx, what)
+    return out or what
 
 
 def root_step_note(ctx: Context, why: str) -> str:
@@ -1243,7 +1328,7 @@ def start_agent(ctx: Context, act: dict[str, Any], plist: str) -> str | None:
     means to keep stopped (a hand `launchctl disable`, or a hold whose mark is gone)."""
     ctx.log_offset = ctx.log_path.stat().st_size if ctx.log_path.is_file() else 0
     domain = f"system/{ctx.label}" if ctx.headless else f"{agent_domain(ctx)}/{ctx.label}"
-    launcher = [SUDO, LAUNCHCTL] if ctx.headless else [LAUNCHCTL]
+    launcher = [SUDO, "-n", LAUNCHCTL] if ctx.headless else [LAUNCHCTL]
     if launchctl_disabled(ctx):
         code, out = run([*launcher, "enable", domain])
         act["wasDisabled"], act["enabled"] = True, code == 0
@@ -1335,20 +1420,83 @@ def installed_release(home: Path) -> dict[str, Any] | None:
     return {"tag": tag, "date": "-".join(found.groups()), "scripts": scripts}
 
 
+def staged_copy(home: Path) -> dict[str, Any] | None:
+    """The copy glaeda-cmux-runner-fleet staged here (~/glaeda-runner/scripts, its .glaeda-source.json stamp naming
+    the commit the operator's guard checked), or None: what the fleet's applies and `fleet runner relabel` run."""
+    scripts = home / STAGED_DIR
+    if not (scripts / "glaeda-cmux-runner").is_file():
+        return None
+    source = script_source(scripts)
+    if source is None or source.get("via", "").split(" ", 1)[0] != "stamp":
+        return None  # a copy with no stamp vouches for nothing newer
+    return {"date": source["date"], "source": source.get("source") or "", "scripts": scripts}
+
+
+def has_commit(checkout: Path, ancestor: str, head: str) -> bool | None:
+    """True when `head` contains `ancestor` in `checkout`'s history, False when it does not (or the checkout has
+    never fetched it), None when git cannot say."""
+    if not (re.fullmatch(r"[0-9a-f]{40}", ancestor or "") and re.fullmatch(r"[0-9a-f]{40}", head or "")):
+        return None
+    if ancestor == head:
+        return True
+    code, _ = run(["git", "-C", os.fspath(checkout), "cat-file", "-e", f"{ancestor}^{{commit}}"], timeout=20)
+    if code != 0:
+        return False  # never fetched: this checkout predates it or never saw it, so it cannot contain it
+    code, _ = run(["git", "-C", os.fspath(checkout), "merge-base", "--is-ancestor", ancestor, head], timeout=20)
+    return {0: True, 1: False}.get(code)
+
+
+def older_than_staged(own: dict[str, Any] | None, staged: dict[str, Any]) -> bool:
+    """This copy is older than the fleet's staged copy: unknown origin, an earlier day, or the same day without the
+    staged commit in its history (a ~/glaeda checkout left detached at an older commit of that day)."""
+    if own is None or own["date"] < staged["date"]:
+        return True
+    if own["date"] > staged["date"]:
+        return False
+    if own.get("source") == staged["source"]:
+        return False
+    if own.get("via") == "git":
+        return has_commit(SCRIPT_DIR.parent, staged["source"], own.get("source") or "") is not True
+    return True  # two stamps of one day naming different commits: nothing here says which is newer
+
+
 def copy_check(ctx: Context) -> dict[str, Any] | None:
-    """How this copy compares with the installed release: None when there is none, or it is this copy."""
+    """How this copy compares with the installed release and with the copy the fleet staged here: None when neither
+    exists, is this copy, or has other runner files. Stale against either blocks (preflight scriptCopy): run from an
+    old ~/glaeda checkout, a plan computed this copy's labels and said `register unchanged` while the staged copy
+    (main) would relabel (Xcode 27.2, 2026-11-29: the host-side plan disagreed with the staged one)."""
     if os.environ.get(NO_RELEASE_CHECK):
         return None
-    release = installed_release(ctx.home)
-    if release is None or os.path.realpath(release["scripts"]) == os.path.realpath(SCRIPT_DIR):
-        return None
-    if all(sha256_file(SCRIPT_DIR / name) == sha256_file(release["scripts"] / name) for name in RUNNER_FILES):
-        return None
     own = script_source(SCRIPT_DIR)
-    stale = own is None or own["date"] < release["date"] or bool(own.get("tag") and own["tag"] != release["tag"])
-    return {"state": "stale" if stale else "differs", "release": release["tag"], "copy": own,
-            "releaseScript": ctx.show(release["scripts"] / "glaeda-cmux-runner"),
-            "releaseScriptPath": os.fspath(release["scripts"] / "glaeda-cmux-runner")}
+
+    def same(scripts: Path) -> bool:
+        return os.path.realpath(scripts) == os.path.realpath(SCRIPT_DIR) or all(
+            sha256_file(SCRIPT_DIR / name) == sha256_file(scripts / name) for name in RUNNER_FILES)
+
+    release = installed_release(ctx.home)
+    if release is not None and not same(release["scripts"]):
+        stale = own is None or own["date"] < release["date"] or bool(own.get("tag") and own["tag"] != release["tag"])
+        if stale:
+            return {"state": "stale", "against": "release", "release": release["tag"], "copy": own,
+                    "releaseScript": ctx.show(release["scripts"] / "glaeda-cmux-runner"),
+                    "releaseScriptPath": os.fspath(release["scripts"] / "glaeda-cmux-runner")}
+    else:
+        release = None
+    staged = staged_copy(ctx.home)
+    if staged is not None and not same(staged["scripts"]) and older_than_staged(own, staged):
+        return {"state": "stale", "against": "staged", "release": f"staged {staged['source'][:12]} {staged['date']}",
+                "copy": own, "releaseScript": ctx.show(staged["scripts"] / "glaeda-cmux-runner"),
+                "releaseScriptPath": os.fspath(staged["scripts"] / "glaeda-cmux-runner")}
+    if release is not None:
+        return {"state": "differs", "against": "release", "release": release["tag"], "copy": own,
+                "releaseScript": ctx.show(release["scripts"] / "glaeda-cmux-runner"),
+                "releaseScriptPath": os.fspath(release["scripts"] / "glaeda-cmux-runner")}
+    return None
+
+
+def copy_ref(copy: dict[str, Any]) -> str:
+    """The copy a scriptCopy finding compares with, for a line: `release r-...` or `staged <commit> <day>`."""
+    return copy["release"] if copy.get("against") == "staged" else f"release {copy['release']}"
 
 
 def release_plan_labels(script: str, argv: list[str]) -> list[str] | None:
@@ -1595,8 +1743,16 @@ def plan_install(ctx: Context, receipt: dict[str, Any] | None) -> list[dict[str,
             act["label"] = companions[path][1]
             if kind == "relay":
                 act["socket"] = os.fspath(relay_socket(ctx))
-            act["loaded"] = None if ctx.skip_launchctl else run(
-                [LAUNCHCTL, "print", f"{agent_domain(ctx)}/{act['label']}"])[0] == 0
+            act["loaded"] = None if ctx.skip_launchctl else companion_loaded(ctx, act["label"])
+            if kind == "relay":
+                legacy = relay_legacy_agent_path(ctx)
+                stale = legacy.exists() or (not ctx.skip_launchctl and
+                                            run([LAUNCHCTL, "print", f"{agent_domain(ctx)}/{act['label']}"])[0] == 0)
+                if stale:
+                    act["legacyAgent"] = os.fspath(legacy)
+                    if state == "unchanged":
+                        act["state"] = state = "update"
+                        act["note"] = "moves the relay off its gui LaunchAgent (it dies at logout)"
         if kind == "agent":
             act["label"] = ctx.label
             act["loaded"] = launchctl_loaded(ctx)
@@ -1616,7 +1772,7 @@ def plan_install(ctx: Context, receipt: dict[str, Any] | None) -> list[dict[str,
         for old in [a for a in (receipt or {}).get("actions", [])
                     if a.get("kind") in COMPANIONS and a.get("kind") not in declared and a.get("owned")]:
             current = sha256_file(Path(str(old.get("path"))))
-            loaded = not ctx.skip_launchctl and run([LAUNCHCTL, "print", f"{agent_domain(ctx)}/{old.get('label')}"])[0] == 0
+            loaded = not ctx.skip_launchctl and companion_loaded(ctx, str(old.get("label")))
             if current is not None or loaded:
                 # a plist removed by hand while launchd still runs the job: ours by the receipt, booted out all the same
                 ours = current is None or current == old.get("ownedSha256")
@@ -2133,9 +2289,9 @@ def bootout(ctx: Context, wait_s: float = 15.0) -> bool:
     launchd SIGKILLs a job 5 s after its SIGTERM, so wait_s covers that). False: still loaded, or a print that
     failed some other way (sudo refused, a timeout), and the caller must not act as if it stopped."""
     domain = f"system/{ctx.label}" if ctx.headless else f"{agent_domain(ctx)}/{ctx.label}"
-    run([SUDO, LAUNCHCTL, "bootout", domain] if ctx.headless else [LAUNCHCTL, "bootout", domain])
+    run([SUDO, "-n", LAUNCHCTL, "bootout", domain] if ctx.headless else [LAUNCHCTL, "bootout", domain])
     deadline = time.monotonic() + wait_s
-    while run(([SUDO, LAUNCHCTL, "print", domain] if ctx.headless
+    while run(([SUDO, "-n", LAUNCHCTL, "print", domain] if ctx.headless
                else [LAUNCHCTL, "print", domain]))[0] != LAUNCHCTL_NOT_FOUND:
         if time.monotonic() >= deadline:
             return False
@@ -2154,10 +2310,10 @@ def install_service_file(ctx: Context, path: Path, data: bytes, mode: int) -> No
         os.fchmod(tmp.fileno(), mode)
         staged = Path(tmp.name)
     try:
-        code, out = run([SUDO, "/usr/bin/install", "-o", "root", "-g", "wheel", "-m", oct(mode)[2:],
+        code, out = run([SUDO, "-n", "/usr/bin/install", "-o", "root", "-g", "wheel", "-m", oct(mode)[2:],
                          os.fspath(staged), os.fspath(path)])
         if code != 0:
-            raise OSError(out or f"sudo install exited {code}")
+            raise OSError(sudo_refusal(ctx, out, f"installing {path} as root (sudo install exited {code})"))
     finally:
         staged.unlink(missing_ok=True)
 
@@ -2177,13 +2333,13 @@ def ensure_headless_helper(ctx: Context) -> None:
         os.fchmod(tmp.fileno(), 0o755)
         staged = Path(tmp.name)
     try:
-        code, out = run([SUDO, "/bin/mkdir", "-p", os.fspath(SYSTEM_HELPER.parent)])
+        code, out = run([SUDO, "-n", "/bin/mkdir", "-p", os.fspath(SYSTEM_HELPER.parent)])
         if code != 0:
-            raise OSError(out or f"sudo mkdir exited {code}")
-        code, out = run([SUDO, "/usr/bin/install", "-o", "root", "-g", "wheel", "-m", "755",
+            raise OSError(sudo_refusal(ctx, out, f"creating {SYSTEM_HELPER.parent} (sudo mkdir exited {code})"))
+        code, out = run([SUDO, "-n", "/usr/bin/install", "-o", "root", "-g", "wheel", "-m", "755",
                          os.fspath(staged), os.fspath(SYSTEM_HELPER)])
         if code != 0:
-            raise OSError(out or f"sudo install exited {code}")
+            raise OSError(sudo_refusal(ctx, out, f"installing {SYSTEM_HELPER} (sudo install exited {code})"))
     finally:
         staged.unlink(missing_ok=True)
 
@@ -2281,7 +2437,8 @@ def apply_install(ctx: Context, actions: list[dict[str, Any]], receipt_doc: dict
             if adopted:
                 receipt_doc["registration"] = adopted
                 act["note"] = "adopted the registration an interrupted --apply finished in this directory"
-        elif kind == "relay" and state in {"create", "update", "remove"} and act.get("loaded") and runner_busy(ctx):
+        elif kind == "relay" and state in {"create", "update", "remove"} \
+                and (act.get("loaded") or act.get("legacyAgent")) and runner_busy(ctx):
             # a job may be talking through the relay: unloading it now would cut that connection
             act["state"], act["note"] = "failed", ("the runner has a job that may use the relay; nothing changed, "
                                                    "re-run when idle")
@@ -2290,17 +2447,21 @@ def apply_install(ctx: Context, actions: list[dict[str, Any]], receipt_doc: dict
             # sees the change again instead of an "unchanged" plist under an old process
             if not ctx.skip_launchctl and not bootout_watch(ctx, act["label"]):
                 act["state"], act["note"] = "failed", f"launchd still has the old {kind} agent; nothing written, re-run"
-            elif kind == "relay" and (why := prepare_relay_dir(ctx)):
+            elif kind == "relay" and (why := prepare_relay_dir(ctx) or drop_legacy_relay(ctx, act)):
                 act["state"], act["note"] = "failed", why[:400]
             else:
                 data, mode = desired_files(ctx)[Path(act["path"])]
-                write_atomic(Path(act["path"]), data, mode)
-                act["applied"] = act["owned"] = True
-                act["ownedSha256"] = act["sha256"]
-                if not ctx.skip_launchctl:
-                    restart_watch(ctx, act)
+                try:
+                    install_companion_file(ctx, act, data, mode)
+                except OSError as error:
+                    act["state"], act["note"] = "failed", f"cannot write {act['path']}: {error}"[:400]
+                else:
+                    act["applied"] = act["owned"] = True
+                    act["ownedSha256"] = act["sha256"]
+                    if not ctx.skip_launchctl:
+                        restart_watch(ctx, act)
         elif kind in COMPANIONS and state == "unchanged" and not ctx.skip_launchctl and not act.get("loaded"):
-            if kind == "relay" and (why := prepare_relay_dir(ctx)):
+            if kind == "relay" and (why := prepare_relay_dir(ctx) or drop_legacy_relay(ctx, act)):
                 act["state"], act["note"] = "failed", why[:400]
             else:
                 restart_watch(ctx, act)
@@ -2309,8 +2470,9 @@ def apply_install(ctx: Context, actions: list[dict[str, Any]], receipt_doc: dict
                 # still owned, plist kept: the next apply plans the removal again
                 act["state"], act["note"] = "failed", f"launchd still has the {kind} agent; its plist is kept, re-run"
             else:
-                Path(act["path"]).unlink(missing_ok=True)
+                remove_companion_file(ctx, act)
                 if kind == "relay":
+                    relay_legacy_agent_path(ctx).unlink(missing_ok=True)
                     remove_relay_socket(ctx, act)
                 act["applied"], act["owned"], act["ownedSha256"] = True, False, None
         elif kind == "agent-move" and state == "move":
@@ -2324,7 +2486,15 @@ def apply_install(ctx: Context, actions: list[dict[str, Any]], receipt_doc: dict
             if kind == "agent" and (act.get("loaded") or getattr(ctx, "agent_started", False)):
                 act["loaded"] = ctx.agent_started = False  # the step above stopped it idle
             if kind == "agent":
-                install_service_file(ctx, Path(act["path"]), data, mode)
+                try:
+                    install_service_file(ctx, Path(act["path"]), data, mode)
+                except OSError as error:
+                    # a failed step with its reason, like the supervisor's: the receipt and the JSON still get
+                    # written (2026-11-29 cmux11s 14-19: this raised, the apply printed a traceback and no JSON,
+                    # and the runner it had just registered had no receipt)
+                    act["state"], act["note"] = "failed", str(error)[-900:]
+                    failed = True
+                    continue
             else:
                 write_atomic(Path(act["path"]), data, mode)
             act["applied"] = act["owned"] = True
@@ -2507,7 +2677,7 @@ def service_may_run(ctx: Context) -> bool:
     if getattr(ctx, "sandbox", False):
         return False
     domain = f"system/{ctx.label}" if ctx.headless else f"{agent_domain(ctx)}/{ctx.label}"
-    return run([SUDO, LAUNCHCTL, "print", domain] if ctx.headless else [LAUNCHCTL, "print", domain])[0] \
+    return run([SUDO, "-n", LAUNCHCTL, "print", domain] if ctx.headless else [LAUNCHCTL, "print", domain])[0] \
         != LAUNCHCTL_NOT_FOUND
 
 
@@ -2534,8 +2704,9 @@ def apply_uninstall(ctx: Context, actions: list[dict[str, Any]]) -> None:
                     f"launchd still has the {act['kind']} agent; nothing else removed, re-run" if other is act
                     else f"kept: the {act['kind']} agent did not unload")
             return
-        Path(act["path"]).unlink(missing_ok=True)
+        remove_companion_file(ctx, act)
         if act["kind"] == "relay":
+            relay_legacy_agent_path(ctx).unlink(missing_ok=True)
             remove_relay_socket(ctx, act)
         act["applied"] = True
     removing = [act for act in removing if act["kind"] not in COMPANIONS]
@@ -2561,9 +2732,9 @@ def apply_uninstall(ctx: Context, actions: list[dict[str, Any]]) -> None:
             continue
         if act["kind"] == "agent":
             if ctx.headless:
-                code, out = run([SUDO, "/bin/rm", "-f", act["path"]])
+                code, out = run([SUDO, "-n", "/bin/rm", "-f", act["path"]])
                 if code != 0:
-                    act["state"], act["note"] = "failed", f"sudo remove failed: {out[-300:]}"
+                    act["state"], act["note"] = "failed", sudo_refusal(ctx, out[-300:], f"removing {act['path']} (sudo rm)")[-900:]
                     continue
             else:
                 Path(act["path"]).unlink()
@@ -2834,6 +3005,16 @@ SIGN_HOLD_CONTROLLER_CONFIG = Path(".local/share/cmux-fleet-client/client.json")
 SIGN_HOLD_FLAG = "--trusted-next-signing"
 _SIGN_HOLD_MEMO: dict[tuple[str, str | None], tuple[float, Any, list[str]]] = {}
 SIGN_HOLD_RETRY_S = 3.0  # one retry of a failed read before the hold fails open
+# SIGN_HOLD_QUOTA_WAITS: a spent anonymous quota is waited out, not read into. GitHub's /rate_limit answer costs no
+# quota, so after a failed runs list the hold asks it once: with fewer than SIGN_HOLD_PASS_READS reads left (one
+# discovery pass) the retry is skipped and the reset time is kept in SIGN_HOLD_QUOTA_STATE, and until then no pass
+# lists runs anonymously (known blockers are still rechecked through the controller, which costs no GitHub quota).
+# The hold holds through the wait exactly as on any unreadable answer, inside the same cap. Before this, each
+# 10-minute OTA attempt spent a pass and its retry (20 reads) into the office minis' shared 60/h, so a spent quota
+# stayed spent: on 2026-11-29 the signing mini read 0 of 60 left and deferred every attempt from 04:36Z, keeping
+# the old hook on its signing runners for the whole 3 h cap.
+SIGN_HOLD_RATE_URL = "https://api.github.com/rate_limit"
+SIGN_HOLD_QUOTA_STATE = "sign-hold-quota.json"
 # What the hold did in this refresh (a deferral, or an install at its cap), for --refresh-hooks' "signHold":
 # glaeda-update writes it to its jsonl and converge.json. Its stderr lines are not kept (2026-11-05 10:16Z: a signing
 # runner took hook bcdd1aac over an active run that lacked it, and nothing on the host said why).
@@ -2954,6 +3135,49 @@ def sign_hold_recheck(home: Path, known: list[tuple[int, str]]) -> list[tuple[in
     return still
 
 
+def sign_hold_pass_reads() -> int:
+    """The anonymous reads one discovery pass makes at least: one runs list per source per active status."""
+    return len(SIGN_HOLD_SOURCES) * len(SIGN_HOLD_ACTIVE)
+
+
+def sign_hold_quota_path(home: Path) -> Path:
+    return home / ".local/state/glaeda/cmux-runner" / SIGN_HOLD_QUOTA_STATE
+
+
+def sign_hold_quota_wait(home: Path | None, now: Callable[[], float] = time.time) -> float | None:
+    """The reset time (epoch seconds) of a spent anonymous quota this host recorded and has not reached, else None."""
+    if home is None:
+        return None
+    try:
+        until = json.loads(sign_hold_quota_path(home).read_text()).get("resetAt")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(until, (int, float)) or isinstance(until, bool) or until <= now():
+        return None
+    return float(until)
+
+
+def sign_hold_quota_spent(home: Path | None) -> float | None:
+    """Ask GitHub's /rate_limit (no quota) whether a discovery pass would fit; when it would not, record and return
+    the reset time. None: it would fit, or the answer could not be read (then the retry runs as before)."""
+    body = sign_hold_fetch(SIGN_HOLD_RATE_URL)
+    try:
+        core = json.loads(body)["resources"]["core"] if body is not None else None
+        remaining, reset = core["remaining"], core["reset"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (remaining, reset)):
+        return None
+    if remaining >= sign_hold_pass_reads():
+        return None
+    if home is not None:
+        with contextlib.suppress(OSError):
+            path = sign_hold_quota_path(home)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(path, (json.dumps({"resetAt": reset, "remaining": remaining}) + "\n").encode(), 0o644)
+    return float(reset)
+
+
 def sign_hold_blockers(digest: str, cache: dict[str, bool], home: Path | None = None,
                        known: list[tuple[int, str]] | None = None,
                        installed: str | None = None) -> list[tuple[int, str]] | None:
@@ -2971,6 +3195,8 @@ def sign_hold_blockers(digest: str, cache: dict[str, bool], home: Path | None = 
             still = sign_hold_recheck(home, known)
         if still:
             return still
+    if sign_hold_quota_wait(home) is not None:
+        return None  # SIGN_HOLD_QUOTA_WAITS: no anonymous list until the spent quota resets
     runs = sign_hold_runs()
     if runs is None:
         return None
@@ -3064,8 +3290,11 @@ def sign_hold(home: Path, digest: str, installed: str | None = None,
         if isinstance(state.get("blockers"), list) and all(isinstance(b, list) and len(b) == 2
                                                           for b in state["blockers"]) else []
     blockers = sign_hold_blockers(digest, cache, home, known, installed)
-    if blockers is None:  # any unreadable answer (a failed read, malformed data, too many pages): one more pass
-        time.sleep(SIGN_HOLD_RETRY_S)
+    quota_until = sign_hold_quota_wait(home, now)
+    if blockers is None and quota_until is None:
+        quota_until = sign_hold_quota_spent(home)  # SIGN_HOLD_QUOTA_WAITS: a retry into a spent quota only spends
+    if blockers is None and quota_until is None:  # any unreadable answer (a failed read, malformed data, too many
+        time.sleep(SIGN_HOLD_RETRY_S)               # pages): one more pass
         blockers = sign_hold_blockers(digest, cache, home, known, installed)
     note: str | None = None
     events_before = len(_SIGN_HOLD_EVENTS)
@@ -3076,7 +3305,11 @@ def sign_hold(home: Path, digest: str, installed: str | None = None,
         # longer costs nothing, and installing over a run that lacks the new one strands its sign job (10:16Z)
         since = since if since is not None else now()
         held_since = f"{datetime.datetime.fromtimestamp(since, datetime.timezone.utc):%H:%M:%SZ}"
-        why = ("could not read the active runs of a signing workflow or their signing-hook lists (after one retry)"
+        why = (("the anonymous GitHub quota is spent until "
+                f"{datetime.datetime.fromtimestamp(quota_until, datetime.timezone.utc):%H:%M:%SZ}"
+                ", so the active runs of the signing workflows are not listed until then")
+               if blockers is None and quota_until is not None else
+               "could not read the active runs of a signing workflow or their signing-hook lists (after one retry)"
                if blockers is None else
                "an active signing run's commit does not list hook " + digest[:12] + " ("
                + ", ".join(f"run {rid} at {sha[:12]}" for rid, sha in blockers) + ")")
@@ -3297,11 +3530,11 @@ def preflight(ctx: Context) -> dict[str, Any]:
         own = copy.get("copy") or {}
         what = f"{own.get('via')} {own.get('source', '')[:12]} {own.get('date')}" if own else "unknown source"
         if copy["state"] == "stale":
-            check("scriptCopy", False, f"older than release {copy['release']} ({what})",
+            check("scriptCopy", False, f"older than {copy_ref(copy)} ({what})",
                   f"run {copy['releaseScript']} instead, stage main (fleet runner relabel), or pass --allow-stale",
                   blocking=not ctx.allow_stale)
         else:
-            check("scriptCopy", None, f"differs from release {copy['release']} ({what})", "not older; used as is")
+            check("scriptCopy", None, f"differs from {copy_ref(copy)} ({what})", "not older; used as is")
     disk = (which("cmux-disk", (os.fspath(ctx.home / ".local/bin/cmux-disk"),))
             or which("glaeda-disk", (os.fspath(ctx.home / ".local/bin/glaeda-disk"),)))
     check("glaedaDisk", disk is not None or None, disk or "not installed",
@@ -3331,10 +3564,10 @@ def render(ctx: Context, receipt: dict[str, Any]) -> str:
                          f"registered labels differ from what this version would register: {drift_text(drift)}")
     copy = receipt.get("scriptCopy")
     if copy and copy.get("labelDrift"):
-        lines.append(f"label drift (release {copy['release']}): the installed release would register "
-                     f"{drift_text(copy['labelDrift'])} against this copy")
+        lines.append(f"label drift ({copy_ref(copy)}): the {'staged copy' if copy.get('against') == 'staged' else 'installed release'} "
+                     f"would register {drift_text(copy['labelDrift'])} against this copy")
     elif copy and copy.get("releaseLabels") is None and copy["state"] == "stale":
-        lines.append(f"label drift (release {copy['release']}): unknown; its plan did not run")
+        lines.append(f"label drift ({copy_ref(copy)}): unknown; its plan did not run")
     if mode == "install":
         route = receipt["routing"]
         if route.get("note"):
@@ -3985,10 +4218,10 @@ def watch_plist(ctx: Context) -> dict[str, Any]:
 def bootout_watch(ctx: Context, label: str, wait_s: float = 15.0) -> bool:
     """Unload a watch agent; True once launchd no longer has it (print exits LAUNCHCTL_NOT_FOUND), as bootout does
     for the runner. False: still loaded, or launchctl could not tell, and its plist must stay so a re-run retries."""
-    domain = f"{agent_domain(ctx)}/{label}"
-    run([LAUNCHCTL, "bootout", domain])
+    domain = f"{companion_domain(ctx, label)}/{label}"
+    run(companion_launchctl(ctx, "bootout", domain))
     deadline = time.monotonic() + wait_s
-    while run([LAUNCHCTL, "print", domain])[0] != LAUNCHCTL_NOT_FOUND:
+    while run(companion_launchctl(ctx, "print", domain))[0] != LAUNCHCTL_NOT_FOUND:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.25)
@@ -3997,8 +4230,8 @@ def bootout_watch(ctx: Context, label: str, wait_s: float = 15.0) -> bool:
 
 def restart_watch(ctx: Context, act: dict[str, Any]) -> None:
     """Load the watch agent's plist (after watch_unloaded). The watch loop holds no job, so it is never waited for."""
-    domain = agent_domain(ctx)
-    code, out = run([LAUNCHCTL, "bootstrap", domain, act["path"]])
+    domain = companion_domain(ctx, act["label"])
+    code, out = run(companion_launchctl(ctx, "bootstrap", domain, act["path"]))
     act["bootstrapped"] = code == 0
     if code != 0:
         act["state"], act["note"] = "failed", ("launchctl bootstrap failed: " + out)[:400]
@@ -4064,8 +4297,92 @@ def relay_socket(ctx: Context) -> Path:
 
 
 def relay_plist_path(ctx: Context) -> Path | None:
-    """The dedicated runner's LAN relay LaunchAgent, or None when its entry declares no lanRelay."""
-    return ctx.agents / f"{relay_label(ctx)}.plist" if relay_of(ctx) else None
+    """The dedicated runner's LAN relay LaunchDaemon (system domain: it must outlive a logout), or None when its entry
+    declares no lanRelay. A sandbox HOME keeps it under HOME/Library/LaunchDaemons."""
+    if not relay_of(ctx):
+        return None
+    base = ctx.home / "Library/LaunchDaemons" if ctx.sandbox else SYSTEM_DAEMON_DIR
+    return base / f"{relay_label(ctx)}.plist"
+
+
+def relay_legacy_agent_path(ctx: Context) -> Path:
+    """Where earlier installs put the relay: a gui/<uid> LaunchAgent, which dies at logout (incident #1174)."""
+    return ctx.agents / f"{relay_label(ctx)}.plist"
+
+
+def priv(ctx: Any, argv: list[str]) -> list[str]:
+    """argv run as root through sudo (a sandbox HOME, or root itself, runs it as is)."""
+    return argv if getattr(ctx, "sandbox", False) or os.geteuid() == 0 else [SUDO, "-n", *argv]
+
+
+def companion_domain(ctx: Any, label: str) -> str:
+    """The launchd domain a companion loads into: the relay is a system LaunchDaemon, the watch loop a LaunchAgent."""
+    return "system" if label.endswith(".relay") else agent_domain(ctx)
+
+
+def companion_launchctl(ctx: Any, verb: str, domain: str, *rest: str) -> list[str]:
+    """launchctl VERB DOMAIN: through sudo for the system domain only. This user's gui/<uid> and user/<uid> domains
+    are its own, and a host's NOPASSWD drop-in (RUNNER_SUDOERS) names system/<label> alone: a sudo'd
+    `launchctl bootout gui/501/...` asked cmux11s for its password (2026-11-29), so every agent-move of 14-19 failed
+    as "the runner has a job" on idle runners."""
+    argv = [LAUNCHCTL, verb, domain, *rest]
+    return priv(ctx, argv) if domain == "system" or domain.startswith("system/") else argv
+
+
+def companion_loaded(ctx: Any, label: str) -> bool:
+    return run(companion_launchctl(ctx, "print", f"{companion_domain(ctx, label)}/{label}"))[0] == 0
+
+
+def install_companion_file(ctx: Context, act: dict[str, Any], data: bytes, mode: int) -> None:
+    """Write a companion plist: the relay's is root-owned in /Library/LaunchDaemons (through sudo), a watch agent's is
+    this user's."""
+    if act["kind"] == "relay":
+        install_system_file(ctx, Path(act["path"]), data, mode)
+    else:
+        write_atomic(Path(act["path"]), data, mode)
+
+
+def install_system_file(ctx: Any, path: Path, data: bytes, mode: int) -> None:
+    if getattr(ctx, "sandbox", False):
+        write_atomic(path, data, mode)
+        return
+    with tempfile.NamedTemporaryFile(prefix="glaeda-runner-", suffix=".plist", delete=False) as tmp:
+        tmp.write(data)
+        tmp.flush()
+        os.fchmod(tmp.fileno(), mode)
+        staged = Path(tmp.name)
+    try:
+        code, out = run(priv(ctx, ["/usr/bin/install", "-o", "root", "-g", "wheel", "-m", oct(mode)[2:],
+                                   os.fspath(staged), os.fspath(path)]))
+        if code != 0:
+            raise OSError(out or f"sudo install exited {code}")
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def remove_companion_file(ctx: Any, act: dict[str, Any]) -> None:
+    path = Path(act["path"])
+    if act.get("kind") == "relay" and not getattr(ctx, "sandbox", False):
+        run(priv(ctx, ["/bin/rm", "-f", os.fspath(path)]))
+    else:
+        path.unlink(missing_ok=True)
+
+
+def drop_legacy_relay(ctx: Context, act: dict[str, Any]) -> str | None:
+    """Boot out and remove the relay's old gui/<uid> LaunchAgent (the daemon binds the same socket). The reason it
+    could not, else None."""
+    legacy = relay_legacy_agent_path(ctx)
+    if not ctx.skip_launchctl:
+        domain = f"{agent_domain(ctx)}/{act['label']}"
+        run([LAUNCHCTL, "bootout", domain])
+        deadline = time.monotonic() + 15
+        while run([LAUNCHCTL, "print", domain])[0] != LAUNCHCTL_NOT_FOUND:
+            if time.monotonic() >= deadline:
+                return f"launchd still has the old gui relay agent {domain}; nothing else changed, re-run"
+            time.sleep(0.25)
+    legacy.unlink(missing_ok=True)
+    act["legacyAgentRemoved"] = True
+    return None
 
 
 def relay_plist(ctx: Context) -> dict[str, Any]:
@@ -4085,10 +4402,14 @@ def relay_plist(ctx: Context) -> dict[str, Any]:
     else:
         address, port = relay.rsplit(":", 1)
         argv = [LAN_RELAY_NC, "-G", str(LAN_RELAY_CONNECT_S), "-w", str(LAN_RELAY_IDLE_S), address, port]
+    info = pwd.getpwuid(ctx.uid)
     return {"Label": relay_label(ctx),
             "ProgramArguments": argv,
+            "UserName": info.pw_name,
             "inetdCompatibility": {"Wait": False},
+            # launchd binds a daemon's socket as root: keep it this runner user's own, mode 0600
             "Sockets": {"Listener": {"SockPathName": os.fspath(relay_socket(ctx)), "SockPathMode": 0o600,
+                                     "SockPathOwner": ctx.uid, "SockPathGroup": getattr(info, "pw_gid", 20),
                                      "SockType": "stream"}},
             "ProcessType": "Interactive",
             "StandardErrorPath": os.fspath(ctx.logs / f"glaeda-cmux-runner-{ctx.dedicated['name']}.relay.err")}
@@ -4331,6 +4652,12 @@ def install_or_uninstall(ctx: Context, args: argparse.Namespace, raw_argv: list[
             ctx.name = registered["name"]
     if not args.uninstall:
         ctx.host_name = args.member
+        if ctx.headless and not args.headless and role_daemon(ctx) and not daemon_path(ctx).exists():
+            # Only the prior receipt made it headless, yet its LaunchDaemon plist is not there: a failed apply's
+            # receipt (2026-11-29 cmux11s 14-19: headless taken on a password sudo, the plist never written).
+            # Kept, every re-apply retried the same sudo for good; promote_role_daemon decides afresh instead.
+            ctx.headless = False
+            ctx.service_plist_path = ctx.plist_path
         promote_role_daemon(ctx)  # ROLE_DAEMON: once the role is known, from the manifest or the kept member
     ctx.allow_stale = args.allow_stale
     ctx.copy = None if args.uninstall else copy_check(ctx)
@@ -4338,7 +4665,7 @@ def install_or_uninstall(ctx: Context, args: argparse.Namespace, raw_argv: list[
         labels = release_plan_labels(ctx.copy["releaseScriptPath"], raw_argv)
         ctx.copy["releaseLabels"] = labels
         if labels is not None:
-            ctx.copy["labelDrift"] = label_drift("release", ctx.labels, labels)
+            ctx.copy["labelDrift"] = label_drift(ctx.copy.get("against", "release"), ctx.labels, labels)
     pre = preflight(ctx)
     doc: dict[str, Any] = {
         "schema": SCHEMA,

@@ -21,7 +21,8 @@ TOOL = ROOT / "scripts" / "glaeda-cmux-runner-fleet"
 # What the tool needs beside itself: the staged files and the labels module. Each test runs a copy from its own
 # git checkout with a local bare origin, so HEAD and origin's main are whatever the test makes them.
 CHECKOUT_FILES = ("glaeda-cmux-runner-fleet", "glaeda-cmux-runner", "glaeda-cmux-runner-hook",
-                  "glaeda_fleet_labels.py", "glaeda_reservation.py", "glaeda-promotion-admit")
+                  "glaeda_fleet_labels.py", "glaeda_reservation.py", "glaeda-promotion-admit",
+                  "glaeda-runner-daemon-root")
 TOKEN = "AAAREGTOKEN123"
 MANIFEST = {
     "defaults": {"xcode": {"apps": [{"path": "/Applications/Xcode_26.6.app", "version": "26.6", "build": "17F113"}]},
@@ -40,14 +41,17 @@ FAKE_SSH = """#!{python}
 import json, os, sys, time
 log = os.environ["FAKE_LOG"]
 args = sys.argv[1:]
-user = None
-while args and args[0] in ("-o", "-l"):
+user = config = None
+while args and args[0] in ("-o", "-l", "-F"):
     if args[0] == "-l":
         user = args[1]
+    if args[0] == "-F":
+        config = args[1]
     args = args[2:]
 host, remote = args[0], " ".join(args[1:])
 data = sys.stdin.read()
-open(log, "a").write(json.dumps({{"tool": "ssh", "host": host, "user": user, "remote": remote, "stdin": data[:40]}}) + "\\n")
+open(log, "a").write(json.dumps({{"tool": "ssh", "host": host, "user": user, "remote": remote, "stdin": data[:40],
+                                  "config": config}}) + "\\n")
 if user and user in os.environ.get("FAKE_USER_DENIED", "").split(","):
     sys.stderr.write(user + "@" + host + ": Permission denied (publickey).\\n"); sys.exit(255)
 if host in os.environ.get("FAKE_DOWN", "").split(","):
@@ -59,6 +63,9 @@ if remote.startswith("/usr/bin/python3 - ") and "pool-node" in remote:  # POOL_U
     if host in os.environ.get("FAKE_PUBLISH_FAILS", "").split(","):
         sys.stderr.write("refusing: not a link this step made\\n"); sys.exit(1)
     print("published /Users/Shared/cmux-build-fleet/pool-node.d/1-2 generation abcdef012345"); sys.exit(0)
+if remote.startswith("/usr/bin/python3 - ") and "class-acceptance" in data:  # RECEIPT_POOL_XCODE
+    builds = json.loads(os.environ.get("FAKE_RECEIPT_BUILD", "{{}}"))
+    print(json.dumps(builds.get(host))); sys.exit(0)
 if " disk-shape " in remote:
     shapes = json.loads(os.environ.get("FAKE_DISK_SHAPE", "{{}}"))
     if host in shapes:
@@ -103,6 +110,15 @@ if "--apply" in remote and host in os.environ.get("FAKE_LAUNCHCTL_FAILS", "").sp
 if "--apply" in remote and "--uninstall" not in remote and host in os.environ.get("FAKE_REGISTER_FAILS", "").split(","):
     print(json.dumps({{"actions": [{{"kind": "register", "state": "failed"}}, {{"kind": "verify", "state": "skipped"}}]}}))
     sys.exit(1)
+if "--apply" in remote and "--instance " in remote and not os.path.exists(log + ".rootdone." + host):
+    k = remote.split("--instance ")[1].split()[0]
+    if host + ":" + k in os.environ.get("FAKE_ROOT_STEP", "").split(","):  # ROOT_STEP_FLEET_SUDO: a password host
+        note = ("ROOT STEP NEEDED: install the daemon. sudo here asks for a password and an apply has no tty; ... "
+                "{{ echo 'set -- cmux " + k + "'; cat scripts/glaeda-runner-daemon-root; }} | fleet-sudo " + host + " -f -")
+        print(json.dumps({{"actions": [{{"kind": "register", "state": "unchanged", "name": host + "-glaeda-" + k}},
+                                       {{"kind": "verify", "state": "ok"}},
+                                       {{"kind": "root-step", "state": "failed", "staged": True, "note": note}}]}}))
+        sys.exit(1)
 if "--apply" in remote:
     time.sleep(float(os.environ.get("FAKE_APPLY_S", "0")))
     k = remote.split("--dedicated ")[1].split()[0] if "--dedicated " in remote else remote.split("--instance ")[1].split()[0]
@@ -112,6 +128,17 @@ if "--apply" in remote:
                                    {{"kind": "verify", "state": "ok" if ok else "failed"}}]}}))
     sys.exit(0 if ok else 1)
 sys.exit(0)
+"""
+FAKE_FLEET_SUDO = """#!{python}
+import json, os, sys
+log = os.environ["FAKE_LOG"]
+data = sys.stdin.read()
+open(log, "a").write(json.dumps({{"tool": "fleet-sudo", "argv": sys.argv[1:], "stdin": data[:200]}}) + "\\n")
+rc = int(os.environ.get("FAKE_FLEET_SUDO_RC", "0"))
+if rc:
+    sys.stderr.write("fleet-sudo: refused: not a fleet mini\\n"); sys.exit(rc)
+open(log + ".rootdone." + sys.argv[1], "w").write(data.splitlines()[0])
+print("com.teamleaderleo.glaeda.cmux-runner.2: state = running")
 """
 FAKE_SCP = """#!{python}
 import json, os, sys
@@ -178,7 +205,7 @@ class FleetTest(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         bin_dir = self.dir / "bin"
         bin_dir.mkdir()
-        for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("gh", FAKE_GH)):
+        for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("gh", FAKE_GH), ("fleet-sudo", FAKE_FLEET_SUDO)):
             path = bin_dir / name
             path.write_text(body.format(python=sys.executable, token=TOKEN))
             path.chmod(0o755)
@@ -258,6 +285,24 @@ class FleetTest(unittest.TestCase):
     def calls(self) -> list[dict]:
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
+    def test_ssh_config_override_reaches_every_ssh_and_scp(self) -> None:
+        """$MINI_OPS_SSH_CONFIG (cmuxterm-hq mini-ops ssh_base's name): every ssh and scp takes it with -F, for a
+        host whose ~/.ssh cannot hold the ControlPath socket (huge-blue). Unset: no -F, as before."""
+        result = self.fleet("--apply")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.calls())
+        self.assertFalse([c for c in self.calls() if c["tool"] == "ssh" and c["config"]])
+        self.assertFalse([c for c in self.calls() if c["tool"] == "scp" and "-F" in c["argv"]])
+        self.log.unlink()
+        config = os.fspath(self.dir / "heal-ssh.conf")
+        result = self.fleet("--apply", MINI_OPS_SSH_CONFIG=config)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        ssh = [c for c in self.calls() if c["tool"] == "ssh"]
+        scp = [c for c in self.calls() if c["tool"] == "scp"]
+        self.assertTrue(ssh and scp)
+        self.assertEqual({c["config"] for c in ssh}, {config})
+        self.assertTrue(all(c["argv"][c["argv"].index("-F") + 1] == config for c in scp), scp)
+
     def test_plan_is_read_only_and_skips_ineligible(self) -> None:
         result = self.fleet()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -296,6 +341,38 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(text.returncode, 0, text.stderr)
         self.assertIn("listeners 2 (declared runners exceed it)", text.stdout)
         self.assertIn("(110 free + 20 in runners' _work - 100 floor) / 15 GiB per runner", text.stdout)
+
+    def test_a_root_step_runs_once_per_member_through_fleet_sudo_then_reapplies(self) -> None:
+        """ROOT_STEP_FLEET_SUDO: the gateway and small runners' applies fail with a ROOT STEP note on a password
+        host; the driver pipes this checkout's glaeda-runner-daemon-root to fleet-sudo once for both, never a tty
+        sudo, and re-applies them."""
+        result = self.fleet("--apply", FAKE_ROOT_STEP="mini-a:2,mini-a:3")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rows = {r["member"]: r for r in json.loads(result.stdout)["members"]}
+        inst = {i["instance"]: i for i in rows["mini-a"]["instances"]}
+        self.assertEqual((inst[2]["state"], inst[3]["state"]), ("create/ok", "create/ok"))
+        self.assertEqual(inst[2]["rootStep"], "root step ran via fleet-sudo")
+        self.assertNotIn("rootStep", inst[0])
+        sudo = [c for c in self.calls() if c["tool"] == "fleet-sudo"]
+        self.assertEqual([c["argv"] for c in sudo], [["mini-a", "-f", "-"]], "one root step per member")
+        self.assertTrue(sudo[0]["stdin"].startswith("set -- cmux 2 3\n#!/bin/bash"), sudo[0]["stdin"])
+        self.assertFalse(any(c["tool"] == "ssh" and "sudo" in c["remote"] and "-t" in c["remote"].split()
+                             for c in self.calls()))
+        applies = [c for c in self.calls() if c["tool"] == "ssh" and "--apply" in c["remote"]
+                   and c["host"] == "mini-a"]
+        self.assertEqual(len(applies), 6, "four instances, then 2 and 3 again")
+
+    def test_a_refused_root_step_keeps_the_failure_and_says_why(self) -> None:
+        result = self.fleet("--apply", FAKE_ROOT_STEP="mini-a:2", FAKE_FLEET_SUDO_RC="2")
+        rows = {r["member"]: r for r in json.loads(result.stdout)["members"]}
+        inst = {i["instance"]: i for i in rows["mini-a"]["instances"]}
+        self.assertEqual(rows["mini-a"]["action"], "failed")
+        self.assertIn("root step via fleet-sudo failed (exit 2): fleet-sudo: refused", inst[2]["state"])
+        off = self.fleet("--apply", FAKE_ROOT_STEP="mini-b:2", GLAEDA_FLEET_NO_ROOT_STEP="1")
+        rows = {r["member"]: r for r in json.loads(off.stdout)["members"]}
+        self.assertIn("root step not run: $GLAEDA_FLEET_NO_ROOT_STEP is set",
+                      {i["instance"]: i for i in rows["mini-b"]["instances"]}[2]["state"])
+        self.assertEqual([c["argv"][0] for c in self.calls() if c["tool"] == "fleet-sudo"], ["mini-a"])
 
     def test_apply_every_instance_in_parallel_with_piped_tokens(self) -> None:
         start = time.monotonic()
@@ -429,6 +506,52 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual(json.loads((self.dir / "calls.jsonl.receipts.mini-a").read_text()), [0, 1, 2, 3, 4, 5])
 
+    def test_a_host_that_left_the_runner_role_retires_its_idle_pool_instances(self) -> None:
+        """LEFT_THE_ROLE: cmux11s-mac-mini went macosJobs status out on 2026-11-27 for the Slack cmux bot and still had
+        ~20 shared glaeda runners online on 2026-11-28, since the apply skipped non-members. A host whose entry says
+        status out is surplus with count 0: the plan names its pool instances read-only, the apply retires each idle
+        one and defers a busy one; a host skipped for any other reason (cache) is never reached."""
+        manifest = json.loads(json.dumps(MANIFEST))
+        manifest["hosts"]["bot-mini"] = {"class": "std", "availability": "dedicated", "roles": [],
+                                         "hardware": "m4pro-48", "macosJobs": {"via": "none", "status": "out"}}
+        self.manifest.write_text(json.dumps(manifest))
+        seeds = {"FAKE_RECEIPTS": "bot-mini=0:1:2,cache=0", "FAKE_BUSY": "bot-mini:2"}
+        plan = self.fleet("--hosts", "bot-mini,cache", **seeds)
+        self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
+        doc = json.loads(plan.stdout)
+        row = {r["member"]: r for r in doc["members"]}["bot-mini"]
+        self.assertEqual(row["retire"], [0, 1, 2])
+        self.assertIn("left the runner role", row["action"])
+        self.assertIn("cache", doc["skipped"])
+        self.assertNotIn("bot-mini", doc["skipped"])
+        self.assertFalse(any("--uninstall --apply" in c.get("remote", "") for c in self.calls()), "plan is read-only")
+        self.assertFalse(any(c.get("host") == "cache" for c in self.calls()), "no other skipped host is reached")
+        result = self.fleet("--apply", "--hosts", "bot-mini,cache", **seeds)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        row = {r["member"]: r for r in json.loads(result.stdout)["members"]}["bot-mini"]
+        self.assertEqual(row["action"], "retire when idle")
+        states = {i["instance"]: i for i in row["instances"]}
+        self.assertEqual([states[k]["state"] for k in (0, 1)], ["retired"] * 2)
+        self.assertTrue(states[2]["deferred"])
+        self.assertFalse(any(c.get("host") == "cache" for c in self.calls()))
+        self.assertEqual(json.loads((self.dir / "calls.jsonl.receipts.bot-mini").read_text()), [2])
+        again = self.fleet("--apply", "--hosts", "bot-mini", FAKE_BUSY="")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(json.loads(again.stdout)["members"][0]["action"], "retired")
+        self.assertEqual(json.loads((self.dir / "calls.jsonl.receipts.bot-mini").read_text()), [])
+
+    def test_a_never_touch_host_that_left_the_role_is_left_alone(self) -> None:
+        """LEFT_THE_ROLE never reaches a never_touch host, even one whose entry says status out."""
+        manifest = json.loads(json.dumps(MANIFEST))
+        manifest["hosts"]["bot-mini"] = {"class": "std", "roles": [], "hardware": "m4pro-48",
+                                         "macosJobs": {"status": "out"}}
+        manifest["never_touch"] = ["bot-mini"]
+        self.manifest.write_text(json.dumps(manifest))
+        result = self.fleet("--apply", "--hosts", "bot-mini", FAKE_RECEIPTS="bot-mini=0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("bot-mini", json.loads(result.stdout)["skipped"])
+        self.assertFalse(any(c.get("host") == "bot-mini" for c in self.calls()))
+
     def test_a_failed_declared_apply_keeps_the_surplus_listeners(self) -> None:
         """SURPLUS_AFTER_DECLARED: a surplus instance is retired only once every declared instance applied. On a light mini
         (2026-11-16) instances 12 and 13 were the only live listeners and the plan named them for retirement; an apply
@@ -450,6 +573,55 @@ class FleetTest(unittest.TestCase):
         self.assertTrue(kept and all(i["deferred"] for i in kept), kept)
         self.assertIn("kept: instances 0-5 did not all apply", kept[0]["state"])
         self.assertEqual(json.loads((self.dir / "calls.jsonl.receipts.mini-a").read_text()), list(range(10)))
+
+    def try_host_manifest(self, extra_roles: tuple[str, ...] = ()) -> None:
+        manifest = json.loads(json.dumps(MANIFEST))
+        manifest["hosts"]["mini-a"]["roles"] = [*extra_roles, "try-host"]
+        self.manifest.write_text(json.dumps(manifest))
+
+    def test_a_try_host_is_never_a_member_even_with_ci_runner(self) -> None:
+        """TRY_HOST (Leo, 2026-11-29: "...ONE OF THE NEW M5 PROS FROM 25-34 ANY TO USE AS A DE FACTO REMOTE MACHINE
+        THAT WE HAVE ACCESS TO AND YOU GUYS JUST TRY STUFF ON..."): a try host never gets a runner, so an apply stages
+        and registers nothing there, even when its roles still say ci-runner."""
+        self.try_host_manifest(("ci-runner",))
+        result = self.fleet("--apply", "--hosts", "mini-a", FAKE_RECEIPTS="mini-a=")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        row = json.loads(result.stdout)["members"][0]
+        self.assertTrue(row["tryHost"])
+        self.assertEqual(row["action"], "no runners")
+        remotes = [c["remote"] for c in self.calls() if c["tool"] == "ssh"]
+        self.assertFalse([r for r in remotes if "--instance" in r or "--dedicated" in r], remotes)
+        self.assertFalse([c for c in self.calls() if c["tool"] == "scp"], "nothing is staged on a try host")
+        tokens = [c for c in self.calls() if c["tool"] == "gh" and "registration-token" in " ".join(c["argv"])]
+        self.assertEqual(tokens, [])
+
+    def test_a_try_hosts_leftover_runners_are_listed_then_retired(self) -> None:
+        """TRY_HOST_RETIRE: the plan lists a try host's pool instances and changes nothing; --apply retires each one by
+        its receipt (a remove token on stdin), so the host ends with no runner."""
+        self.try_host_manifest()
+        plan = self.fleet("--hosts", "mini-a", FAKE_RECEIPTS="mini-a=0:1:2")
+        self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
+        row = json.loads(plan.stdout)["members"][0]
+        self.assertEqual(row["retire"], [0, 1, 2])
+        self.assertIn("would retire", row["action"])
+        self.assertFalse([c for c in self.calls() if c["tool"] == "ssh" and "--uninstall --apply" in c["remote"]])
+        result = self.fleet("--apply", "--hosts", "mini-a", FAKE_RECEIPTS="mini-a=0:1:2")
+        row = json.loads(result.stdout)["members"][0]
+        self.assertEqual(sorted(i["instance"] for i in row["instances"]), [0, 1, 2])
+        uninstalls = [c for c in self.calls() if c["tool"] == "ssh" and "--uninstall --apply" in c["remote"]]
+        self.assertEqual(len(uninstalls), 3, "one retire per leftover instance")
+
+    def test_a_try_hosts_busy_runner_drains_and_retires_on_a_later_run(self) -> None:
+        """TRY_HOST_RETIRE: a runner with a job is never stopped: its retire is deferred (it drains), the apply does not
+        fail, and the idle ones retire."""
+        self.try_host_manifest()
+        result = self.fleet("--apply", "--hosts", "mini-a", FAKE_RECEIPTS="mini-a=0:1", FAKE_BUSY="mini-a:1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        row = json.loads(result.stdout)["members"][0]
+        by = {i["instance"]: i for i in row["instances"]}
+        self.assertEqual(by[0]["state"], "retired")
+        self.assertTrue(by[1].get("deferred"), by[1])
+        self.assertEqual(row["action"], "retiring")
 
     def test_an_unregistered_surplus_instance_retires_with_no_token(self) -> None:
         """A surplus instance with no registration (an interrupted install) is removed without a remove token."""
@@ -568,7 +740,8 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         row = json.loads(result.stdout)["members"][0]
         calls = [c for c in self.calls() if c["tool"] == "ssh"]
-        publish = [i for i, c in enumerate(calls) if c["remote"].startswith("/usr/bin/python3 - ")]
+        publish = [i for i, c in enumerate(calls) if c["remote"].startswith("/usr/bin/python3 - ")
+                   and "pool-node" in c["remote"]]
         self.assertEqual(len(publish), 1)
         self.assertIsNone(calls[publish[0]]["user"], "published as the member user")
         self.assertIn("m4pro-48 cmux-pr-runner /Users/Shared/cmux-build-fleet/pool-node", calls[publish[0]]["remote"])
@@ -657,6 +830,47 @@ class FleetTest(unittest.TestCase):
         summary, got = labels.member_labels(manifest, "mini-a", lambda app: True)
         self.assertIsNone(got)
         self.assertIsNone(summary["poolUser"], "no poolUser: the pool runs as the member user, as before")
+
+    def test_pool_labels_name_only_the_pool_xcode(self) -> None:
+        """POOL_LABEL_FOLLOWS_XCODE: every job gets the pool Xcode (the class receipt's build), so a runner's pool
+        labels name only that version, while xcode-<v> still lists each ready app. 2026-11-28: a class receipt on 26.6
+        beside a manifest listing 27.2 first gave runners glaeda-std-xcode-27.2, and 27.2-pinned jobs built with 26.6."""
+        labels = load_labels_module()
+        manifest = json.loads(json.dumps(MANIFEST))
+        manifest["defaults"]["xcode"]["apps"] = [
+            {"path": "/Applications/Xcode_27.2.app", "version": "27.2", "build": "27B52"},
+            {"path": "/Applications/Xcode_26.6.app", "version": "26.6", "build": "17F113"}]
+        for accepted, pool, other in ((None, "27.2", "26.6"), ("17F113", "26.6", "27.2"), ("27B52", "27.2", "26.6")):
+            with self.subTest(accepted=accepted):
+                summary, why = labels.member_labels(manifest, "mini-a", lambda app: True, accepted_build=accepted)
+                self.assertIsNone(why)
+                self.assertEqual(summary["pools"], [f"glaeda-std-xcode-{pool}"])
+                self.assertNotIn(f"glaeda-std-xcode-{other}", summary["labels"])
+                self.assertIn(f"glaeda-std-xcode-{pool}", summary["labels"])
+                self.assertTrue({"xcode-27.2", "xcode-26.6"} <= set(summary["labels"]))
+                self.assertEqual(summary["xcodeApps"][0], f"/Applications/Xcode_{pool}.app")
+
+    def test_the_plan_follows_the_members_own_class_receipt_xcode(self) -> None:
+        """RECEIPT_POOL_XCODE (glaeda#3212's gap): the member's own class receipt names the pool Xcode, not the
+        manifest's class acceptance. 2026-11-29: m4pro-48 re-accepted on 27B52 while the manifest said 17F113; the
+        fleet asked the gate with Xcode_26.6 (refused: drifted) and planned glaeda-std-xcode-26.6. A member with no
+        receipt read keeps the manifest's view."""
+        manifest = json.loads(json.dumps(MANIFEST))
+        manifest["defaults"]["xcode"]["apps"] = [
+            {"path": "/Applications/Xcode_27.2.app", "version": "27.2", "build": "27B52"},
+            {"path": "/Applications/Xcode_26.6.app", "version": "26.6", "build": "17F113"}]
+        manifest.setdefault("hardware", {}).setdefault("m4pro-48", {})["acceptance"] = {"xcode_build": "17F113"}
+        self.manifest.write_text(json.dumps(manifest))
+        result = self.fleet("--hosts", "mini-a,mini-b", FAKE_ELIGIBLE="mini-a,mini-b",
+                            FAKE_RECEIPT_BUILD=json.dumps({"mini-a": "27B52"}))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rows = {r["member"]: r for r in json.loads(result.stdout)["members"]}
+        self.assertEqual(rows["mini-a"]["receiptXcodeBuild"], "27B52")
+        self.assertEqual(rows["mini-a"]["pools"], ["glaeda-std-xcode-27.2"])
+        self.assertNotIn("receiptXcodeBuild", rows["mini-b"], "no receipt read: the manifest's acceptance stands")
+        checks = {c["host"]: c["remote"] for c in self.calls() if " check " in c["remote"]}
+        self.assertIn("--toolchain-xcode /Applications/Xcode_27.2.app", checks["mini-a"])
+        self.assertIn("--toolchain-xcode /Applications/Xcode_26.6.app", checks["mini-b"])
 
     def test_a_repo_dedicated_only_member_needs_no_org_group_but_every_other_member_does(self) -> None:
         """REPO_DEDICATED_ONLY: a dedicatedOnly member whose only runners are repository-scoped dedicated ones

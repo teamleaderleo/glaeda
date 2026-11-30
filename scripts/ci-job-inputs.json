@@ -12,6 +12,7 @@
       "scripts/glaeda-cmux-runner-hook",
       "scripts/glaeda-disk",
       "scripts/glaeda-job-needs.json",
+      "scripts/glaeda-mini-health",
       "scripts/glaeda-mini-setup",
       "scripts/glaeda-runner-daemon-root",
       "scripts/glaeda-runner-job-disk.json",
@@ -28,6 +29,8 @@
     "inputs": [
       "config/gh-daemon.json",
       "scripts/benchmark-land-forward.py",
+      "scripts/glaeda-cmux-runner-hook",
+      "scripts/glaeda-disk",
       "scripts/glaeda-gh",
       "scripts/intent.py",
       "scripts/intent_aliases.json",

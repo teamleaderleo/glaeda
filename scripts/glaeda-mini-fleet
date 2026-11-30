@@ -227,7 +227,9 @@ from typing import Any
 
 SCHEMA = "glaeda-mini-fleet/v1"
 # What a host is for; the target end state can give one host several.
-ROLES = ("dev-builds", "ci-runner", "nightly", "ios-simulators", "cache-host", "chromium-builds", "catch-up-writer")
+# try-host: the Mac agents try live builds on (glaeda_fleet_labels.TRY_HOST_ROLE); it never runs a GitHub runner.
+ROLES = ("dev-builds", "ci-runner", "nightly", "ios-simulators", "cache-host", "chromium-builds", "catch-up-writer",
+         "try-host")
 # Fleet compile-cache catch-up (cmuxterm-hq build-fleet README, "Filling the store"). The one writer host fills
 # the store from its own LaunchDaemon and runs no dev-build worker, so no team-submitted build runs next to its
 # signing key. The dev-build workers (dev-builds) are the readers: a read-only fleet-cas node and the released
@@ -278,10 +280,19 @@ SSH = "/usr/bin/ssh"
 # (lan_fallback). Every ssh this tool runs from here starts with it; a command run on a fleet host
 # (the share pipe's source -> peer hop) uses plain SSH, as that host has its own routes.
 SSH_LAN: list[str] = []  # ["-F", config] once lan_fallback finds a silent name
+# $MINI_OPS_SSH_CONFIG (the name cmuxterm-hq build-fleet/mini-ops runner.py ssh_base() reads): the ssh config this
+# Mac's ssh takes with -F instead of ~/.ssh/config, for a host whose ~/.ssh cannot hold the ControlPath socket
+# (huge-blue's read-only ~/.ssh mount). The LAN fallback's config includes it in place of ~/.ssh/config. Unset: as before.
+SSH_CONFIG_ENV = "MINI_OPS_SSH_CONFIG"
+
+
+def ssh_config() -> str | None:
+    return os.environ.get(SSH_CONFIG_ENV) or None
 
 
 def ssh_argv() -> list[str]:
-    return [SSH, *SSH_LAN]
+    config = ssh_config()
+    return [SSH, *(SSH_LAN or (["-F", config] if config else []))]
 
 
 LAN_PROBE_S = 3
@@ -491,12 +502,17 @@ def validate_ios_simulator(path: Path, where: str, ios: Any) -> None:
     runtimes are iOS simulator runtime builds every such host must have; exclusive means no others;
     allowed are builds a host may carry beside them under exclusive, never required and never drift (an
     opt-in iOS 27 runtime beside the 26.5 pin, 2026-11-17); devices are device types that must exist,
-    available, on each declared runtime.
+    available, on each declared runtime. images is cmuxterm-hq onboard-minis' table of master runtime images
+    (cmuxterm-hq#38031): this tool does not read it, so it only has to be an object. 2026-11-28: the manifest
+    gained it and every glaeda-mini-fleet command refused cmuxterm-hq's manifest ("ios_simulator takes runtimes,
+    allowed, exclusive and devices"), so no m4pro-48 mini could be upgraded onto its Xcode 27.2 class receipt.
     """
     if ios is None:
         return
-    if not isinstance(ios, dict) or set(ios) - {"runtimes", "allowed", "exclusive", "devices"}:
-        raise Failure(f"{path}: {where} ios_simulator takes runtimes, allowed, exclusive and devices")
+    if not isinstance(ios, dict) or set(ios) - {"runtimes", "allowed", "exclusive", "devices", "images"}:
+        raise Failure(f"{path}: {where} ios_simulator takes runtimes, allowed, exclusive, devices and images")
+    if not isinstance(ios.get("images", {}), dict):
+        raise Failure(f"{path}: {where} ios_simulator.images must be an object (cmuxterm-hq onboard-minis reads it)")
     runtimes, devices = ios.get("runtimes", []), ios.get("devices", [])
     if not isinstance(runtimes, list) or not all(isinstance(b, str) and IOS_BUILD_RE.fullmatch(b) for b in runtimes):
         raise Failure(f"{path}: {where} ios_simulator.runtimes must be runtime builds such as 23F77")
@@ -790,6 +806,25 @@ def host_ssh_user(manifest: dict[str, Any], name: str) -> str:
     return user
 
 
+SYSTEM_SSH_CONFIG = "/etc/ssh/ssh_config"
+
+
+def system_ssh_include(path: str = SYSTEM_SSH_CONFIG) -> str:
+    """The Include line for the system ssh config, or "" when ssh would refuse it.
+
+    ssh reads the system config without checking it, but an Include from a -F file must be owned by root or
+    this user and not group or world writable, else every connection fails with "Bad owner or permissions".
+    A container that maps root to nobody (huge-blue: /etc/ssh/ssh_config is uid 65534) fails that check, and
+    one silent LAN host then took every host's ssh down with it (exit 255 on all 44, 2026-11-30)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o022:
+        return ""
+    return f"Include {path}\n"
+
+
 def lan_fallback(manifest: dict[str, Any], names: list[str]) -> tuple[str | None, list[str]]:
     """An ssh config that sends each of NAMES whose tailnet name does not answer on port 22 to its manifest
     lan_ip (an untagged tailnet node drops port 22: cmux25-34, 2026-11-27), under its own name and host
@@ -818,7 +853,7 @@ def lan_fallback(manifest: dict[str, Any], names: list[str]) -> tuple[str | None
     if os.path.isfile(identity):
         text = text.replace("  StrictHostKeyChecking accept-new\n",
                             f"  StrictHostKeyChecking accept-new\n  IdentityFile {identity}\n")
-    text += "Host *\nInclude ~/.ssh/config\nInclude /etc/ssh/ssh_config\n"
+    text += f"Host *\nInclude {ssh_config() or '~/.ssh/config'}\n{system_ssh_include()}"
     fd, path = tempfile.mkstemp(prefix="glaeda-mini-fleet-lan.", suffix=".conf")
     with os.fdopen(fd, "w") as f:
         f.write(text)
@@ -3560,17 +3595,61 @@ def host_check(manifest: dict[str, Any], name: str) -> str | None:
     return f"could not read its host lock and reservation (ssh exit {code})"
 
 
+DRAIN_CONFIRM_SECONDS = 20
+
+
+def drain_exit(proc: Any) -> int | None:
+    """The drain ssh's exit code once it has ended, else None (a test's Mock proc never ends)."""
+    code = proc.poll()
+    return code if isinstance(code, int) else None
+
+
 def start_drain(manifest: dict[str, Any], name: str) -> Any:
     """A host.lock.waiters entry on the host, so its build worker leases no new job while the running ones finish.
 
-    The entry lives while the returned ssh does: close_drains ends it. None when ssh cannot start."""
+    The entry lives while the returned ssh does: close_drains ends it. None when ssh cannot start or the remote
+    holder never says "draining" (host_drain prints it once the waiter file exists). 2026-11-29: repair --wait on
+    two fleet minis from an operator Mac with a read-only ~/.ssh and no MINI_OPS_SSH_CONFIG; ssh's ControlPath bind
+    failed, the drain ssh died at once, this said "holding new jobs off" anyway, and both hosts admitted new jobs
+    for 68 minutes with no waiter entry. So a drain counts only once the holder confirms."""
     try:
-        return subprocess.Popen([*ssh_argv(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30",
+        proc = subprocess.Popen([*ssh_argv(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30",
                                  *host_ssh_options(manifest, name), "-l", host_ssh_user(manifest, name), name,
                                  remote_command(library_command("host_drain", [], keep_stdin=True))],
-                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         return None
+    said: list[bytes] = []
+
+    def read() -> None:
+        try:
+            for line in iter(proc.stdout.readline, b""):
+                if not isinstance(line, bytes):
+                    return
+                said.append(line)
+                if b"draining" in line or b"nothing to drain" in line:
+                    return
+        except (OSError, ValueError):
+            return
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(DRAIN_CONFIRM_SECONDS)
+    if said and b"draining" in said[-1]:
+        return proc
+    if said and b"nothing to drain" in said[-1]:
+        proc.wait(timeout=10)
+        proc.stdout.close()
+        return None  # no host.lock.waiters dir: nothing here leases jobs through it
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=10)
+    with contextlib.suppress(OSError, AttributeError):
+        proc.stdout.close()
+    code = drain_exit(proc)
+    say(f"{name}: could not hold new jobs off (drain ssh exit {'?' if code is None else code}); retrying")
+    return None
 
 
 def close_drains(drains: dict[str, Any]) -> None:
@@ -3584,15 +3663,23 @@ def close_drains(drains: dict[str, Any]) -> None:
     drains.clear()
 
 
+def close_drain(drains: dict[str, Any], names: list[str]) -> None:
+    """Remove the waiter entries of just these hosts (their waiting is over)."""
+    close_drains({h: drains.pop(h) for h in names if h in drains})
+
+
 def gate_hosts(manifest: dict[str, Any], names: list[str], wait: bool = False,
                poll: float = HOLD_POLL_SECONDS, limit: float = HOLD_WAIT_SECONDS,
-               drains: dict[str, Any] | None = None) -> dict[str, str]:
+               drains: dict[str, Any] | None = None, stop_when_free: bool = False) -> dict[str, str]:
     """The hosts a changing command must skip, and why: held by the fleet host lock or a reservation.
 
     With wait, poll the held ones until they are free or `limit` seconds pass, then skip what is still held.
     With drains too (a dict the caller owns and ends with close_drains), a host the fleet host lock alone holds also
     gets a host.lock.waiters entry, as the ios_runtime repair has, so no new job starts there and the lock frees
-    between jobs instead of never on a host that never goes idle."""
+    between jobs instead of never on a host that never goes idle.
+
+    With stop_when_free, wait only until at least one host is free, then return the rest as held (not yet final, so
+    not reported as skipped): the caller works on the free ones and gates the rest again with the time left."""
     def check(names: list[str]) -> dict[str, str]:
         if not names:
             return {}
@@ -3600,18 +3687,27 @@ def gate_hosts(manifest: dict[str, Any], names: list[str], wait: bool = False,
             found = dict(zip(names, pool.map(lambda h: host_check(manifest, h), names)))
         return {h: why for h, why in found.items() if why}
 
-    held = check(names)
-    deadline = time.monotonic() + limit
-    while wait and held and time.monotonic() < deadline:
-        say("waiting: " + "; ".join(f"{h} held: {why}" for h, why in sorted(held.items())))
+    def drain(held: dict[str, str]) -> None:
         for h, why in sorted(held.items()):
+            if drains is not None and h in drains and drain_exit(drains[h]) is not None:
+                # its ssh dropped, so the waiter entry is gone and the host leases jobs again: hold it off anew
+                say(f"{h}: the drain ssh ended (exit {drain_exit(drains.pop(h))}); holding new jobs off again")
             if drains is not None and h not in drains and why.startswith(BUSY_HOST_LOCK):
                 proc = start_drain(manifest, h)
                 if proc:
                     drains[h] = proc
-                    say(f"{h}: holding new jobs off (host.lock.waiters entry) until the run ends")
+                    say(f"{h}: holding new jobs off (host.lock.waiters entry) until its upgrade ends")
+
+    held = check(names)
+    deadline = time.monotonic() + limit
+    while wait and held and time.monotonic() < deadline and not (stop_when_free and len(held) < len(names)):
+        say("waiting: " + "; ".join(f"{h} held: {why}" for h, why in sorted(held.items())))
+        drain(held)
         time.sleep(poll)
         held = check(sorted(held))
+    if stop_when_free and wait and held and len(held) < len(names):
+        drain(held)  # the free ones are worked on now; the held ones must not start new jobs meanwhile
+        return held
     for name, why in sorted(held.items()):
         say(f"{name}: held: {why}, skipped" + (" (waited the limit)" if wait else " (--wait waits for it)"))
     return held
@@ -3835,7 +3931,11 @@ def stage_candidate(name: str, user: str, action: dict[str, Any], log: Any,
     if routed_fix_call(name, user, "candidate_dir", [source12], log, 60, options):
         return False, "could not create the candidate directory"
     remote_path = f"Library/Caches/cmux-fleet/glaeda-candidate-{source12}/{archive_name}.partial"
-    if run_logged(["scp", "-q", "-O", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *options, os.fspath(archive),
+    # scp takes ssh's -F the way the rsync above takes ssh_argv(): without it scp read ~/.ssh/config, whose
+    # ControlPath under a read-only ~/.ssh fails ("unix_listener: cannot bind ... Read-only file system"), and
+    # repair failed "scp failed" after every ssh step had passed on $MINI_OPS_SSH_CONFIG (2026-11-29, cmux12s).
+    if run_logged(["scp", *ssh_argv()[1:], "-q", "-O", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *options,
+                   os.fspath(archive),
                    f"{user}@{name}:{remote_path}"], log, timeout=FIX_TIMEOUTS["candidate"]):
         return False, "scp failed; rerun fix to resume"
     if routed_fix_call(name, user, "candidate_place", [source12, archive_name, candidate["sha256"]], log, 120, options):
@@ -4753,6 +4853,13 @@ def renew_one(manifest: dict[str, Any], name: str, result: dict[str, Any], candi
         step("drain: stop the runners once their current job ends")
         code = routed_fix_call(name, user, "runner_hold", [str(RUNNER_DRAIN_SECONDS)], log, RUNNER_DRAIN_SECONDS + 600, route)
         if code:
+            # runner_hold stops the runners one at a time and refuses at the first one still in a job past the
+            # bound, so a failed drain has already stopped and held every runner before it. Nothing renewed, so they
+            # start again (if the node still serves), as every later failure here does. Before 2026-11-29 this path
+            # left them held: each retried renewal of a busy host held one more, in glob order, and cmux25 (M5 Pro,
+            # 24 runners) sat with 17 held and 9 runner jobs in 3 h against its peers' 46-92; cmux22, cmux23 and
+            # cmux9s-mac-mini held one each. Test: test_a_drain_that_times_out_starts_the_runners_it_stopped_again.
+            routed_fix_call(name, user, "runner_release", ["if-eligible"], log, 300, route)
             return False, "drain", held_or(code, log_path, "could not stop the runners")
         if force_class_relink:
             step("relink: quarantine the current enrollment before class adoption")
@@ -5496,7 +5603,33 @@ def export_class_receipt(manifest: dict[str, Any], name: str, result: dict[str, 
 def cmd_upgrade(manifest: dict[str, Any], manifest_path: Path, wanted: list[str] | None, run: str, repo: str,
                 sha256: str | None, seeds: list[str], yes: bool, share_from: str | None, log_dir: Path | None,
                 heartbeat: float = HEARTBEAT_SECONDS, wait: bool = False) -> int:
-    """Roll a new candidate over the fleet: one accept-local per class on a seed, then class adoption on the rest."""
+    """Roll a new candidate over the fleet: one accept-local per class on a seed, then class adoption on the rest.
+
+    UPGRADE_DRAINS: --wait drains a busy host (a host.lock.waiters entry, as onboard and repair do) instead of
+    polling for an idle moment it never has. 2026-11-29 00:40Z: upgrade --yes --wait onto 73654e269684 (the
+    Xcode 27.2 class receipts) polled cmux13s-mac-mini, cmuxs-mac-mini-3, cmux19 and cmux-austin-mini-1 for 30+
+    min while their runners kept starting jobs, each holding the host lock shared."""
+    drains: dict[str, Any] = {}
+
+    def interrupt(signum: int, _frame: Any) -> None:  # SIGTERM or SIGHUP ends the waiting like Ctrl-C: waiter entries go
+        raise KeyboardInterrupt(signal.Signals(signum).name)
+
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        return upgrade_run(manifest, manifest_path, wanted, run, repo, sha256, seeds, yes, share_from, log_dir,
+                           heartbeat, wait, drains)
+    finally:
+        close_drains(drains)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def upgrade_run(manifest: dict[str, Any], manifest_path: Path, wanted: list[str] | None, run: str, repo: str,
+                sha256: str | None, seeds: list[str], yes: bool, share_from: str | None, log_dir: Path | None,
+                heartbeat: float, wait: bool, drains: dict[str, Any]) -> int:
+    """cmd_upgrade's body; the caller owns drains and ends them."""
     global PINNED_CANDIDATE
     candidate = resolve_candidate_run(run, repo, sha256)
     targets, skipped = onboard_hosts(manifest, wanted)
@@ -5521,12 +5654,40 @@ def cmd_upgrade(manifest: dict[str, Any], manifest_path: Path, wanted: list[str]
         f"{candidate.get('sha256') or 'read from the run receipt at download (--yes)'}, expires {candidate.get('expires', '?')}")
 
     rows = {h: new_row(manifest, h, f"skipped: {why}") for h, why in skipped.items()}
-    held = gate_hosts(manifest, targets, wait and yes)
-    for name, why in held.items():
-        if name in chosen.values():
-            raise Failure(f"--seed-per-class {name} is held ({why}); pick another or pass --wait")
-        rows[name] = new_row(manifest, name, f"held: {why}, skipped", step="gate")
-    targets = [h for h in targets if h not in held]
+    # Each host proceeds as soon as it is free (2026-11-29: upgrade cmux12s cmux13s --wait ran 60 min and installed
+    # nothing, because cmux12s was free midway but cmux13s was reserved until the end: every host waited for all).
+    # A batch is the hosts free now; the rest are gated again with the time left, each one's waiter entry removed
+    # when its waiting ends.
+    pending = list(targets)
+    waiting = wait and yes
+    deadline = time.monotonic() + HOLD_WAIT_SECONDS
+    while pending:
+        held = gate_hosts(manifest, pending, waiting, limit=max(0.0, deadline - time.monotonic()), drains=drains,
+                          stop_when_free=True)
+        free = [h for h in pending if h not in held]
+        final = not (waiting and held and free)
+        for name, why in held.items():
+            if not waiting and name in chosen.values():
+                raise Failure(f"--seed-per-class {name} is held ({why}); pick another or pass --wait")
+            rows[name] = new_row(manifest, name, f"held: {why}, skipped", step="gate")
+        if free:
+            try:
+                dry = upgrade_batch(manifest, manifest_path, free, {k: v for k, v in chosen.items() if v in free},
+                                    rows, candidate, source12, yes, share_from, directory, heartbeat)
+            finally:
+                close_drain(drains, free)
+            if dry:
+                return 0
+        pending = [] if final else sorted(held)
+    print()
+    print(render_rows(rows))
+    return 0 if all(r["result"].startswith(("ok", "eligible", "skipped")) for r in rows.values()) else 1
+
+
+def upgrade_batch(manifest: dict[str, Any], manifest_path: Path, targets: list[str], chosen: dict[str, str],
+                  rows: dict[str, dict[str, Any]], candidate: dict[str, Any], source12: str, yes: bool,
+                  share_from: str | None, directory: Path | None, heartbeat: float) -> bool:
+    """upgrade_run's work on the hosts that are free now; fills their rows. True for a dry run (nothing changed)."""
     results = {r["host"]: r for r in preflight(manifest, observe(manifest, targets, preflight=True), targets)} \
         if targets else {}
     ready: list[str] = []  # enrolled, reachable, ready hosts that need the new candidate or already run it
@@ -5625,7 +5786,7 @@ def cmd_upgrade(manifest: dict[str, Any], manifest_path: Path, wanted: list[str]
                 print(f"class {klass}: already accepted for {source12}; hosts adopt its receipt")
         print(render_rows(rows))
         print("dry run; pass --yes to upgrade")
-        return 0
+        return True
 
     assert directory is not None
     for name in ready:
@@ -5693,9 +5854,7 @@ def cmd_upgrade(manifest: dict[str, Any], manifest_path: Path, wanted: list[str]
         name = result["host"]
         if new and short_generation(new) != rows[name]["generation"]:
             rows[name]["generation"] = f"{rows[name]['generation'] or '-'}->{short_generation(new)}"
-    print()
-    print(render_rows(rows))
-    return 0 if all(r["result"].startswith(("ok", "eligible", "skipped")) for r in rows.values()) else 1
+    return False
 
 
 # ---------------------------------------------------------------- cli

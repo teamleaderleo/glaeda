@@ -64,6 +64,20 @@ Each run checks, as the runner user and without sudo:
                                      checked, which is no answer, not a healthy tunnel. Reported only.
                                      A CLI that gave no BackendState while `route -n get` names a non-utun
                                      interface is tailscale_no_route too (the route is its own look).
+  maxfiles_low:launchd / :<agent>    on a runner host, launchd's own soft open-files limit (`launchctl limit
+                                     maxfiles`), or a runner LaunchAgent's SoftResourceLimits NumberOfFiles, is under
+                                     MAXFILES_FLOOR (10240, glaeda-cmux-runner RUNNER_NOFILE): macOS's stock 256.
+                                     Every process launchd starts without its own limit inherits it, the shutdown
+                                     monitor included (/usr/sbin/spindump, the system LaunchDaemon com.apple.spindump,
+                                     whose plist sets none): cmux24, 2026-11-29 04:56Z, logged "Unable to spawn heap: 24
+                                     (Too many open files)" for every process it tried to sample, so the shutdown
+                                     that killed a job mid-step left no diagnosis. launchd's is root's (the fleet op
+                                     maxfiles-floor raises it each boot); a runner's, glaeda-cmux-runner --apply
+                                     writes. An error, reported only.
+  maxfiles_low:spindump              launchd's is raised but spindump, which keeps the limit it started with, may
+                                     not have it: it started before the raise the fleet op stamps in
+                                     /var/run/maxfiles-floor.raised, or that stamp is missing. Its running rlimit is
+                                     root's to read, so its start time against the stamp stands in. Reported only.
   tailscale_probe_error              the Tailscale CLI gave no BackendState (it timed out, failed or printed no JSON;
                                      a loaded mini can time out with the tunnel up), or `route -n get` named no
                                      interface for the tailnet address. The check could not look, so the
@@ -310,6 +324,12 @@ TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 # Tailscale's own address: on a healthy node the OS sends it into the tunnel (a utun interface).
 TAILNET_PROBE_IP = "100.100.100.100"
 TAILSCALE_STANDALONE = "/usr/local/bin/tailscale"
+# maxfiles_low: the soft open-files limit a runner host's launchd and runner LaunchAgents must give at least
+# (glaeda-cmux-runner RUNNER_NOFILE; test-glaeda-mini-health.py keeps them equal). macOS's stock is 256.
+MAXFILES_FLOOR = 10240
+# The fleet op maxfiles-floor (hq build-fleet/mini-ops/ops/maxfiles-floor.sh, root) writes the epoch of its raise here
+# and restarts spindump after it; /var/run is emptied at boot, as launchd's limit is reset.
+MAXFILES_RAISED = Path("/var/run/maxfiles-floor.raised")
 # The app's binary is its CLI only when it sees a terminal or this; from a LaunchAgent it otherwise starts as the GUI
 # and prints "The Tailscale GUI failed to start" instead of the status.
 TAILSCALE_CLI_ENV = {"TAILSCALE_BE_CLI": "1"}
@@ -839,6 +859,53 @@ class Mini:
             last = re.search(r"^\s*last exit code = (.+)$", text, re.M)
             out.append((label, code == 0, bool(state and state.group(1) == "running"),
                         last.group(1).strip() if last else "?"))
+        return out
+
+    def launchd_maxfiles(self) -> tuple[int, str] | None:
+        """launchd's own open-files limit, (soft, hard), from `launchctl limit maxfiles` ("maxfiles 256 unlimited");
+        None when launchctl did not answer or printed something else."""
+        code, text = sh(["/bin/launchctl", "limit", "maxfiles"])
+        m = re.search(r"^\s*maxfiles\s+(\d+)\s+(\S+)", text, re.M) if code == 0 else None
+        return (int(m.group(1)), m.group(2)) if m else None
+
+    def maxfiles_raised_at(self) -> float | None:
+        """When the fleet op maxfiles-floor last raised launchd's limit (MAXFILES_RAISED), or None without the file."""
+        try:
+            return float(MAXFILES_RAISED.read_text().split()[0])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def spindump_started(self) -> float | None:
+        """The start (epoch) of the oldest running /usr/sbin/spindump, the shutdown monitor, or None when none runs.
+        A process keeps the open-files limit it started with, and its own limit is root's to read, so its start
+        against MAXFILES_RAISED is what says which limit it holds."""
+        code, text = sh(["/usr/bin/pgrep", "-x", "spindump"])
+        pids = text.split() if code == 0 else []
+        starts = []
+        for pid in pids:
+            code, text = sh(["/bin/ps", "-o", "lstart=", "-p", pid])
+            try:
+                starts.append(time.mktime(time.strptime(" ".join(text.split()), "%a %b %d %H:%M:%S %Y")))
+            except ValueError:
+                continue
+        return min(starts) if starts else None
+
+    def runner_agent_limits(self) -> list[tuple[str, int | None]]:
+        """(label, SoftResourceLimits NumberOfFiles or None) for each runner LaunchAgent plist that is not also this
+        user's LaunchDaemon (its plist is the root step's: launchd's own limit is what it gets)."""
+        daemons = self.runner_daemons()
+        out = []
+        for plist in sorted(AGENTS.glob("com.teamleaderleo.glaeda.cmux-runner*.plist")):
+            label = plist.name[:-len(".plist")]
+            if not RUNNER_AGENT.fullmatch(label) or label in daemons:
+                continue
+            try:
+                doc = plistlib.loads(plist.read_bytes())
+            except Exception:  # noqa: BLE001 - unreadable: runner_unloaded and the apply say so, not this
+                continue
+            limits = doc.get("SoftResourceLimits") if isinstance(doc, dict) else None
+            n = limits.get("NumberOfFiles") if isinstance(limits, dict) else None
+            out.append((label, n if type(n) is int else None))
         return out
 
     # ---- heals
@@ -1949,6 +2016,47 @@ def check_runners(mini: Mini) -> list[dict[str, Any]]:
     return out
 
 
+def check_maxfiles(mini: Mini) -> list[dict[str, Any]]:
+    """maxfiles_low: launchd's soft open-files limit, and each runner LaunchAgent's, under MAXFILES_FLOOR."""
+    agents = mini.runner_agent_limits()
+    if not agents and not mini.runner_daemons():
+        return []
+    out = []
+    got = mini.launchd_maxfiles()
+    if got is not None and got[0] < MAXFILES_FLOOR:
+        out.append(finding("maxfiles_low:launchd", "error",
+                           f"launchd's soft open-files limit is {got[0]} (hard {got[1]}), under {MAXFILES_FLOOR}: "
+                           "every job it starts without its own limit, spindump (the shutdown monitor) included, runs out "
+                           "of descriptors (EMFILE)", "impossible",
+                           "root: the fleet op maxfiles-floor (glaeda-daemon-heal installs it) runs "
+                           f"`launchctl limit maxfiles {MAXFILES_FLOOR} {got[1]}` at boot"))
+    elif got is not None:
+        # launchd's is raised, but spindump (com.apple.spindump, no limit of its own) keeps the one it started with:
+        # cmux24, 2026-11-29, its shutdown_monitor.log was "Unable to spawn heap: 24 (Too many open files)" throughout
+        raised, started = mini.maxfiles_raised_at(), mini.spindump_started()
+        if raised is None:
+            out.append(finding("maxfiles_low:spindump", "error",
+                               f"launchd's soft open-files limit is {got[0]}, but {MAXFILES_RAISED} is missing, so "
+                               "nothing says spindump (the shutdown monitor) was restarted under it",
+                               "impossible", "root: the fleet op maxfiles-floor writes it and restarts spindump"))
+        elif started is not None and started < raised:
+            out.append(finding("maxfiles_low:spindump", "error",
+                               f"spindump (the shutdown monitor) started at {iso(started)}, before launchd's open-files "
+                               f"limit was raised at {iso(raised)}: it still holds the old limit (stock 256)",
+                               "impossible", "root: `launchctl kickstart -k system/com.apple.spindump` (the fleet op "
+                               "maxfiles-floor does it after each raise)"))
+    for label, n in agents:
+        if n is not None and n >= MAXFILES_FLOOR:
+            continue
+        agent = label.rsplit(".", 1)[1] if label[-1].isdigit() or ".dedicated." in label else "0"
+        gets = f"NumberOfFiles {n}" if n is not None else "no NumberOfFiles, so launchd's limit"
+        out.append(finding(f"maxfiles_low:{agent}", "error",
+                           f"{label} sets {gets}, under {MAXFILES_FLOOR}: its runner and every job it runs can run out of open files",
+                           "impossible",
+                           "glaeda-cmux-runner-fleet --apply writes SoftResourceLimits (the next glaeda-update)"))
+    return out
+
+
 def check_foreign_runners(mini: Mini) -> list[dict[str, Any]]:
     """Leo, 2026-10-27: "why the fuck not manage it with glaeda????????" A runner glaeda does not install gets none of
     its reconcilers (.path repair, toolchain hold, hook refresh, disk eviction, this heal)."""
@@ -3010,6 +3118,7 @@ def run(mini: Mini, apply: bool, now: float | None = None, state_path: Path = ST
         # keeps that probe nor reroutes on it until the tunnel is back (tailscale_no_route's restart may fix it)
         tunnel_down = any(f["code"] in TUNNEL_DOWN for f in tailnet)
         found = (check_console(mini) + check_power(mini) + check_load_high(mini) + tailnet + check_runners(mini) + check_runner_versions(mini)
+                 + check_maxfiles(mini)
                  + check_foreign_runners(mini) + check_unmanaged_services(mini)
                  + check_node_eligibility(mini) + check_toolchain_missing(mini) + check_toolchain(mini)
                  + check_leaked_test_apps(mini)

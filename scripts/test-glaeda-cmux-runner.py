@@ -689,8 +689,13 @@ class HookTest(unittest.TestCase):
         self.assertIsNone(hook.trusted_refusal(**args))
         self.assertIsNone(hook.trusted_refusal(**{**args, "run_attempt": "2"}), "a re-run of main's dispatch")
         for name in ("fleet-reconciler-now.yml", "synthetic-probes-environments-production.yml", "next-dogfood.yml",
-                     "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml"):
+                     "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml", "freestyle-loop.yml",
+                     "freestyle-pool.yml", "freestyle-template-store.yml", "cloud-click-canary.yml",
+                     "ios-cold-launch-probe.yml", "ios-read-first-probe.yml", "screen-share-viewer-only-probe.yml",
+                     "app-chat-fault-production.yml"):
             self.assertIsNone(hook.trusted_refusal(**{**args, "workflow_ref": wf.replace("synthetic-probes.yml", name)}))
+        self.assertIsNotNone(hook.trusted_refusal(**{**args, "workflow_ref": wf.replace(
+            "synthetic-probes.yml", "app-host-test-rerun.yml")}), "a workflow not on the list stays refused")
         self.assertIsNone(hook.trusted_refusal(**{**args, "trusted_repo": "Manaflow-AI/cmuxterm-hq"}))
         for event_name, event_payload in (("push", {"ref": main, "repository": hq}), ("schedule", {"repository": hq})):
             self.assertIsNone(hook.trusted_refusal(**{**args, "event_name": event_name, "event": event_payload}))
@@ -797,7 +802,11 @@ class HookTest(unittest.TestCase):
                 "trusted_next_signing": True, "workflow_ref": workflow_ref,
                 "job": "build-sign-notarize-nightly", "run_attempt": "1"}
         signing = [job for workflow, job in hook.SIGNING_JOBS if workflow == "nightly.yml"]
-        self.assertEqual(len(signing), 20)
+        # 22 with NIGHTLY_NEXT_HEDGE (cmux#63757). The exact count stays a tripwire: a signer opt-in grows only
+        # with an edit to this line, so a reviewer sees every job that gains the whole signing Mac.
+        self.assertEqual(len(signing), 22)
+        self.assertEqual(len(signing), len(set(signing)))
+        self.assertIn("nightly-next-hedge", signing)
         # ONE_JOB_NIGHTLY (cmux#42267): the one job that builds, signs and publishes is one of them
         self.assertIn("nightly-next-one", signing)
         # LIVE_CODE_VARIANT: the variant's signer is a nightly.yml job too; its secret-free build is not
@@ -3128,17 +3137,22 @@ class HookTest(unittest.TestCase):
         finally:
             self.finish("s0")
 
-    def test_fleet_gateway_clients_wait_as_light_and_leave_compile_tokens_free(self) -> None:
-        """release-compile-fast and the other compile-check gateway clients only wait on the Linux pool: they take
-        light units and no persistent-dd or root, so a compile on the same mini is admitted beside them."""
+    def test_fleet_gateway_clients_wait_as_gateway_and_leave_compile_tokens_free(self) -> None:
+        """release-compile-fast and the other compile-check gateway clients only wait on the fleet: on any runner
+        they are booked as the gateway class (THIN_CLIENT_ANY_RUNNER), no shared unit, no persistent-dd or root, so a
+        compile on the same mini is admitted beside them. Before, on a standard runner they took light units (and
+        from 11-25 compile: 99% of 3,838 thin-client runs on 11-27..28, cmuxterm-hq
+        docs/findings/2026-11-29-mac-runner-job-inventory.md)."""
         self.fleet()
         next_yml = {"GITHUB_WORKFLOW_REF": "manaflow-ai/cmux/.github/workflows/cmux-next.yml@refs/heads/feat-cmux-next"}
         try:
             for n, name in enumerate(("release-compile-fast", "swift-canary-fleet", "app-compile-fleet")):
                 waiter = self.job(name, f"w{n}", 14, env=next_yml)
                 self.assertEqual(waiter.returncode, 0, waiter.stdout + waiter.stderr)
-                self.assertIn(f"2/14 units for {name} (light", waiter.stdout)
+                self.assertIn(f"0/14 units+gateway-{n} for {name} (gateway", waiter.stdout)
+                self.assertIn("THIN_CLIENT_ANY_RUNNER", waiter.stdout)
                 self.assertNotIn("persistent-dd", waiter.stdout)
+                self.assertTrue(self.lock_free(), f"{name} on a standard runner holds host.lock")
             compile_ = self.job("macos-compile-admission", "c0", 14)
             self.assertEqual(compile_.returncode, 0, compile_.stdout + compile_.stderr)
             self.assertIn("persistent-dd", compile_.stdout)
@@ -3146,10 +3160,16 @@ class HookTest(unittest.TestCase):
             for r in ("w0", "w1", "w2", "c0"):
                 self.finish(r)
         # Only cmux-next.yml's jobs: the same id in another workflow is still an unknown job, a compile.
-        self.assertEqual(hook.job_class("release-compile-fast", "manaflow-ai/cmux", workflow="other.yml")[0], "compile")
+        self.assertEqual(hook.job_class("release-compile-fast", "manaflow-ai/cmux", workflow="")[0], "compile")
         self.assertEqual(hook.job_class("release-compile-fast", "manaflow-ai/cmux", workflow="cmux-next.yml")[0], "light")
         self.assertEqual(hook.job_class("tooling-tests", "manaflow-ai/cmux", workflow="cmux-next-guards.yml"),
                          ("light", False))
+        # the kit's owned-Mac pool submit only waits on the Linux pool's verdict (run 46194270445 waited 60 min as
+        # a compile); its simulator-step sibling kit-tests keeps its class
+        self.assertEqual(hook.job_class("kit-sim-pool-mac", "manaflow-ai/cmux", workflow="cmux-next-ios-kit.yml"),
+                         ("light", False))
+        self.assertEqual(hook.job_class("kit-tests", "manaflow-ai/cmux", workflow="cmux-next-ios-kit.yml")[0],
+                         "simulator-step")
 
     def test_capacity_admits_by_weight_and_refuses_fast_when_full(self) -> None:
         self.fleet()
@@ -3188,6 +3208,31 @@ class HookTest(unittest.TestCase):
         for fd in fds:
             self.addCleanup(os.close, fd)
         return fds
+
+    def test_an_isolated_job_whose_need_fills_the_mini_is_refused_at_its_bound(self) -> None:
+        """ISOLATED_WAIT end to end: daemon-test (isolated, 5 units) on a 5-unit mini with 2 units held needs every
+        unit, so it waits its bound, not the explicit longer --gui-wait, then is refused and drops its waiter marker.
+        On a 6-unit mini its 5 do not fill it and it keeps the wait it was given; with the switch off too."""
+        self.fleet()
+        self.take_units(2)
+        flow = {"GITHUB_WORKFLOW_REF": "manaflow-ai/cmux/.github/workflows/cmux-next.yml@refs/heads/x"}
+        began = time.monotonic()
+        bounded = self.job("daemon-test", "g0", 5, None, "--gui-wait", "600",
+                           env={**flow, hook.ISOLATED_WAIT_ENV: "2"})
+        self.assertLess(time.monotonic() - began, 60, "the bound, not --gui-wait 600")
+        self.assertEqual(bounded.returncode, 1, bounded.stdout)
+        self.assertIn("an isolated job whose need fills this mini (5 of 5 units) waits 2 s at most", bounded.stdout)
+        self.assertIn("refused: capacity: 3 of 5 units free, daemon-test (isolated) needs 5", bounded.stdout)
+        self.assertEqual(list((self.dir / "capacity").glob(f"{hook.ADMIT_WANT}*")), [])
+        smaller = self.job("daemon-test", "g1", 6, None, "--gui-wait", "3", env={**flow, hook.ISOLATED_WAIT_ENV: "1"})
+        self.assertEqual(smaller.returncode, 1, smaller.stdout)
+        self.assertIn("4 of 6 units free, daemon-test (isolated) needs 5", smaller.stdout)
+        self.assertNotIn("ISOLATED_WAIT", smaller.stdout, "5 of 6 units fit beside running work: no bound")
+        off = self.job("daemon-test", "g2", 5, None, "--gui-wait", "1", env={**flow, hook.ISOLATED_WAIT_ENV: "off"})
+        self.assertEqual(off.returncode, 1, off.stdout)
+        self.assertNotIn("ISOLATED_WAIT", off.stdout)
+        for runner in ("g0", "g1", "g2"):
+            self.finish(runner)
 
     def test_dev_compile_wait_holds_admissions_only_while_waiting(self) -> None:
         self.fleet()
@@ -3580,7 +3625,7 @@ class HookTest(unittest.TestCase):
             self.assertEqual(hook.job_class(job, "manaflow-ai/cmux", workflow=workflow), ("exclusive", False))
             self.assertEqual(hook.job_units("exclusive", job, "manaflow-ai/cmux", workflow=workflow),
                              hook.EXCLUSIVE_UNITS)
-        self.assertEqual(hook.job_class("sign", "manaflow-ai/cmux", workflow="other.yml")[0], "compile",
+        self.assertEqual(hook.job_class("sign", "manaflow-ai/cmux", workflow="")[0], "compile",
                          "only the named workflow's job")
         self.assertEqual(hook.reserve_for(1, 14, 14), 0, "a job of every unit leaves no reserve beside it")
         self.fleet()
@@ -3776,6 +3821,29 @@ class HookTest(unittest.TestCase):
             with self.subTest(overrides=overrides):
                 self.assertIn("untrusted:", hook.trusted_refusal(**{**args, **overrides}))
 
+    def test_every_cmux_signing_job_is_admitted(self) -> None:
+        """cmux's own list of the jobs glaeda gives the whole mini (scripts/ci/signing_runner.py SIGNING_JOBS, by job
+        id) is a subset of SIGNING_JOBS. Both repos claimed the same list "word for word" with nothing comparing
+        them; nightly-next-pkg sat in cmux's and not here, so every Finish dispatch was refused (cmux run
+        46100308507). The fixture is cmux's list at a commit; a new cmux signing job updates it here too."""
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "cmux-signing-jobs.json").read_text())
+        missing = [(workflow, job) for workflow, jobs in fixture["jobs"].items() for job in jobs
+                   if (workflow, job) not in hook.SIGNING_JOBS]
+        self.assertEqual(missing, [], "cmux signing jobs glaeda would refuse; add them to SIGNING_JOBS")
+        ref = "refs/heads/nightly-next"
+        dispatch = {"ref": ref, "repository": {**CMUX, "default_branch": "main"}, "inputs": {},
+                    "workflow": ".github/workflows/nightly.yml"}
+        for job in fixture["jobs"]["nightly.yml"]:
+            with self.subTest(job=job):
+                self.assertIsNone(hook.trusted_refusal(
+                    "workflow_dispatch", ref, "manaflow-ai/cmux", dispatch, "refs/heads/main", "manaflow-ai/cmux",
+                    trusted_next_signing=True, job=job, run_attempt="1",
+                    workflow_ref=f"manaflow-ai/cmux/.github/workflows/nightly.yml@{ref}"))
+
+    def test_nightly_next_pkg_holds_the_whole_mini_before_credentials(self) -> None:
+        """The Finish run's pkg job signs with the release-next keychain and must drain the whole Mac."""
+        self._assert_nightly_job_holds_the_whole_mini("nightly-next-pkg")
+
     def test_nightly_next_deltas_holds_the_whole_mini_before_credentials(self) -> None:
         """The post-feed delta job signs with the nightly key and must drain the whole Mac."""
         self._assert_nightly_job_holds_the_whole_mini("nightly-next-deltas")
@@ -3867,7 +3935,7 @@ class HookTest(unittest.TestCase):
         try:
             refused = self.job("sign-nightly-identity-legacy", "s0", 14, None, "--gui-wait", "0", env=legacy)
             self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
-            self.assertIn(f"1 process(es) of an earlier job still run in a runner's _work (pids {leftover})",
+            self.assertIn(f"1 process(es) of an earlier job still run in a runner's _work (pids {leftover} in actions-runner-glaeda-7)",
                           refused.stdout)
             self.assertNotIn("GLAEDA_JOB_CLAIM", github_env.read_text() if github_env.exists() else "")
             self.assertTrue(self.lock_free(), "the refused job let go of everything it took")
@@ -4148,6 +4216,125 @@ class HookTest(unittest.TestCase):
                             ("LSOF", "/usr/bin/true"), ("LSOF", "/nonexistent/lsof")):
             with self.subTest(name=name, value=value), mock.patch.object(hook, name, value):
                 self.assertIsNone(hook.stray_job_processes(self.dir, os.getpid()))
+
+    def test_stray_job_processes_name_each_pids_runner(self) -> None:
+        """STRAY_NAMES_ITS_RUNNER: the drain note names the runner each stray works in, not pids alone."""
+        work = self.dir / "actions-runner-glaeda-trusted-main" / "_work" / "cmux"
+        work.mkdir(parents=True)
+        (self.dir / "actions-runner-glaeda" / "_work").mkdir(parents=True)
+        started = subprocess.run(["/bin/sh", "-c", "/bin/sleep 60 >/dev/null 2>&1 & echo $!"], cwd=work,
+                                 capture_output=True, text=True, check=True)
+        leftover = int(started.stdout.strip())
+        try:
+            where: dict[int, str] = {}
+            stray = hook.stray_job_processes(self.dir, os.getpid(), where)
+            self.assertEqual(stray, [leftover])
+            self.assertEqual(where, {leftover: "actions-runner-glaeda-trusted-main"})
+        finally:
+            with contextlib.suppress(OSError):
+                os.kill(leftover, signal.SIGKILL)
+        self.assertEqual(hook.stray_note([3, 1, 2], {3: "a", 1: "b", 2: "a"}), "pids 3, 2 in a; pids 1 in b")
+        self.assertEqual(hook.stray_note([4], {}), "pids 4 in ?")
+
+    def reserve_take(self, job: str, total: int = 14, **kwargs: object) -> tuple[bool, str, dict]:
+        """take_capacity for a nightly.yml job on a fresh ledger, its locks kept until the test ends (hold mocked)."""
+        self.fleet()
+        kept: list[int] = getattr(self, "reserve_fds", None) or []
+        self.reserve_fds = kept
+        self.addCleanup(lambda: hook.close_all(kept))
+        taken: dict = {}
+
+        def held(fds: list[int], *args: object, **kw: object) -> tuple[bool, str]:
+            kept.extend(fds)
+            return True, "held"
+
+        with mock.patch.object(hook, "fair_turn", return_value=None), \
+                mock.patch.object(hook, "yield_idle_fuzz", return_value=""), \
+                mock.patch.object(hook, "hold", side_effect=held):
+            ok, why = hook.take_capacity(os.fspath(self.dir / "fleet" / "host.lock"), self.dir / "capacity", total,
+                                         job, os.getpid(), self.dir / "state", workflow="nightly.yml",
+                                         taken_out=taken, **kwargs)
+        return ok, why, taken
+
+    def test_prebuild_reserve_leaves_units_for_one_guest_and_nothing_else(self) -> None:
+        """PREBUILD_RESERVE: with R configured, nightly-next-one holds every token and total-R units and claims
+        `reserved`; only the prebuild guest takes the R units, one at a time; every other class is refused."""
+        github_env = self.dir / "env"
+        with mock.patch.dict(os.environ, {"GLAEDA_PREBUILD_UNITS": "6", "GITHUB_ENV": os.fspath(github_env)}):
+            ok, why, taken = self.reserve_take("nightly-next-one")
+            self.assertTrue(ok, why)
+            self.assertEqual((taken["units"], taken["reserve"], taken["class"]), (8, 6, "exclusive"))
+            self.assertIn(hook.RESERVE_TOKEN, taken["tokens"])
+            self.assertIn("GLAEDA_JOB_CLAIM=reserved", hook.export_job_claim(14, taken, why))
+            self.assertIn("GLAEDA_JOB_CLAIM=reserved\n", github_env.read_text())
+            self.assertNotIn("GLAEDA_JOB_CLAIM=exclusive", github_env.read_text())
+            # a PR job that would fit the six spare units is refused, never queued into them
+            ok, why, _ = self.reserve_take("swift-package-tests")
+            self.assertFalse(ok)
+            self.assertIn("capacity: a signing job holds this mini", why)
+            # a second signer finds the tokens taken
+            ok, why, _ = self.reserve_take("sign-nightly-identity-legacy", klass="exclusive")
+            self.assertFalse(ok, why)
+            # the guest takes the spare units and the prebuild token, and a second guest waits
+            ok, why, guest = self.reserve_take("nightly-next-prebuild")
+            self.assertTrue(ok, why)
+            self.assertEqual((guest["units"], guest["class"], guest["tokens"]), (6, hook.PREBUILD_CLASS, ["prebuild"]))
+            self.assertEqual(hook.export_job_claim(14, guest, why), "")
+            ok, why, _ = self.reserve_take("nightly-next-prebuild")
+            self.assertFalse(ok, why)
+            self.assertTrue(why.startswith("capacity:"), "a retryable, bounded capacity refusal")
+
+    def test_prebuild_reserve_is_off_without_units_and_on_a_small_mini(self) -> None:
+        for env, total in (({}, 14), ({"GLAEDA_PREBUILD_UNITS": "0"}, 14), ({"GLAEDA_PREBUILD_UNITS": "6"}, 9),
+                           ({"GLAEDA_PREBUILD_UNITS": "junk"}, 14)):
+            with self.subTest(env=env, total=total), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(hook, "FLEET_DIR", os.fspath(self.dir / "no-fleet")):
+                self.assertEqual(hook.reserve_for_job("exclusive", "nightly.yml", "nightly-next-one", None,
+                                                      hook.DEFAULT_HOME_REPO, total), 0)
+        github_env = self.dir / "env2"
+        with mock.patch.dict(os.environ, {"GLAEDA_PREBUILD_UNITS": "6", "GITHUB_ENV": os.fspath(github_env)}):
+            ok, why, taken = self.reserve_take("nightly-next-one", total=9)
+            self.assertTrue(ok, why)
+            self.assertEqual((taken["units"], taken["reserve"]), (9, 0))
+            self.assertIn("GLAEDA_JOB_CLAIM=exclusive", hook.export_job_claim(9, taken, why))
+        # only nightly-next-one reserves: another signing job, and a guest repository's job of that name, never do
+        with mock.patch.dict(os.environ, {"GLAEDA_PREBUILD_UNITS": "6"}):
+            self.assertEqual(hook.reserve_for_job("exclusive", "nightly.yml", "publish-nightly", None,
+                                                  hook.DEFAULT_HOME_REPO, 14), 0)
+            self.assertEqual(hook.reserve_for_job("exclusive", "nightly.yml", "nightly-next-one", "evil/fork",
+                                                  hook.DEFAULT_HOME_REPO, 14), 0)
+
+    def test_a_running_prebuild_guest_never_blocks_the_reserved_signer_and_is_never_killed(self) -> None:
+        """No deadlock: the guest holds only the R units the signer leaves, so the signer is admitted beside it at once;
+        and a signer that waits behind a guest on a mini with no spare units is refused as before, not hung."""
+        with mock.patch.dict(os.environ, {"GLAEDA_PREBUILD_UNITS": "6"}):
+            ok, why, guest = self.reserve_take("nightly-next-prebuild")
+            self.assertTrue(ok, why)
+            ok, why, taken = self.reserve_take("nightly-next-one")
+            self.assertTrue(ok, why)
+            self.assertEqual((taken["units"], taken["reserve"]), (8, 6))
+
+    def test_a_prebuild_guest_runs_beside_no_unreserved_signer(self) -> None:
+        with mock.patch.dict(os.environ, {"GLAEDA_PREBUILD_UNITS": "6"}):
+            ok, why, taken = self.reserve_take("sign-nightly-identity-legacy", klass="exclusive")
+            self.assertTrue(ok, why)
+            ok, why, _ = self.reserve_take("nightly-next-prebuild")
+            self.assertFalse(ok, why)
+            self.assertTrue(why.startswith("capacity:"))
+
+    def test_the_prebuild_guest_is_a_trusted_nightly_next_job_in_its_own_class(self) -> None:
+        ref = "refs/heads/nightly-next"
+        payload = {"ref": ref, "repository": {**CMUX, "default_branch": "main"}}
+        args = {"event_name": "push", "ref": ref, "repository": "manaflow-ai/cmux", "event": payload,
+                "trusted_ref": "refs/heads/main", "trusted_repo": "manaflow-ai/cmux", "trusted_next_signing": True,
+                "workflow_ref": f"manaflow-ai/cmux/.github/workflows/nightly.yml@{ref}", "run_attempt": "1"}
+        self.assertEqual(hook.job_class("nightly-next-prebuild", "manaflow-ai/cmux", hook.DEFAULT_HOME_REPO,
+                                        "nightly.yml")[0], hook.PREBUILD_CLASS)
+        self.assertIsNone(hook.trusted_refusal(**{**args, "job": "nightly-next-prebuild"}))
+        self.assertIsNotNone(hook.trusted_refusal(**{**args, "job": "nightly-next-prebuild", "trusted_next_signing": False}))
+        self.assertNotIn(("nightly.yml", "nightly-next-prebuild"), hook.SIGNING_JOBS)  # it holds no key
+        self.assertEqual(hook.CLASS_COST[hook.PREBUILD_CLASS][1], ("prebuild",), "no root, gui or fast token")
+        self.assertLessEqual(hook.PREBUILD_CAPACITY_WAIT_S, hook.EXCLUSIVE_CAPACITY_WAIT_S)
 
     def test_job_claim_names_only_a_whole_mini(self) -> None:
         github_env = self.dir / "env"
@@ -4877,10 +5064,28 @@ class HookTest(unittest.TestCase):
         # cmux's step table (pr-pipeline.yml) runs under its caller pr-router.yml: its Mac jobs never wait for
         # persistent-dd or a canonical root (cmux18, 2026-11-25: six runners busy 58 min on that wait).
         for job, klass in (("mac", "isolated"), ("mac-fallback", "isolated"), ("ios", "simulator-step"),
-                           ("ios-fast", "simulator-step")):
+                           ("ios-fast", "simulator-step"), ("a-step-added-later", "isolated")):
             with self.subTest(pr_router=job):
                 self.assertEqual(hook.job_class(job, "manaflow-ai/cmux", workflow="pr-router.yml"), (klass, False))
                 self.assertNotIn("persistent-dd", hook.CLASS_COST[klass][1])
+        # The post-merge batch runs the same step table under cmux-next-post-merge.yml: its `mac` leg waited 165 min
+        # for persistent-dd as a compile and was cancelled (cmux run 46164328032, 2026-11-28).
+        for job, klass in (("mac", "isolated"), ("mac-fallback", "isolated"), ("ios", "simulator-step"),
+                           ("a-step-added-later", "isolated")):
+            with self.subTest(post_merge=job):
+                self.assertEqual(hook.job_class(job, "manaflow-ai/cmux", workflow="cmux-next-post-merge.yml"),
+                                 (klass, False))
+                self.assertNotIn("persistent-dd", hook.CLASS_COST[klass][1])
+        # cmux swift-linux-packages.yml's Mac fallback reruns Linux failures in its workspace: no persistent-dd wait
+        # (2026-11-28: three feat-cmux-next runs cancelled at its 40-min timeout in that wait).
+        self.assertEqual(hook.job_class("mac-fallback", "manaflow-ai/cmux", workflow="swift-linux-packages.yml"),
+                         ("isolated", False))
+        self.assertNotIn("persistent-dd", hook.CLASS_COST["isolated"][1])
+        # The TestFlight INTERNAL archive builds in its own folder: no persistent-dd wait (2026-11-28: 21 min in
+        # "Set up runner" on cmux28 and cmux26 before a 7.5 min build).
+        self.assertEqual(hook.job_class("archive", "manaflow-ai/cmux", workflow="ios-internal-nightly.yml"),
+                         ("isolated", False))
+        self.assertEqual(hook.job_class("archive", "manaflow-ai/cmux", workflow="")[0], "compile")
         # The iOS fast verdict (cmux pr-pipeline.yml `ios-fast`) under its dispatch caller too.
         self.assertEqual(hook.job_class("ios-fast", "manaflow-ai/cmux", workflow="ios-fast-verdict-dispatch.yml"),
                          ("simulator-step", False))
@@ -4981,11 +5186,11 @@ class HookTest(unittest.TestCase):
             for runner in ("g0", "g1", "g2"):
                 self.finish(runner)
         self.assertTrue(all(hook.probe(capacity / f"{name}.token") for name in hook.GATEWAY_TOKENS))
-        # off the gateway runner the same jobs keep their own classes (non-gateway runners are unchanged)
+        # off the gateway runner the same client is still booked as the gateway class (THIN_CLIENT_ANY_RUNNER)
         try:
             side = self.job("app-compile-fleet", "s0", 20, None, env=self.FAST_TIER)
             self.assertEqual(side.returncode, 0, side.stdout + side.stderr)
-            self.assertIn("2/20 units for app-compile-fleet (light", side.stdout)
+            self.assertIn("0/20 units+gateway-0 for app-compile-fleet (gateway", side.stdout)
         finally:
             self.finish("s0")
 
@@ -5131,9 +5336,16 @@ class HookTest(unittest.TestCase):
                 finally:
                     os.close(build)
                     self.finish("gw")
-        # the control: any other job still holds host.lock shared for its whole run
+        # a thin client on a standard runner takes no host.lock either (THIN_CLIENT_ANY_RUNNER)
         try:
             side = self.job("app-compile-fleet", "s0", 20, None, env=self.FAST_TIER)
+            self.assertEqual(side.returncode, 0, side.stdout + side.stderr)
+            self.assertTrue(self.lock_free(), "a thin client on a standard runner holds host.lock")
+        finally:
+            self.finish("s0")
+        # the control: any other job still holds host.lock shared for its whole run
+        try:
+            side = self.job("macos-compile-admission", "s0", 20, None)
             self.assertEqual(side.returncode, 0, side.stdout + side.stderr)
             self.assertTrue(self.shared_lock_blocks_exclusive(), "a side job no longer holds host.lock")
         finally:
@@ -5658,15 +5870,60 @@ class HookTest(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 self.assertIn("holding 4/14 units for build (isolated", done.stdout)
                 self.assertNotIn("is in no job table", done.stdout)
-            # the same job id under a workflow no table names is still a compile, and its log says so once
-            unlisted = run("s2", "some-new-caller.yml")
+            # an unlisted job of a CANONICAL_ROOT_WORKFLOWS file is still a compile, and its log says so once
+            unlisted = run("s2", "ci.yml", "some-new-job")
             self.assertEqual(unlisted.returncode, 1, unlisted.stdout + unlisted.stderr)
-            self.assertIn("some-new-caller.yml build is in no job table of this hook, so it is costed as a compile: "
+            self.assertIn("ci.yml some-new-job is in no job table of this hook, so it is costed as a compile: "
                           "5 units and the persistent-dd and root tokens (canonical root 1)", unlisted.stdout)
             self.assertIn("list it in WORKFLOW_JOB_CLASSES", unlisted.stdout)
-            self.assertIn("the persistent-dd token is taken (build is compile)", unlisted.stdout)
+            self.assertIn("the persistent-dd token is taken (some-new-job is compile)", unlisted.stdout)
+            # under any other workflow it is isolated: units and no token, so it runs beside the compile
+            self.finish("s1")
+            other = run("s3", "some-new-caller.yml")
+            self.assertEqual(other.returncode, 0, other.stdout + other.stderr)
+            self.assertIn("some-new-caller.yml build is in no job table of this hook; some-new-caller.yml is not one "
+                          "of CANONICAL_ROOT_WORKFLOWS, so it is costed as isolated: 4 units and no token", other.stdout)
+            self.assertIn("holding 4/14 units for build (isolated", other.stdout)
         finally:
-            for runner in ("r0", "s0", "s1", "s2"):
+            for runner in ("r0", "s0", "s1", "s2", "s3"):
+                self.finish(runner)
+        self.assertTrue(self.lock_free())
+
+    def test_an_unlisted_job_outside_the_canonical_root_workflows_never_waits_for_a_token(self) -> None:
+        """UNLISTED_JOB (2026-11-25): billing.yml ios-billing and the new pr-router.yml step-table jobs were in no job
+        table, so they were compiles and waited in Set up runner, with no bound, for persistent-dd and canonical root
+        1 on side and session runners whose listeners never check either token (mini_full checks them only on a root
+        runner). Every later job on the mini queued behind them (fair_turn) and the Mac PR setup-wait p95 went from
+        about 15 min to 2 h. Unlisted, a job of a workflow that builds in no canonical root is isolated: while a
+        compile holds both tokens it starts at once."""
+        self.fleet()
+        home = "manaflow-ai/cmux"
+        for workflow, job in (("billing.yml", "ios-billing"), ("brand-new.yml", "build")):
+            with self.subTest(workflow=workflow, job=job):
+                self.assertEqual(hook.job_class(job, home, home, workflow), ("isolated", True))
+        # a step-table job is isolated by STEP_TABLE_UNLISTED first; with that off, by this rule
+        self.assertEqual(hook.job_class("some-future-step", home, home, "pr-router.yml"), ("isolated", False))
+        with mock.patch.dict(os.environ, {hook.STEP_TABLE_UNLISTED_ENV: "0"}):
+            self.assertEqual(hook.job_class("some-future-step", home, home, "pr-router.yml"), ("isolated", True))
+        self.assertEqual(hook.CLASS_COST["isolated"][1], ())
+        for workflow in sorted(hook.CANONICAL_ROOT_WORKFLOWS):
+            with self.subTest(canonical=workflow):
+                self.assertEqual(hook.job_class("some-new-job", home, home, workflow), ("compile", True))
+
+        def run(runner: str, workflow: str, job: str) -> subprocess.CompletedProcess:
+            ref = f"manaflow-ai/cmux/.github/workflows/{workflow}@refs/pull/1/merge"
+            return self.job(job, runner, 14, None, env={"GITHUB_WORKFLOW_REF": ref})
+
+        try:
+            compile_ = run("r0", "ci.yml", "macos-compile-admission")
+            self.assertIn("holding 5/14 units+persistent-dd+root-1 for macos-compile-admission (", compile_.stdout)
+            billing = run("s0", "billing.yml", "ios-billing")
+            self.assertEqual(billing.returncode, 0, billing.stdout + billing.stderr)
+            self.assertIn("for ios-billing (isolated", billing.stdout)
+            self.assertNotIn("persistent-dd token is taken", billing.stdout)
+            self.assertNotIn("root token is taken", billing.stdout)
+        finally:
+            for runner in ("r0", "s0"):
                 self.finish(runner)
         self.assertTrue(self.lock_free())
 
@@ -5737,6 +5994,11 @@ class HookTest(unittest.TestCase):
         # any other workflow's unlisted job stays the compile it was
         self.assertEqual(hook.job_class("a-job-added-later", "manaflow-ai/cmux", workflow="ci.yml"),
                          ("compile", True))
+        # STEP_TABLE_UNLISTED: off, a step-table job no table names falls to UNLISTED_JOB: pr-router.yml builds in no
+        # canonical root, so it is isolated
+        with mock.patch.dict(os.environ, {hook.STEP_TABLE_UNLISTED_ENV: "0"}):
+            self.assertEqual(hook.job_class("a-step-added-later", "manaflow-ai/cmux", workflow="pr-router.yml"),
+                             ("isolated", True))
 
     def test_capacity_a_job_cost_override_keeps_its_class_tokens(self) -> None:
         """cli-regressions is an unknown job (a compile, pinned to root 1) that measures 0.16 cores: it costs 1 core
@@ -7349,9 +7611,12 @@ time.sleep(60)
         home = "manaflow-ai/cmux"
         for job in ("lint", "test", "build"):
             self.assertEqual(hook.job_class(job, home, home, "cmux-tui.yml"), ("isolated", False))
-            # the same id in a workflow the table does not name keeps the unknown-job default: compile, pinned
-            self.assertEqual(hook.job_class(job, home, home, "other.yml"), ("compile", True))
+            # the same id under an unknown workflow keeps the unknown-job default: compile, pinned; under a known
+            # workflow that is no CANONICAL_ROOT_WORKFLOWS file it is isolated (units, no token), still unlisted
+            self.assertEqual(hook.job_class(job, home, home, ""), ("compile", True))
             self.assertEqual(hook.job_class(job, home, home), ("compile", True))
+            self.assertEqual(hook.job_class(job, home, home, "other.yml"), ("isolated", True))
+            self.assertEqual(hook.job_class(job, home, home, "ci.yml"), ("compile", True))
         # test-e2e runs its tests in the console session: build compiles and tests, test is the fallback
         self.assertEqual(hook.job_class("build", home, home, "test-e2e.yml"), ("compile-gui", False))
         self.assertEqual(hook.job_class("test", home, home, "test-e2e.yml"), ("gui-step", False))
@@ -7359,7 +7624,8 @@ time.sleep(60)
         self.assertEqual(hook.job_class("build", "someone/else", home, "test-e2e.yml"), ("isolated", False))
         # the app FFI release build writes only in its workspace: no canonical root wait behind a compile
         self.assertEqual(hook.job_class("build", home, home, "app-ffi-release.yml"), ("isolated", False))
-        self.assertEqual(hook.job_class("publish", home, home, "app-ffi-release.yml"), ("compile", True))
+        # its unlisted jobs are isolated too: app-ffi-release.yml is no CANONICAL_ROOT_WORKFLOWS file
+        self.assertEqual(hook.job_class("publish", home, home, "app-ffi-release.yml"), ("isolated", True))
         # cmux-next's fast tier and Swift canary build SwiftPM packages (and cargo tests) in the workspace only:
         # no kept DerivedData or canonical root, so no persistent-dd wait behind a compile (hq#1915: the fast
         # tier waited 11.4 min for the token for a 52 s run, cmux run 38352638705)
@@ -7373,10 +7639,10 @@ time.sleep(60)
         # a seed job holds the root its matrix names itself (take-root), so no token picks one for it
         self.assertEqual(hook.job_class("seed", home, home, "seed-derived-data.yml"), ("seed", False))
         self.assertEqual(hook.CLASS_COST["seed"], (5, ()))
-        self.assertEqual(hook.job_class("seed", home, home, "other.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("seed", home, home, ""), ("compile", True))
         # the nightly app build compiles in its own workspace: no root a seed on the trusted mini waits for
         self.assertEqual(hook.job_class("build-nightly-app", home, home, "nightly.yml"), ("isolated", False))
-        self.assertEqual(hook.job_class("build-nightly-app", home, home, "other.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("build-nightly-app", home, home, ""), ("compile", True))
         # These controls may use a picked owned Mac, but do no Xcode app compile or root work. They use the
         # light class's measured two-core p75; the remote daemon runs concurrent Go cross-builds.
         for job in ("decide", "build-nightly-remote-daemon", "await-nightly-tree-marker",
@@ -7385,7 +7651,7 @@ time.sleep(60)
             with self.subTest(job=job):
                 self.assertEqual(hook.job_class(job, home, home, "nightly.yml"), ("light", False))
                 self.assertEqual(hook.job_units("light", job, home, home, "nightly.yml"), hook.CLASS_COST["light"][0])
-                self.assertEqual(hook.job_class(job, home, home, "other.yml"), ("compile", True))
+                self.assertEqual(hook.job_class(job, home, home, ""), ("compile", True))
         # the nightly Ghostty helper runs Zig in its workspace: light (no root), sized by its measured cores
         self.assertEqual(hook.job_class("build-nightly-ghostty-cli-helper", home, home, "nightly.yml"), ("light", False))
         self.assertEqual(hook.job_units("light", "build-nightly-ghostty-cli-helper", home, home, "nightly.yml"), 4)
@@ -7403,10 +7669,10 @@ time.sleep(60)
         self.assertEqual(hook.CLASS_COST["isolated"][1], (), "no persistent-dd, no root")
         self.assertEqual(hook.job_units("isolated", "build", home, home, "cmux-tui-artifacts.yml"), 4,
                          "the class's units until it is measured under this caller")
-        self.assertEqual(hook.job_class("publish", home, home, "cmux-tui-artifacts.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("publish", home, home, "cmux-tui-artifacts.yml"), ("isolated", True))
         self.assertEqual(hook.job_class("build", home, home, "reload-build.yml"), ("isolated", False))
         self.assertEqual(hook.job_class("build-mac", home, home, "ios-e2e.yml"), ("isolated", False))
-        self.assertEqual(hook.job_class("build-mac", home, home, "other.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("build-mac", home, home, ""), ("compile", True))
         # cmux-next's side-lane jobs build in their workspace or $RUNNER_TEMP: no root, no kept DerivedData
         self.assertEqual(hook.job_class("swift-test", home, home, "cmux-next.yml"), ("isolated", False))
         self.assertEqual(hook.job_class("release-compile", home, home, "cmux-next.yml"), ("isolated", False))
@@ -7421,22 +7687,22 @@ time.sleep(60)
         # the caller), builds in its workspace; `bench` takes the gui token itself (take-gui) and draws in the console
         self.assertEqual(hook.job_class("build", home, home, "cmux-next-frame-pacing.yml"), ("isolated", False))
         self.assertEqual(hook.job_class("bench", home, home, "cmux-next-frame-pacing.yml"), ("gui-step", False))
-        self.assertEqual(hook.job_class("bench", home, home, "other.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("bench", home, home, ""), ("compile", True))
         # cmux-next's session-only jobs on the gui runner build SwiftPM in the workspace (owned_spm_scratch keeps
         # .build per workspace path) and run swift test in the logged-in session: no root, kept DerivedData or token
         for workflow, job in (("cmux-next.yml", "daemon-test"), ("cmux-next.yml", "generated-files"),
                               ("cmux-next-pr-autofix.yml", "action-exports"),
                               ("cmux-next-base-autofix.yml", "action-exports")):
             self.assertEqual(hook.job_class(job, home, home, workflow), ("isolated", False), (workflow, job))
-            self.assertEqual(hook.job_class(job, home, home, "other.yml"), ("compile", True), job)
+            self.assertEqual(hook.job_class(job, home, home, ""), ("compile", True), job)
         # cmux-next media's tour holds its own tag in the workflow and captures only its app's window: isolated,
         # as many per mini as units allow
         self.assertEqual(hook.job_class("tour", home, home, "cmux-next-media.yml"), ("isolated", False))
         self.assertNotIn("tour", hook.CLASS_COST)
-        self.assertEqual(hook.job_class("tour", home, home, "other.yml"), ("compile", True))
-        self.assertEqual(hook.job_class("release-compile", home, home, "other.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("tour", home, home, ""), ("compile", True))
+        self.assertEqual(hook.job_class("release-compile", home, home, ""), ("compile", True))
         self.assertEqual(hook.job_class("build", home, home, "nightly.yml"), ("compile", True))
-        self.assertEqual(hook.job_class("rerun", home, home, "other.yml"), ("compile", True))
+        self.assertEqual(hook.job_class("rerun", home, home, ""), ("compile", True))
         self.assertEqual(hook.job_class("release-build", home, home, "ci.yml"), ("isolated", False))
         self.assertEqual(hook.job_class("macos-compile-admission", home, home, "ci.yml"), ("compile", False))
         self.assertEqual(hook.job_class("lint", "someone/else", home, "cmux-tui.yml"), ("isolated", False),
@@ -7777,6 +8043,44 @@ time.sleep(60)
             self.assertEqual(status, 0, admitted)
         finally:
             self.ci_step("release", "--job-key", "drain-2-1")
+
+    def test_cmux_cis_own_runner_pause_never_drains_the_host(self) -> None:
+        """HOST_DRAIN_OWN_PAUSE: a simulator or look hold's worker marks every runner but the nightly slot with the
+        lend drain (CMUX_CI_DRAIN_BY), and a blind CuaDriver marks the gui runner (CMUX_CI_GUI_PAUSE_BY). On a mini
+        with no nightly slot those cover every runner, and the host read as hand-drained: fits [] and admit refused
+        the held step itself (2026-11-28 14:01Z cmux22 1/1, cmux23 21/21, cmux33 6/6, cmux26-32 23/24 + 1 blind,
+        while 114-123 simulator steps queued). Before: fits [] and "host draining: all 2 runners are draining for
+        cmux-ci lend drain: ...". A hand drain of every runner still drains the host."""
+        self.fleet()
+        worker = self.ci_worker()
+        watch = ("--watch-pid", str(worker.pid))
+        runners = [self.dir / "actions-runner-glaeda", self.dir / "actions-runner-glaeda-1"]
+        for runner in runners:
+            runner.mkdir()
+
+        def mark(runner: Path, by: str | None, reason: str) -> None:
+            doc = {"reason": reason, "until": time.time() + 600, "since": time.time() - 60}
+            if by is not None:
+                doc["by"] = by
+            (runner / hook.RUNNER_DRAIN_FILE).write_text(json.dumps(doc))
+
+        lend = "cmux-ci lend drain: a measurement waits for this mini"
+        for runner in runners:
+            mark(runner, hook.CMUX_CI_DRAIN_BY, lend)
+        self.assertIsNone(hook.host_drain(self.dir, time.time()), "the lend drain on every runner is no host drain")
+        self.assertEqual(self.fits(), ["light", "isolated"], "the held step's mini still offers its room")
+        mark(runners[1], hook.CMUX_CI_GUI_PAUSE_BY, "cmux-ci cua-driver blind")
+        self.assertEqual(self.fits(), ["light", "isolated"], "lend drain + a blind gui pause is no host drain")
+        try:
+            status, admitted = self.ci_step("admit", "--class", "light", "--job-key", "own-1-1", *watch)
+            self.assertEqual(status, 0, admitted)
+        finally:
+            self.ci_step("release", "--job-key", "own-1-1")
+        for runner in runners:
+            mark(runner, None, "a sandboxd restore")
+        status, result = self.ci_step("fits")
+        self.assertEqual((status, result["fits"]), (0, []), "a hand drain of every runner still drains the host")
+        self.assertEqual(result["refusal"], "host draining: all 2 runners are draining for a sandboxd restore")
 
     def test_ci_step_fits_is_unknown_while_an_admission_runs(self) -> None:
         self.fleet()
@@ -8501,6 +8805,61 @@ def fake_clt(base: Path, sdk: str = "27.0") -> Path:
     path.mkdir(parents=True, exist_ok=True)
     (path / "SDKSettings.json").write_text(json.dumps({"Version": sdk}))
     return path
+
+
+class LedgerSelfHealTest(unittest.TestCase):
+    """The runner may repair only a foreign regular ledger file in its own directory."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="ledger-self-heal-"))
+        self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))
+        self.capacity = self.root / "capacity"
+        self.capacity.mkdir()
+        self.target = self.capacity / "host.lock"
+        self.target.write_bytes(b"old ledger\n")
+        self.target.chmod(0o640)
+        self.fleet = hook.FLEET_DIR
+        hook.FLEET_DIR = os.fspath(self.root)
+        self.addCleanup(setattr, hook, "FLEET_DIR", self.fleet)
+
+    def test_swap_keeps_mode_group_and_old_inode_aside(self) -> None:
+        real_lstat = os.lstat
+        original = real_lstat(self.target)
+        foreign = mock.Mock(st_mode=stat.S_IFREG | 0o640, st_uid=4242, st_gid=original.st_gid)
+        with mock.patch.object(hook, "_ledger_path", return_value=(self.target, self.capacity)), \
+                mock.patch.object(hook, "_ledger_other_tool", return_value=None), \
+                mock.patch.object(hook.os, "lstat", side_effect=[foreign, real_lstat(self.target)]):
+            self.assertTrue(hook.heal_ledger_file(self.target, PermissionError(errno.EACCES, "denied")))
+        self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), 0o640)
+        self.assertEqual(self.target.read_bytes(), b"old ledger\n")
+        aside = list(self.capacity.glob("host.lock.uid4242-owned.*"))
+        self.assertEqual(len(aside), 1)
+        self.assertEqual(aside[0].read_bytes(), b"old ledger\n")
+        self.assertFalse(hook.heal_ledger_file(self.target, PermissionError(errno.EACCES, "denied")),
+                         "a second runner sees the runner-owned replacement")
+
+    def test_symlinks_and_other_account_tools_are_never_healed(self) -> None:
+        link = self.capacity / "link.lock"
+        link.symlink_to(self.target)
+        self.assertFalse(hook.heal_ledger_file(link, PermissionError(errno.EACCES, "denied")))
+        with mock.patch.object(hook, "_ledger_other_tool", return_value="another account's fleet tool is running"):
+            self.assertFalse(hook.heal_ledger_file(self.target, PermissionError(errno.EACCES, "denied")))
+        self.assertEqual(link.readlink(), self.target)
+
+    def test_an_other_account_tool_started_before_the_swap_is_seen_under_the_guard(self) -> None:
+        # Review follow-up on #2633 (F1): ps is read again under the directory guard, right before os.replace.
+        real_lstat = os.lstat
+        original = real_lstat(self.target)
+        foreign = mock.Mock(st_mode=stat.S_IFREG | 0o640, st_uid=4242, st_gid=original.st_gid)
+        checks = mock.Mock(side_effect=[None, "another account's fleet tool is running (pid 7)"])
+        with mock.patch.object(hook, "_ledger_path", return_value=(self.target, self.capacity)), \
+                mock.patch.object(hook, "_ledger_other_tool", checks), \
+                mock.patch.object(hook.os, "lstat", side_effect=[foreign]):
+            self.assertFalse(hook.heal_ledger_file(self.target, PermissionError(errno.EACCES, "denied")))
+        self.assertEqual(checks.call_count, 2)
+        self.assertEqual(real_lstat(self.target).st_ino, original.st_ino, "the locked inode stays in place")
+        self.assertEqual(sorted(p.name for p in self.capacity.iterdir() if p.name != hook.LEDGER_SELF_HEAL_GUARD),
+                         ["host.lock"], "no aside link or temporary is left")
 
 
 class MirrorBorrowTest(unittest.TestCase):
@@ -10974,6 +11333,7 @@ class MemoryCapTest(unittest.TestCase):
             "name": "cmux17-glaeda-2", "labels": ["glaeda-mini", self.LABEL]}}))
         self.mem = [2048]  # MiB reclaimable
         self.pressure = [1]
+        self.swap: list[tuple[int, int] | None] = [None]  # (used, total) bytes; None: unreadable
         self.jobs: list[dict] = []
         self.feed = True
         for name, value in (("GATE_CPU_EVERY_S", 0.0), ("GATE_SETTINGS_EVERY_S", 0.0),
@@ -10982,6 +11342,7 @@ class MemoryCapTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         for name, fake in (("reclaimable_mib", lambda: self.mem[0]), ("memory_pressure_level", lambda: self.pressure[0]),
+                           ("swap_usage", lambda: self.swap[0]),
                            ("gate_host", lambda: "cmux17"), ("load_cap_fetch", self.fetch),
                            ("gate_settings_doc", lambda *a: (None, "")), ("gate_log", lambda line: None)):
             patcher = mock.patch.object(hook, name, side_effect=fake)
@@ -11072,6 +11433,61 @@ class MemoryCapTest(unittest.TestCase):
         self.assertIn("pressure level 2", hook.memory_short(cap, False, 9000, 2) or "", "pressure says it too")
         self.assertIsNone(hook.memory_short(cap, False, None, None), "unreadable holds nothing")
         self.assertIsNone(hook.memory_short(None, False, 0, 4), "off holds nothing")
+
+    def test_swap_used_holds_with_hysteresis_and_only_defers(self) -> None:
+        gib = 1 << 30
+        cap = hook.MemoryCap(2560, 5120, 600.0)
+        self.assertEqual((cap.swap_pct, cap.swap_resume_pct), (50.0, 35.0))
+        # 2026-11-21 a 48 GiB mini: 20.5 of 23.5 GB used with plenty "reclaimable" and pressure 1
+        busy = (int(20.5 * gib), int(23.5 * gib))
+        self.assertIn("swap 20.5 of 23.5 GiB", hook.memory_short(cap, False, 9000, 1, busy) or "")
+        self.assertIn("swap 16.0 of 16.4 GiB", hook.memory_short(cap, False, 9000, 1, (16 * gib, int(16.4 * gib))) or "")
+        self.assertIsNone(hook.memory_short(cap, False, 9000, 1, (11 * gib, 24 * gib)), "46% is under the 50% mark")
+        self.assertIn("swap", hook.memory_short(cap, False, 9000, 1, (12 * gib, 24 * gib)) or "", "50% holds")
+        self.assertIn("swap", hook.memory_short(cap, True, 9000, 1, (10 * gib, 24 * gib)) or "", "held: 42% is over 35%")
+        self.assertIsNone(hook.memory_short(cap, True, 9000, 1, (8 * gib, 24 * gib)), "33% is under the resume mark")
+        self.assertIsNone(hook.memory_short(cap, False, 9000, 1, (int(1.5 * gib), 2 * gib)), "under the 2 GiB floor")
+        for swap in (None, (0, 0), (5 * gib, 0)):
+            self.assertIsNone(hook.memory_short(cap, False, 9000, 1, swap), f"unreadable or empty swap holds nothing: {swap}")
+        self.assertIsNone(hook.memory_short(cap._replace(swap_pct=0), False, 9000, 1, busy), "0 turns it off")
+        # settings
+        self.assertEqual(hook._memory_cap({"swapUsedPct": 60, "resumeSwapUsedPct": 40, "swapMinGiB": 4}, 51200),
+                         hook.MemoryCap(2560, 5120, 600.0, 60.0, 40.0, 4096))
+        self.assertEqual(hook._memory_cap({"swapUsedPct": 30}, 51200).swap_resume_pct, 30.0, "resume capped at the mark")
+        self.assertIs(hook._memory_cap({"swapUsedPct": 30, "resumeSwapUsedPct": 40}, 51200), False)
+        self.assertIs(hook._memory_cap({"swapUsedPct": 101}, 51200), False)
+        self.assertIs(hook._memory_cap({"swapUsedPct": "x"}, 51200), False)
+        with mock.patch.dict(os.environ, {hook.SWAP_HOLD_ENV: "off"}):
+            self.assertEqual(hook.gate_memory_cap(None, "x", 0.0, raw="", ram_mib=51200).swap_pct, 0.0)
+        with mock.patch.dict(os.environ, {hook.SWAP_HOLD_ENV: "70"}):
+            self.assertEqual(hook.gate_memory_cap(None, "x", 0.0, raw="", ram_mib=51200).swap_pct, 70.0)
+        declared = json.loads((ROOT / "config" / "runner-gate.json").read_text())
+        self.assertEqual(hook.gate_memory_cap(declared, "cmux17", 0.0, raw="", ram_mib=51200).swap_pct, 50.0)
+        # at the gate: holds under swap pressure, resumes below the mark, and never strands a job
+        self.mem[0] = 20000
+        self.jobs = [self.job("in_progress", "cmux20-glaeda-1")]
+        self.assertIsNone(self.poll())
+        self.swap[0] = busy
+        why = self.poll()
+        self.assertTrue(why and why.startswith(hook.MEMORY_CAPPED) and "swap 20.5 of 23.5" in why, why)
+        self.swap[0] = (10 * gib, 24 * gib)
+        self.assertIsNotNone(self.poll(), "held: 42% is still over the resume mark")
+        self.jobs.append(self.job("queued", ago=600 + 5))
+        self.assertIsNone(self.poll(), "a job waited maxWaitMin: it runs here, slower")
+        self.jobs.pop()
+        self.jobs.append(self.job("queued", ago=1, workflow="nightly-next"))
+        self.assertIsNone(self.poll(), "an urgent job listens at once")
+        self.jobs.pop()
+        self.swap[0] = (8 * gib, 24 * gib)
+        self.assertIsNone(self.poll(), "below the resume mark it listens again")
+        self.swap[0] = busy
+        self.assertIsNotNone(self.poll())
+        for scope in (hook.RunnerScope(gateway=True), hook.RunnerScope(nightly=True), hook.RunnerScope(fresh=True),
+                      hook.RunnerScope(dedicated=True)):
+            with mock.patch.object(hook, "runner_scope", return_value=scope):
+                self.assertIsNone(self.gate.memory_capped(), f"exempt like the memory cap: {scope}")
+        with mock.patch.dict(os.environ, {hook.SWAP_HOLD_ENV: "off"}):
+            self.assertIsNone(self.poll(), "the swap hold's own off switch")
 
     def test_holds_while_another_host_keeps_up_and_never_strands(self) -> None:
         self.jobs = [self.job("in_progress", "cmux20-glaeda-1")]
@@ -11363,6 +11779,28 @@ class GateTest(unittest.TestCase):
         self.assertTrue(notes and "pid 70504" in notes[0] and "free of runner jobs" in notes[0], notes)
         # Any other waiter on the mini keeps the wall-clock bound.
         self.assertEqual(self.waited(t0, 0, hold + 1, pids=(44,)), [])
+
+    def test_an_onboard_waiter_is_never_waived(self) -> None:
+        # 2026-11-29: three glaeda-mini-fleet repair --wait runs timed out (90, 90, 75 min) because the 10 min waiver
+        # let runners take new jobs every cycle. A `<pid>-onboard` waiter is held for as long as it lives; any other
+        # build waiter (pid 44) is still waived on the same readings.
+        waiters = Path(str(self.lock) + ".waiters")
+        waiters.mkdir()
+        (waiters / "55-onboard").touch()
+        (waiters / "56-onboard-extra").touch()
+        (waiters / "57-onboard").symlink_to(waiters / "55-onboard")
+        with mock.patch.object(hook, "pid_alive", return_value=True):
+            onboards = hook.onboard_lock_waiters(os.fspath(self.lock))
+        self.assertEqual(onboards, {55})
+        with mock.patch.object(hook, "pid_alive", return_value=False):
+            self.assertEqual(hook.onboard_lock_waiters(os.fspath(self.lock)), set())
+        t0, notes = 9_000_000.0, []
+        for t in range(0, 4 * 3600, 30):
+            owed = hook.bounded_waiters(self.state, [44, 55], now=t0 + t, log=notes.append,
+                                        identity=lambda pid: f"s{pid}", onboards=onboards)
+            self.assertIn(55, owed, f"the onboard waiter was waived at {t / 60:.1f} min")
+        self.assertNotIn(44, owed)  # a stuck build waiter is still waived at some point in the cycle
+        self.assertTrue(all("pid 55" not in n for n in notes), notes)
 
     def test_a_drain_behind_jobs_that_never_end_is_bounded_on_the_wall_clock(self) -> None:
         t0 = 8_000_000.0
@@ -11921,6 +12359,30 @@ class GateTest(unittest.TestCase):
                 gate.job_done_at -= hook.GATE_FIRST_POLL_S
                 gate.step()
                 self.assertEqual(stops[:1], ["held"], "once that poll has had time to deliver, the hold stops it")
+
+    def test_an_ineligible_node_stops_the_listener_without_the_post_job_poll(self) -> None:
+        # INELIGIBLE_STOPS_NOW: cmux31, 2026-11-28: the gate held for a missing pinned rustc at 01:21:28Z but kept
+        # the listener through its post-job poll ("keeping the listener through its first poll after its job (60 s):
+        # ineligible: ..."), and the 01:38:58Z poll took notify-banner-click, which job-started refused.
+        why = "ineligible: node not eligible (rust toolchain 1.100.0-aarch64-apple-darwin is not installed)"
+        self.post_job_diag("Online")
+        gate, stops = self.gate([why] * 8, busy=[True, True])
+        gate.worker_pids = lambda: ()
+        gate.listening_since = time.monotonic() - 3600.0
+        gate.step()
+        gate.step()  # the job runs
+        for _ in range(3):
+            gate.step()  # the job has ended; the hold is confirmed
+        self.assertEqual(stops[:1], ["held"], "an ineligible node's next job would be refused: no poll is kept")
+        gate, stops = self.gate([why] * 4)
+        with mock.patch.object(hook.subprocess, "Popen", return_value=gate.child):
+            gate.start()
+        for _ in range(3):
+            gate.step()
+        self.assertEqual(stops, ["held"], "nor a new listener's first poll")
+        self.assertTrue(hook.eligibility_hold(why))
+        self.assertFalse(hook.eligibility_hold("all 5 capacity units on this mini are taken"))
+        self.assertFalse(hook.eligibility_hold(None))
 
     def test_a_job_end_marker_seen_after_the_worker_exited_keeps_the_listeners_poll(self) -> None:
         # hq#12960: job-completed installs a staged hook, so the gate re-executes 2 to 8 s before its job's Worker
@@ -12754,6 +13216,38 @@ class GateTest(unittest.TestCase):
             with self.subTest(repo=repo, workflow=workflow, job=job):
                 self.assertIsNone(hook.fast_tier_capacity_wait(repo, home, workflow, job))
 
+    def test_an_isolated_job_waits_a_bounded_time_for_capacity(self) -> None:
+        """ISOLATED_WAIT: generated-files (isolated) needs all 7 units of a 7-unit mini; on cmux13s job 137308886591
+        waited in job-started from 18:39Z to its cancel near 19:48Z ("N of 7 units free") while smaller jobs ran
+        beside it. An ordinary home-repo isolated job whose need fills the mini now waits ISOLATED_CAPACITY_WAIT_S at
+        most and is refused, so the owned-pool rescue places it again; GLAEDA_RUNNER_ISOLATED_WAIT_S sets the bound,
+        "off" or 0 lifts it."""
+        home, bound = hook.DEFAULT_HOME_REPO, hook.ISOLATED_CAPACITY_WAIT_S
+        self.assertEqual(hook.isolated_capacity_wait("manaflow-ai/cmux", home, "isolated", "", env=""), bound)
+        self.assertEqual(hook.isolated_capacity_wait("Manaflow-AI/cmux", home, "isolated", "", env=""), bound)
+        self.assertEqual(hook.job_class("generated-files", "manaflow-ai/cmux", home, "cmux-next.yml")[0], "isolated")
+        for repo, klass, tier in (("someone/else", "isolated", ""), (None, "isolated", ""),
+                                  ("manaflow-ai/cmux", "compile", ""), ("manaflow-ai/cmux", "light", ""),
+                                  ("manaflow-ai/cmux", "isolated", hook.TIER_NIGHTLY),
+                                  ("manaflow-ai/cmux", "isolated", hook.TIER_STACK),
+                                  ("manaflow-ai/cmux", "isolated", hook.TIER_DEV)):
+            with self.subTest(repo=repo, klass=klass, tier=tier):
+                self.assertIsNone(hook.isolated_capacity_wait(repo, home, klass, tier, env=""))
+        for env, want in (("300", 300.0), (" 120 ", 120.0), ("off", None), ("OFF", None), ("0", None),
+                          ("-5", None), ("inf", None), ("ten", bound)):
+            with self.subTest(env=env):
+                self.assertEqual(hook.isolated_capacity_wait("manaflow-ai/cmux", home, "isolated", "", env=env), want)
+        with mock.patch.dict(os.environ, {hook.ISOLATED_WAIT_ENV: "off"}):
+            self.assertIsNone(hook.isolated_capacity_wait("manaflow-ai/cmux", home, "isolated", ""))
+        with mock.patch.dict(os.environ, {hook.ISOLATED_WAIT_ENV: ""}):
+            self.assertEqual(hook.isolated_capacity_wait("manaflow-ai/cmux", home, "isolated", ""), bound)
+        # only a need that fills the mini is bounded: its units with the reserve it leaves, as taken_out reports it
+        self.assertTrue(hook.isolated_need_fills(7, 7))
+        self.assertTrue(hook.isolated_need_fills(8, 7))
+        for need, total in ((6, 7), (None, 7), (True, 1), ("7", 7), (0, 0)):
+            with self.subTest(need=need, total=total):
+                self.assertFalse(hook.isolated_need_fills(need, total))
+
     def test_other_capacity_waits_remain_unbounded(self) -> None:
         event = {"repository": CMUX, "ref": "refs/heads/feat-cmux-next"}
         for job, workflow, event_name in (("cmux-scheme-compile", "cmux-next.yml", "pull_request"),
@@ -12863,6 +13357,60 @@ class GateTest(unittest.TestCase):
             self.assertIsNone(gate.claimed(), "a look after the refusal finds it eligible: listening again")
         self.assertIsNone(hook.eligibility_refused(self.state), "and the note is gone")
 
+    def test_a_class_receipt_change_looks_at_once_and_holds_on_its_first_refusal(self) -> None:
+        # RECEIPT_CHANGE_LOOKS: cmux31's m5pro-24 receipt pinning rustc 1.100.0 landed 2026-11-27 23:38Z and the
+        # gate's first hold came 01:21:28Z. A receipt change now starts a look at once, and its refusal holds.
+        script = self.runner / hook.RUNNER_HOOK_SCRIPT
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("exec /usr/bin/python3 /hook job-started --allowed-owner manaflow-ai --require-eligible "
+                          "--fleet-class m5pro-24 --toolchain-xcode /Applications/Xcode_26.6.app --instance 1\n")
+        config = self.tmp / "xdg" / "glaeda" / "cmux-fleet"
+        (config / "class-acceptance").mkdir(parents=True)
+        receipt = config / "class-acceptance" / "m5pro-24.json"
+        receipt.write_text("{}")
+        env = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": os.fspath(self.tmp / "xdg")})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(hook.NODE_VIEW_ENV, None)
+        gate = hook.Gate(self.runner, os.fspath(self.lock), os.fspath(self.tmp / "none.json"), self.state)
+        for name in ("saturated", "hot"):
+            patch = mock.patch.object(gate, name, return_value=None)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(hook, "toolchain_missing", return_value=None)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        def settle() -> None:
+            if gate.eligible_look is not None:
+                gate.eligible_look.join(120)
+
+        with mock.patch.object(hook, "eligibility_refusal", return_value=None):
+            gate.claimed()
+            settle()
+            self.assertIsNone(gate.claimed(), "eligible under the old receipt")
+        why = "node not eligible (rust toolchain 1.100.0-aarch64-apple-darwin is not installed)"
+        os.utime(receipt, ns=(receipt.stat().st_atime_ns, receipt.stat().st_mtime_ns + 10**9))
+        with mock.patch.object(hook, "eligibility_refusal", return_value=why) as look:
+            gate.claimed()
+            settle()
+            self.assertEqual(look.call_count, 1, "the change starts a look at once, not GATE_ELIGIBLE_EVERY_S later")
+            self.assertEqual(gate.claimed(), f"ineligible: {why}", "its first refusal holds: no recheck")
+        gate.eligible_at -= hook.GATE_ELIGIBLE_EVERY_S
+        with mock.patch.object(hook, "eligibility_refusal", return_value=None):
+            gate.claimed()
+            settle()
+            self.assertIsNone(gate.claimed(), "installed: listening again")
+        os.utime(receipt, ns=(receipt.stat().st_atime_ns, receipt.stat().st_mtime_ns + 10**9))
+        busy = "node not eligible (the toolchain probes timed out after 20 s; no answer)"
+        with mock.patch.object(hook, "eligibility_refusal", return_value=busy):
+            gate.claimed()
+            settle()
+            # a timed-out probe after a change is no evidence: no hold, the recheck decides (with no listener up,
+            # FIRST_LOOK_FIRST waits for that recheck before starting one)
+            self.assertIsNone(gate.eligible_why, "a timed-out probe after a change is no evidence: the recheck decides")
+            self.assertEqual(gate.claimed(), f"ineligible: {busy} (rechecking before the listener starts)")
+
     def test_a_require_eligible_runner_holds_while_its_node_would_be_refused(self) -> None:
         script = self.runner / hook.RUNNER_HOOK_SCRIPT
         script.parent.mkdir(parents=True, exist_ok=True)
@@ -12881,9 +13429,11 @@ class GateTest(unittest.TestCase):
                 gate.eligible_look.join(120)
 
         with mock.patch.object(hook, "eligibility_refusal", return_value=why) as look:
-            self.assertIsNone(gate.claimed(), "the first poll starts the look")
+            # FIRST_LOOK_FIRST: no listener is up, so the gate holds while the first look and its recheck run
+            self.assertTrue((gate.claimed() or "").startswith("ineligible: "), "the first poll starts the look")
             settle()
-            self.assertIsNone(gate.claimed(), "a first refusal holds only once a recheck agrees")
+            self.assertEqual(gate.claimed(), f"ineligible: {why} (rechecking before the listener starts)",
+                             "a first refusal is held, as not yet confirmed, only while no listener runs")
             settle()
             self.assertEqual(look.call_count, 1, "the recheck waits GATE_ELIGIBLE_RECHECK_S")
             gate.eligible_at -= hook.GATE_ELIGIBLE_RECHECK_S
@@ -13030,6 +13580,7 @@ class GateTest(unittest.TestCase):
         with mock.patch.object(hook, "eligibility_refusal", side_effect=slow_look):
             self.assertIn(hook.TOOLCHAIN_MISSING, gate.claimed() or "")
             gate.eligible_at -= hook.GATE_ELIGIBLE_EVERY_S
+            gate.eligible_looked = True  # a look answered before rustup went missing, so FIRST_LOOK_FIRST has no wait
             make_executable(bin_dir / "rustup", "#!/bin/sh\nexit 0\n")
             self.assertIsNone(gate.claimed(), "listening again on the first poll after it is back")
             self.assertTrue(gate.eligible_look.is_alive())
@@ -13335,6 +13886,7 @@ class GateTest(unittest.TestCase):
                 why = self.short(small_gate)
                 self.assertIn("RUNNER_JOBS_DISK", why or "", "10 GiB + 5.3 GiB for its own job is not free at 12")
                 free["gib"] = 7.5
+                self.enterContext(mock.patch.object(hook, "disk_run_log", return_value=self.tmp / "no-runs.jsonl"))
                 # under its own 8 GiB peak and the hard floor no small job fits: a full disk, held (DISK_FULL_NO_LISTEN)
                 self.assertEqual(small_gate.low_disk(),
                                  "disk full: under 8 GiB, where no job of this runner fits; reclaiming "
@@ -13864,6 +14416,22 @@ class GateTest(unittest.TestCase):
             gate.step()  # the job ended
         self.assertEqual(stops, [reserved])
 
+    def test_a_full_disk_names_what_holds_it(self) -> None:
+        """DISK_FULL_HOLDERS: the hold's reason names the biggest families the newest pressure pass that ran could not
+        reclaim; a skipped pass or another mode's line never stands in, and no line adds nothing."""
+        log = self.tmp / "disk-runs.jsonl"
+        self.assertEqual(hook.disk_holders(log), "", "no run log: nothing to name")
+        rows = [{"mode": "pressure", "blocked": {"old": 9.0}},
+                {"mode": "pressure", "blocked": {"hot-verify-cache": 2.8, "ios-sim-runtimes": 15.5, "nightly": 0.0,
+                                                 "ui-preview": 9.4, "seeds": 1.0}},
+                {"mode": "pressure", "skipped": "lock held", "blocked": {}},
+                {"mode": "report", "blocked": {"other": 50.0}}]
+        log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
+        self.assertEqual(hook.disk_holders(log),
+                         "; held by: ios-sim-runtimes 15.5 GiB, ui-preview 9.4 GiB, hot-verify-cache 2.8 GiB")
+        log.write_text(json.dumps({"mode": "pressure", "blocked": {}}) + "\n")
+        self.assertEqual(hook.disk_holders(log), "", "a pass that found nothing held names nothing")
+
     def test_a_full_disk_seen_during_a_job_stops_the_listener_as_the_job_ends(self) -> None:
         """DISK_FULL_NO_LISTEN at a job's end (review of glaeda#2188): a disk floor never watches or freezes a Worker,
         but a full disk is no floor. Seen during a job, it stops the listener as that job ends, as a reservation does,
@@ -14042,6 +14610,101 @@ class GateTest(unittest.TestCase):
         marker.write_text(json.dumps({"reason": reason, "until": until if until is not None else time.time() + 600}))
         return marker
 
+    def test_a_measurement_drain_past_its_bound_holds_nothing(self) -> None:
+        """MEASURE_DRAIN_BOUND: cmux-ci rewrote its lend-drain marker with a fresh `until` for hours (2026-11-28, 7 minis'
+        runners off, 33 of 113 gateway runners online). A marker whose `since` is past MEASURE_DRAIN_MAX_S holds nothing;
+        one with no `since` (an older worker) and another writer's marker keep the expiry alone."""
+        gate = hook.Gate(self.runner, os.fspath(self.lock), "", self.state)
+        marker = self.runner / hook.RUNNER_DRAIN_FILE
+        now = time.time()
+
+        def write(**doc: object) -> None:
+            marker.write_text(json.dumps({"reason": "a measurement waits for this mini", "until": now + 600, **doc}))
+
+        write(by=hook.CMUX_CI_DRAIN_BY, since=now - 60)
+        self.assertEqual(gate.draining(), "draining for a measurement waits for this mini")
+        write(by=hook.CMUX_CI_DRAIN_BY, since=now - hook.MEASURE_DRAIN_MAX_S - 60)
+        self.assertIsNone(gate.draining(), "past the bound: the runner listens again")
+        write(by=hook.CMUX_CI_DRAIN_BY)
+        self.assertIsNotNone(gate.draining(), "no since: the expiry alone")
+        write(by="glaeda-cmux-runner --apply", since=now - hook.MEASURE_DRAIN_MAX_S - 60)
+        self.assertIsNotNone(gate.draining(), "another writer's drain is not bounded here")
+        for bad in ("x", float("inf"), now + 3600, -5):
+            write(by=hook.CMUX_CI_DRAIN_BY, since=bad) if bad != float("inf") else \
+                marker.write_text('{"reason": "r", "until": %f, "by": "%s", "since": Infinity}' % (now + 600, hook.CMUX_CI_DRAIN_BY))
+            self.assertIsNotNone(gate.draining(), f"a since of {bad!r} is no evidence of age")
+        with mock.patch.object(hook, "MEASURE_DRAIN_MAX_S", 0):
+            write(by=hook.CMUX_CI_DRAIN_BY, since=now - 10 * 3600)
+            self.assertIsNotNone(gate.draining(), "0 turns the bound off")
+
+    def test_a_gateway_runner_ignores_the_measurement_drain_and_fleet_builds(self) -> None:
+        """GATEWAY_NO_MEASURE_DRAIN: a gateway runner's client takes no host.lock (GATEWAY_NO_HOST_LOCK), so a
+        measurement's drain, a fleet build's host.lock and its waiters held it off for nothing (2026-11-28)."""
+        script = self.runner / hook.RUNNER_HOOK_SCRIPT
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("exec /usr/bin/python3 /hook job-started --allowed-owner manaflow-ai --gateway-runner\n")
+        gate = hook.Gate(self.runner, os.fspath(self.lock), "", self.state)
+        marker = self.runner / hook.RUNNER_DRAIN_FILE
+        marker.write_text(json.dumps({"reason": "a measurement waits", "until": time.time() + 600,
+                                      "by": hook.CMUX_CI_DRAIN_BY, "since": time.time()}))
+        self.assertIsNone(gate.draining(), "a gateway runner takes no lend drain")
+        self.drain()
+        self.assertEqual(gate.draining(), "draining for a relabel to a,b", "a hand or apply drain still holds it")
+        marker.unlink()
+        with mock.patch.object(hook, "host_held", return_value=hook.FLEET_BUILD_HOLDS_HOST):
+            self.assertIsNone(gate.host_claim(), "a fleet build's host.lock holds no gateway runner")
+        self.assertFalse(gate.yields_to_waiters())
+        script.write_text("exec /usr/bin/python3 /hook job-started --allowed-owner manaflow-ai\n")
+        with mock.patch.object(hook, "host_held", return_value=hook.FLEET_BUILD_HOLDS_HOST):
+            self.assertEqual(gate.host_claim(), hook.FLEET_BUILD_HOLDS_HOST, "a PR runner still yields")
+
+    def test_a_gate_with_no_listener_waits_for_its_first_eligibility_look(self) -> None:
+        """FIRST_LOOK_FIRST: cmux14's restarted gates started their listeners before the first look answered, and the
+        jobs taken meanwhile were refused in "Set up job". With no listener up the gate holds until the first look
+        answers (at most GATE_FIRST_LOOK_MAX_S). ELIGIBLE_LOOK_BOUND: a look that hangs past GATE_ELIGIBLE_LOOK_MAX_S
+        is replaced, so a held refusal is looked at again instead of holding for good."""
+        script = self.runner / hook.RUNNER_HOOK_SCRIPT
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("exec /usr/bin/python3 /hook job-started --allowed-owner manaflow-ai --require-eligible "
+                          "--fleet-class m6-16 --toolchain-xcode /Applications/Xcode_26.6.app --instance 1\n")
+        release = threading.Event()
+
+        def slow(*_: object) -> None:
+            release.wait(30)
+            return None
+
+        gate = hook.Gate(self.runner, os.fspath(self.lock), "", self.state)
+        with mock.patch.object(hook, "eligibility_refusal", side_effect=slow):
+            self.assertEqual(gate.ineligible(), "ineligible: waiting for the first eligibility look before the listener starts")
+            self.assertEqual(gate.ineligible(), "ineligible: waiting for the first eligibility look before the listener starts")
+            release.set()
+            gate.eligible_look.join(30)
+            self.assertIsNone(gate.ineligible(), "an eligible first look lets the listener start")
+        late = hook.Gate(self.runner, os.fspath(self.lock), "", self.state)
+        release.clear()
+        with mock.patch.object(hook, "eligibility_refusal", side_effect=slow):
+            late.ineligible()
+            late.eligible_first_at -= hook.GATE_FIRST_LOOK_MAX_S
+            self.assertIsNone(late.ineligible(), "a first look past its bound holds no longer")
+        release.set()
+        late.eligible_look.join(30)
+        hung = hook.Gate(self.runner, os.fspath(self.lock), "", self.state)
+        hung.eligible_why = "node not eligible (held)"
+        stuck = threading.Event()
+        with mock.patch.object(hook, "eligibility_refusal", side_effect=lambda *_: stuck.wait(30) and None):
+            hung.ineligible()
+            first = hung.eligible_look
+            self.assertTrue(first.is_alive())
+            hung.eligible_at -= hook.GATE_ELIGIBLE_EVERY_S  # the look has hung past both bounds
+        with mock.patch.object(hook, "eligibility_refusal", return_value=None):
+            hung.ineligible()
+            self.assertIsNot(hung.eligible_look, first, "a hung look is replaced")
+            hung.eligible_look.join(30)
+            self.assertIsNone(hung.ineligible(), "the new look's answer lifts the held refusal")
+        stuck.set()
+        first.join(30)
+        self.assertIsNone(hung.eligible_why, "the replaced look's late answer is dropped")
+
     def test_a_drain_marked_during_a_job_stops_the_listener_as_the_job_ends(self) -> None:
         """glaeda#1825: ultra2-glaeda-7 took its next job seconds after each one ended, so an apply's retries never
         saw it idle. A drain the apply marks during a job stops the listener at that job's end; the job runs on."""
@@ -14054,6 +14717,42 @@ class GateTest(unittest.TestCase):
             self.assertEqual((stops, gate.watching), ([], (4343,)), "never stopped under its job; its Worker is watched")
             gate.step()  # the job ended
         self.assertEqual(stops, ["draining for a relabel to a,b"])
+
+    def test_a_host_lock_taken_during_a_job_stops_the_listener_as_the_job_ends(self) -> None:
+        """JOB_END_HOST_HELD, a replay of cmux-austin-mini-0's glaeda-runner-8.log, 2026-11-29:
+            01:55:30Z Running job: dogfood                     (the host was free)
+            -- a measurement takes host.lock exclusively, no yield marker --
+            02:05:41Z gate: the job's end froze the listener (pid 99933) before its Worker exited: looking now
+            02:05:42Z Running job: screen-share-linux-chevron-nightly   (thawed: taken 1 s after the freeze)
+            02:15:46Z refused: capacity: a fleet build holds the host lock   (run 46208895421, 600 s later)
+        The look at the job's end read drains, waiters and reservations but not the lock, so it thawed the listener
+        into a job job-started could only refuse. It stops the frozen listener now."""
+        def replay(worker: int) -> list:
+            gate, stops = self.gate([None] * 3, busy=[True, True])
+            gate.reservation = os.fspath(self.tmp / "reservation.json")  # none made
+            gate.worker_pids = lambda: [worker]
+            with mock.patch.object(hook, "host_waiters", return_value=set()):
+                gate.step()  # dogfood runs on a free host
+                self.assertIsNone(gate.still_held())
+                fd = hook.lock_file(self.lock, fcntl.LOCK_EX)  # the measurement takes the host
+                try:
+                    gate.job_end_marker().parent.mkdir(parents=True, exist_ok=True)
+                    gate.job_end_marker().touch()  # job-completed (02:05:41Z)
+                    gate.step()
+                    self.assertTrue(gate.job_ending, "the gate watches the Worker until it exits")
+                    self.assertEqual((stops, gate.watching), ([], (worker,)), "never stopped under its job")
+                    gate.step()  # the Worker exited, the listener frozen: the look
+                finally:
+                    os.close(fd)
+            self.assertFalse(gate.job_end_marker().exists(), "the look consumes the marker")
+            return stops
+
+        self.assertEqual(replay(4343), [hook.FLEET_BUILD_HOLDS_HOST], "stopped frozen, never thawed into the next job")
+
+        # A dedicated runner never yields to the pool's lock (claimed), at a job's end either.
+        write_hook(self.runner, "exec python3 /hook job-started --allowed-repo manaflow-ai/cmux --dedicated-admit /x/a.sh\n")
+        gate = hook.Gate(self.runner, os.fspath(self.lock), os.fspath(self.tmp / "reservation.json"), self.state)
+        self.assertIsNone(gate.still_held())
 
     def test_a_signing_claim_seen_during_a_job_stops_a_yielding_listener_as_the_job_ends(self) -> None:
         """cmux15, 2026-11-12: a nightly-only runner finished a job while a signing job waited for the mini to drain,
@@ -14838,6 +15537,7 @@ class GateTest(unittest.TestCase):
                 mock.patch.object(gate, "evict_in_background") as cleanup, \
                 mock.patch.dict(os.environ, {hook.DISK_JOB_PEAK_ENV: "20", hook.RUNNER_JOB_DISK_ENV: os.fspath(disk)}):
             self.assertEqual(hook.full_disk_gib(), 15.3)
+            self.enterContext(mock.patch.object(hook, "disk_run_log", return_value=self.tmp / "no-runs.jsonl"))
             full = "disk full: under 15.3 GiB, where no job of this runner fits; reclaiming (DISK_FULL_NO_LISTEN)"
             self.assertEqual(gate.low_disk(), full, "above the hard floor, under the fleet's pause line: held")
             self.assertEqual(cleanup.call_args.args[1], 30.0, "reclaim aims at the runner's floor")
@@ -15720,6 +16420,103 @@ class GateTest(unittest.TestCase):
             gate.lock_held_since, gate.lock_held_seen = 3000.0, 3005.0
             clock[0] = 3600.0
             self.assertIsNone(gate.claimed(), "the next short hold starts its own clock")
+
+    def test_a_dedicated_listener_stays_up_through_a_short_exclusive_host_lock_hold(self) -> None:
+        """SETTLE_DEDICATED, replaying cmux15's trusted-main gate log of 2026-11-28 03:49-03:55Z: three "stopping the
+        idle listener: a fleet build holds the host lock" for holds of seconds, each 60 s offline, and the census read
+        glaeda-trusted-std-xcode-26.6 at 0 online. A dedicated runner (its job takes no host lock) settles as the
+        signer does: it stands down only for a hold that lasts SIGNER_LOCK_SETTLE_S."""
+        script = self.runner / hook.RUNNER_HOOK_SCRIPT
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("#!/bin/bash\nexec /usr/bin/python3 /hook job-started --allowed-repo manaflow-ai/cmux "
+                          "--capacity-units 30 --instance 0 --dedicated-admit /tmp/x \n")
+        self.assertTrue(hook.runner_scope(self.runner).dedicated)
+        capacity = self.units(0)
+        held = "a fleet build holds the host lock"
+        fd = self.hold(fcntl.LOCK_EX)
+        gate = self.full_gate(capacity)
+        clock = [1000.0]
+        with mock.patch.object(hook.time, "monotonic", side_effect=lambda: clock[0]):
+            for step in (0.0, 5.0, 10.0, 15.0, hook.SIGNER_LOCK_SETTLE_S - 1):  # polled every few s
+                clock[0] = 1000.0 + step
+                self.assertIsNone(gate.host_claim(), f"{step} s into a short hold")
+            clock[0] = 1000.0 + hook.SIGNER_LOCK_SETTLE_S
+            self.assertEqual(gate.host_claim(), held, "a hold that lasts does stop it")
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def test_the_signing_listener_stays_up_through_a_catch_up_slot_that_yields_to_signing(self) -> None:
+        """SIGNING_PREEMPTS_THE_SLOT, replaying cmux15's gate log of 2026-11-29: "02:57:40Z stopping the idle
+        listener: a fleet build holds the host lock", again 03:06:48Z, then "03:17:22Z the host is free", while the
+        catch-up fill's slot (hq#16890) held host.lock with no .yield for its SLOT_MAX_HOLD and NOW read
+        "glaeda-trusted-next-signing 1 of 2". A slot that writes .yield-signing leaves the signer listening past
+        SIGNER_LOCK_SETTLE_S (its job preempts the slot); an ordinary runner still stops, and with no marker, or a
+        stale one, the signer stands down as before."""
+        script = self.runner / hook.RUNNER_HOOK_SCRIPT
+        script.parent.mkdir(parents=True, exist_ok=True)
+        base = "#!/bin/bash\nexec /usr/bin/python3 /hook job-started --allowed-repo manaflow-ai/cmux --capacity-units 30"
+        capacity = self.units(0)
+        held = "a fleet build holds the host lock"
+        self.addCleanup(hook._gate_yield_verdict.clear)
+        self.hold(fcntl.LOCK_EX)  # this process is the slot: it holds the lock and names itself in the marker
+        marker = self.tmp / ("host.lock" + hook.SIGNING_YIELD_SUFFIX)
+        marker.write_text(f"{os.getpid()}\n")
+        script.write_text(base + " --instance 0\n")
+        self.assertEqual(self.full_gate(capacity).host_claim(), held, "an ordinary runner stops at once")
+        self.assertEqual(self.held(), held, ".yield-signing is not .yield: seed jobs still wait")
+        script.write_text(base + " --instance 0 --trusted-next-signing\n")
+        gate = self.full_gate(capacity)
+        clock = [1000.0]
+        with mock.patch.object(hook.time, "monotonic", side_effect=lambda: clock[0]):
+            for step in (0.0, hook.SIGNER_LOCK_SETTLE_S, 600.0, 1200.0):  # the whole 20-min slot
+                clock[0] = 1000.0 + step
+                self.assertIsNone(gate.host_claim(), f"{step} s into the slot")
+            marker.write_text("999999\n")  # a stale marker: no such process
+            hook._gate_yield_verdict.clear()
+            for step in (0.0, 5.0, 10.0, 15.0, hook.SIGNER_LOCK_SETTLE_S - 1):  # polled every few s
+                clock[0] = 3000.0 + step
+                self.assertIsNone(gate.host_claim(), "the settle clock starts again")
+            clock[0] = 3000.0 + hook.SIGNER_LOCK_SETTLE_S
+            self.assertEqual(gate.host_claim(), held, "before: the slot keeps the signer off")
+
+    def test_the_signing_gate_does_not_yield_to_a_slot_that_yields_to_signing(self) -> None:
+        """The slot registers in host.lock.waiters; the signing gate leaves it out of blocking_waiters, as its job
+        preempts it. Every other gate still yields to it."""
+        script = self.runner / hook.RUNNER_HOOK_SCRIPT
+        script.parent.mkdir(parents=True, exist_ok=True)
+        base = "#!/bin/bash\nexec /usr/bin/python3 /hook job-started --allowed-repo manaflow-ai/cmux --capacity-units 30"
+        capacity = self.units(0)
+        with mock.patch.object(hook, "host_waiters", return_value={4242}), \
+                mock.patch.object(hook, "yielding_family",
+                                  side_effect=lambda lock, suffix=hook.YIELD_SUFFIX:
+                                  {4242} if suffix == hook.SIGNING_YIELD_SUFFIX else set()):
+            script.write_text(base + " --instance 0\n")
+            self.assertEqual(self.full_gate(capacity).blocking_waiters(), {4242})
+            script.write_text(base + " --instance 0 --trusted-next-signing\n")
+            self.assertEqual(self.full_gate(capacity).blocking_waiters(), set())
+
+    def test_only_a_signing_job_preempts_a_slot_that_yields_to_signing(self) -> None:
+        """SIGNING_PREEMPTS_THE_SLOT: preempt_yielding SIGTERMs a holder named in .yield-signing only for a signing
+        job; any other job leaves it alone, as before."""
+        holder = subprocess.Popen([sys.executable, "-c",
+                                   "import fcntl,os,signal,sys,time\n"
+                                   f"fd=os.open({os.fspath(self.lock)!r},os.O_RDWR)\n"
+                                   "fcntl.flock(fd,fcntl.LOCK_EX)\n"
+                                   "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+                                   "print('held',flush=True)\ntime.sleep(60)\n"],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.addCleanup(hook._gate_yield_verdict.clear)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        Path(os.fspath(self.lock) + hook.SIGNING_YIELD_SUFFIX).write_text(f"{holder.pid}\n")
+        self.assertIsNone(hook.preempt_yielding(os.fspath(self.lock), "cli-product-tests", set()))
+        self.assertIsNone(holder.poll())
+        self.assertEqual(hook.preempt_yielding(os.fspath(self.lock), "sign", set(), signing=True),
+                         f"preempted the yielding fleet build (pid {holder.pid})")
+        self.assertEqual(holder.wait(timeout=10), 0)
+        note = json.loads(Path(os.fspath(self.lock) + hook.PREEMPTED_SUFFIX).read_text())
+        self.assertEqual((note["by"], note["pid"]), ("sign", holder.pid))
 
     def test_runner_scope_reads_the_sim_runner_flag(self) -> None:
         scope = hook.runner_scope(self.sim_gate(self.units(0)).runner_dir)
@@ -16758,6 +17555,69 @@ class GateTest(unittest.TestCase):
         self.diag(MID_ACQUIRE_DIAG + ACQUIRE_FAILED)
         self.assertEqual(hook.listener_request_at(self.runner), (None, None))
 
+    # ACK_BEFORE_DONE, cmux27 glaeda-1 2026-11-28 22:05:56Z (cmux job 141133057128 "not acquired"): GitHub handed
+    # the next request as the last job completed, so its acknowledge precedes the last job's "Worker finished" line
+    ACK_BEFORE_DONE_DIAG = (
+        "[2026-11-28 22:01:10Z INFO JobDispatcher] Job request 0 for plan p job "
+        "b2476520-1111-5222-8333-944455556666 received.\n"
+        "[2026-11-28 22:05:56Z INFO BrokerMessageListener] Acknowledging runner request "
+        "'3e3531b2-814a-585d-848d-eddb59ef8e44'.\n"
+        "[2026-11-28 22:05:56Z INFO ProcessInvokerWrapper] Finished process 4011 with exit code 100\n"
+        "[2026-11-28 22:05:56Z INFO JobDispatcher] Worker finished for job b2476520-1111-5222-8333-944455556666. "
+        "Code: 100\n"
+        "[2026-11-28 22:05:56Z INFO JobDispatcher] finish job request for job b2476520-1111-5222-8333-944455556666 "
+        "with result: Succeeded\n")
+
+    def test_a_request_acknowledged_before_the_last_jobs_end_is_still_taken(self) -> None:
+        self.diag(self.ACK_BEFORE_DONE_DIAG)
+        self.assertEqual(hook.listener_request(self.runner), "3e3531b2-814a-585d-848d-eddb59ef8e44",
+                         "the last job's end does not close the next request")
+        self.assertFalse(hook.listener_job_ended(self.runner, "3e3531b2-814a-585d-848d-eddb59ef8e44"))
+        self.assertTrue(hook.listener_job_ended(self.runner, "b2476520-1111-5222-8333-944455556666"))
+        self.diag(self.ACK_BEFORE_DONE_DIAG + "[x INFO JobDispatcher] Worker finished for job "
+                  "3e3531b2-814a-585d-848d-eddb59ef8e44. Code: 0\n")
+        self.assertIsNone(hook.listener_request(self.runner), "a done line naming the request still closes it")
+
+    def test_a_job_end_stop_keeps_a_listener_handed_the_next_job(self) -> None:
+        self.diag(self.ACK_BEFORE_DONE_DIAG)
+        gate = self.started_gate()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(gate.stop("only 6 of 15 capacity units on this mini are free",
+                                       "b2476520-1111-5222-8333-944455556666"))
+        self.assert_listening()
+        self.assertIsNone(gate.stop_deadline)
+
+    def test_a_job_end_stop_waits_for_the_jobs_end_line_then_stops(self) -> None:
+        old = "b2476520-1111-5222-8333-944455556666"
+        self.diag(f"[2026-11-28 22:01:10Z INFO JobDispatcher] Job request 0 for plan p job {old} received.\n")
+        gate = self.started_gate()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(gate.stop("full", old), "JOB_END_SETTLE: its end is not in the trace yet")
+            self.assert_listening()
+            gate.settle_since = time.monotonic() - hook.GATE_JOB_END_SETTLE_S - 1
+            self.assertTrue(gate.stop("full", old), "past the bound it is stopped as before")
+        self.assertIsNotNone(gate.child.wait(timeout=10))
+        gate = self.started_gate()
+        self.diag(f"[x INFO JobDispatcher] Job request 0 for plan p job {old} received.\n"
+                  f"[x INFO JobDispatcher] Worker finished for job {old}. Code: 0\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(gate.stop("full", old), "an ended job with nothing acknowledged after it stops at once")
+        self.assertIsNotNone(gate.child.wait(timeout=10))
+
+    def test_a_stop_that_loses_an_acknowledge_is_named_once(self) -> None:
+        log = self.diag("")
+        gate = self.started_gate()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(gate.stop("full"))
+            self.assertIsNotNone(gate.child.wait(timeout=10))
+            log.write_text("[x INFO BrokerMessageListener] Acknowledging runner request 'f90e347f-aaaa'.\n"
+                           "[x WARN BrokerMessageListener] Best-effort acknowledge failed for request 'f90e347f-aaaa'\n")
+            for _ in range(3):
+                gate.step()
+        self.assertEqual(out.getvalue().count("LOST_ACK: the stop"), 1, out.getvalue())
+        self.assertIn("cancelled job request f90e347f-aaaa", out.getvalue())
+
     def test_listener_restarts_keep_the_last_ones(self) -> None:
         with mock.patch.object(hook, "GATE_RESTARTS_KEEP", 3):
             for n in range(5):
@@ -17625,6 +18485,75 @@ class RunnerTest(unittest.TestCase):
                 cr._SIGN_HOLD_MEMO.clear()
                 (self.home / ".local/state/glaeda/cmux-runner" / cr.SIGN_HOLD_STATE).unlink()
 
+    def rate_limit(self, remaining: int, reset: float) -> None:
+        """Answer GitHub's /rate_limit (which costs no quota) on top of self.github's fake."""
+        inner = cr.sign_hold_fetch
+
+        def fetch(url: str, **kw) -> str | None:
+            if url == cr.SIGN_HOLD_RATE_URL:
+                inner(url, **kw)  # recorded with the other reads
+                return json.dumps({"resources": {"core": {"limit": 60, "remaining": remaining, "reset": int(reset)}}})
+            return inner(url, **kw)
+
+        patch = mock.patch.object(cr, "sign_hold_fetch", fetch)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_sign_hold_waits_out_a_spent_anonymous_quota_without_listing_runs(self) -> None:
+        """SIGN_HOLD_QUOTA_WAITS: 2026-11-29 the signing mini read 0 of 60 anonymous reads left and every OTA attempt
+        spent a pass and its retry into it. A spent quota now skips the retry and lists no runs until its reset, and
+        the hook is still held."""
+        hooks = self.signing_install()
+        reads = self.github([(7, "queued", self.OLD_SHA)], {self.OLD_SHA: f"{self.older_digest()} old\n"},
+                            fail="/actions/workflows/")
+        reset = time.time() + 1800
+        self.rate_limit(0, reset)
+        lists = lambda: [u for u in reads if "/actions/workflows/" in u]
+        with contextlib.redirect_stderr(io.StringIO()):
+            doc = self.invoke("--refresh-hooks", "--apply")
+        done = doc["runners"][0]
+        self.assertEqual(done["state"], "deferred")
+        self.assertIn("anonymous GitHub quota is spent until", done["note"])
+        self.assertEqual((hooks / cr.HOOK_NAME).read_text(), self.OLDER_HOOK)
+        first = len(lists())
+        self.assertLessEqual(first, cr.sign_hold_pass_reads(), "the failed pass is not retried into a spent quota")
+        self.assertEqual(reads.count(cr.SIGN_HOLD_RATE_URL), 1)
+        cr._SIGN_HOLD_MEMO.clear()
+        with contextlib.redirect_stderr(io.StringIO()):
+            again = self.invoke("--refresh-hooks", "--apply")["runners"][0]
+        self.assertEqual(again["state"], "deferred")
+        self.assertEqual((hooks / cr.HOOK_NAME).read_text(), self.OLDER_HOOK)
+        self.assertEqual(len(lists()), first, "no anonymous runs list until the quota resets")
+
+    def test_sign_hold_lists_runs_again_once_the_quota_resets(self) -> None:
+        self.signing_install()
+        reads = self.github([(7, "queued", self.OLD_SHA)], {self.OLD_SHA: f"{self.older_digest()} old\n"})
+        path = cr.sign_hold_quota_path(self.home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"resetAt": int(time.time()) - 1, "remaining": 0}))
+        done = self.invoke("--refresh-hooks", "--apply")["runners"][0]
+        self.assertEqual(done["state"], "deferred")
+        self.assertIn("run 7 at aaaaaaaaaaaa", done["note"], "a passed reset lists runs and finds the blocker")
+        self.assertTrue(any("/actions/workflows/" in u for u in reads))
+
+    def test_sign_hold_retries_as_before_when_the_quota_is_left_or_unreadable(self) -> None:
+        for remaining in (60, None):
+            with self.subTest(remaining=remaining):
+                hooks = self.signing_install()
+                reads = self.github([(7, "queued", self.OLD_SHA)], {self.OLD_SHA: f"{self.older_digest()} old\n"},
+                                    fail="/actions/workflows/")
+                if remaining is not None:
+                    self.rate_limit(remaining, time.time() + 1800)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    done = self.invoke("--refresh-hooks", "--apply")["runners"][0]
+                self.assertEqual(done["state"], "deferred")
+                self.assertIn("could not read", done["note"])
+                self.assertEqual((hooks / cr.HOOK_NAME).read_text(), self.OLDER_HOOK)
+                self.assertEqual(sum("/actions/workflows/" in u for u in reads), 2, "one pass and its one retry")
+                self.assertFalse(cr.sign_hold_quota_path(self.home).exists())
+                cr._SIGN_HOLD_MEMO.clear()
+                (self.home / ".local/state/glaeda/cmux-runner" / cr.SIGN_HOLD_STATE).unlink()
+
     def test_sign_hold_never_holds_a_runner_that_does_not_sign(self) -> None:
         hooks = self.signing_install(signing=False)
         reads = self.github([(7, "queued", self.OLD_SHA)], {self.OLD_SHA: f"{self.older_digest()} old\n"})
@@ -17700,8 +18629,9 @@ class RunnerTest(unittest.TestCase):
         doc = self.invoke("--refresh-hooks", "--apply")
         self.assertEqual(doc["runners"][0]["state"], "deferred")
         self.assertEqual((hooks / cr.HOOK_NAME).read_text(), self.OLDER_HOOK)
-        self.assertEqual(len(reads), 2, "the first runs list and its one retry, then the hold keeps the old hook")
-        self.assertEqual(reads[0], reads[1])
+        lists = [u for u in reads if u != cr.SIGN_HOLD_RATE_URL]  # the free /rate_limit look is not a list read
+        self.assertEqual(len(lists), 2, "the first runs list and its one retry, then the hold keeps the old hook")
+        self.assertEqual(lists[0], lists[1])
         self.assertEqual(len(doc["signHold"]), 1)
         self.assertIn("could not read", doc["signHold"][0])
         self.assertIn("after one retry", doc["signHold"][0])
@@ -17855,7 +18785,8 @@ class RunnerTest(unittest.TestCase):
             doc = self.invoke("--refresh-hooks", "--apply")
         self.assertEqual(doc["runners"][0]["state"], "deferred")
         self.assertEqual((hooks / cr.HOOK_NAME).read_text(), self.OLDER_HOOK)
-        self.assertEqual(reads[0], failed[0], "the failed read is the one retried")
+        self.assertEqual(reads[0], cr.SIGN_HOLD_RATE_URL, "the quota is asked (free) before the retry")
+        self.assertEqual(reads[1], failed[0], "the failed read is the one retried")
         self.assertEqual(len(doc["signHold"]), 1)
         self.assertIn("run 42004172890 at aaaaaaaaaaaa", doc["signHold"][0])
 
@@ -19936,6 +20867,92 @@ print(json.dumps({{"actions": [{{"kind": "register", "labels": {labels!r}}}]}}))
         self.assertEqual(cr.script_source(gen / "glaeda/scripts")["tag"], "r-20260925-0123456789ab")
         self.assertIsNone(cr.script_source(base / "nowhere"))
 
+    def staged_copy(self, labels: list[str], source: str = "f" * 40, date: str = "2026-11-29") -> Path:
+        """The fleet's staged copy on this fake HOME (~/glaeda-runner/scripts, stamped) whose plan registers `labels`."""
+        scripts = self.home / cr.STAGED_DIR
+        scripts.mkdir(parents=True)
+        (scripts / cr.SOURCE_STAMP).write_text(json.dumps({"by": "fleet runner relabel", "date": date + "T04:00:00Z",
+                                                           "source": source}))
+        seen = self.state / "staged-plan.jsonl"
+        make_executable(scripts / "glaeda-cmux-runner", f"""#!/usr/bin/env python3
+import json, os, sys
+with open({os.fspath(seen)!r}, "a") as f:
+    f.write(json.dumps({{"argv": sys.argv[1:], "guard": os.environ.get("{cr.NO_RELEASE_CHECK}")}}) + "\\n")
+print(json.dumps({{"actions": [{{"kind": "register", "labels": {labels!r}}}]}}))
+""")
+        return seen
+
+    def sources(self, own: dict | None):
+        """script_source for this copy is `own`; every other directory reads its real stamp."""
+        real = cr.script_source
+        return mock.patch.object(cr, "script_source", side_effect=lambda d: own if Path(d) == cr.SCRIPT_DIR else real(d))
+
+    def test_a_checkout_older_than_the_staged_copy_blocks_and_shows_its_labels(self) -> None:
+        # Xcode 27.2, 2026-11-29: a host-side plan from ~/glaeda detached at an older commit said `register unchanged`
+        # while the fleet's staged copy (main) would relabel.
+        seen = self.staged_copy(["self-hosted", "macOS", "ARM64", "glaeda-mini", "xcode-27.2"])
+        old = {"date": "2026-11-20", "source": "a" * 40, "tag": None, "via": "git"}
+        with self.sources(old):
+            plan = self.invoke("--token-stdin", expect=0)
+            self.assertFalse(plan["ready"])
+            self.assertIn("scriptCopy", plan["preflight"]["blocking"])
+            self.assertEqual(plan["scriptCopy"]["against"], "staged")
+            self.assertEqual(plan["scriptCopy"]["labelDrift"]["against"], "staged")
+            self.assertIn("xcode-27.2", plan["scriptCopy"]["labelDrift"]["added"])
+            note = plan["preflight"]["checks"]["scriptCopy"]["note"]
+            self.assertIn("glaeda-runner/scripts/glaeda-cmux-runner", note)
+            self.assertIn("older than staged ffffffffffff 2026-11-29", json.dumps(plan["preflight"]["checks"]["scriptCopy"]))
+            text = self.human("--token-stdin")
+            self.assertIn("the staged copy would register", text)
+            self.assertIn("+xcode-27.2", text)
+            calls = [json.loads(line) for line in seen.read_text().splitlines()]
+            self.assertTrue(calls and all("--apply" not in c["argv"] and c["guard"] == "1" for c in calls), calls)
+            blocked = self.invoke("--apply", "--token-stdin", stdin=REG_TOKEN + "\n", expect=1)
+            self.assertEqual(self.by_kind(blocked)["register"]["state"], "blocked")
+            self.assertFalse([e for e in self.log() if e["tool"] == "config.sh"], "a stale checkout registered")
+
+    def test_a_checkout_at_or_past_the_staged_commit_is_not_stale(self) -> None:
+        self.staged_copy(["self-hosted"], source="f" * 40)
+        with self.sources({"date": "2026-11-30", "source": "b" * 40, "tag": None, "via": "git"}):
+            self.assertNotEqual(self.invoke().get("scriptCopy", {}).get("state"), "stale")
+        with self.sources({"date": "2026-11-29", "source": "f" * 40, "tag": None, "via": "git"}):
+            self.assertNotIn("scriptCopy", self.invoke())
+        # the same day: only a checkout whose history holds the staged commit is current
+        same_day = {"date": "2026-11-29", "source": "b" * 40, "tag": None, "via": "git"}
+        with self.sources(same_day), mock.patch.object(cr, "has_commit", return_value=True):
+            self.assertNotIn("scriptCopy", self.invoke())
+        with self.sources(same_day), mock.patch.object(cr, "has_commit", return_value=False):
+            self.assertEqual(self.invoke()["scriptCopy"]["state"], "stale")
+        with self.sources(None):
+            self.assertEqual(self.invoke()["scriptCopy"]["against"], "staged")
+
+    def test_the_staged_copy_itself_or_an_unstamped_one_is_never_checked(self) -> None:
+        scripts = self.home / cr.STAGED_DIR
+        scripts.mkdir(parents=True)
+        for name in cr.RUNNER_FILES:
+            shutil.copy2(cr.SCRIPT_DIR / name, scripts / name)
+        (scripts / cr.SOURCE_STAMP).write_text(json.dumps({"by": "fleet", "date": "2026-12-31T00:00:00Z", "source": "f" * 40}))
+        with self.sources(None):
+            self.assertNotIn("scriptCopy", self.invoke())
+        (scripts / "glaeda-cmux-runner").write_text("#!/bin/sh\n")
+        (scripts / cr.SOURCE_STAMP).unlink()
+        with self.sources(None):
+            self.assertNotIn("scriptCopy", self.invoke())
+
+    def test_has_commit_reads_the_checkouts_history(self) -> None:
+        repo = Path(self.tmp.name) / "repo"
+        repo.mkdir()
+        git = ["git", "-C", os.fspath(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "a"], check=True)
+        first = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "b"], check=True)
+        second = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        self.assertTrue(cr.has_commit(repo, first, second))
+        self.assertFalse(cr.has_commit(repo, second, first))
+        self.assertFalse(cr.has_commit(repo, "9" * 40, second))  # never fetched
+        self.assertIsNone(cr.has_commit(repo, "nope", second))
+
     def test_relabel_starts_a_stopped_agent_exactly_once(self) -> None:
         fake_pw = mock.Mock(pw_dir=os.fspath(self.home))
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw):
@@ -20269,8 +21286,19 @@ class DedicatedRunnerTest(unittest.TestCase):
     build, the iOS internal archive) is a manifest runner.dedicated entry that glaeda-cmux-runner --dedicated installs:
     glaeda's release, .path, hooks, gate and disk floor, with exactly its own labels, scope and admission."""
 
-    setUp, tearDown, build_release = RunnerTest.setUp, RunnerTest.tearDown, RunnerTest.build_release
+    tearDown, build_release = RunnerTest.tearDown, RunnerTest.build_release
     invoke, log, by_kind, config_argvs = RunnerTest.invoke, RunnerTest.log, RunnerTest.by_kind, RunnerTest.config_argvs
+
+    def setUp(self) -> None:
+        RunnerTest.setUp(self)
+        # the LAN relay is a system LaunchDaemon: keep its plist under the test HOME and run its root steps unprivileged
+        (self.home / "Library/LaunchDaemons").mkdir(parents=True, exist_ok=True)
+        for patch in (mock.patch.object(cr, "SYSTEM_DAEMON_DIR", self.home / "Library/LaunchDaemons"),
+                      mock.patch.object(cr, "priv", lambda ctx, argv: argv),
+                      mock.patch.object(cr, "install_system_file",
+                                        lambda ctx, path, data, mode: cr.write_atomic(path, data, mode))):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def manifest(self, *entries: dict) -> str:
         path = self.state / "mini-fleet.json"
@@ -20815,9 +21843,11 @@ class DedicatedRunnerTest(unittest.TestCase):
             path.write_text(json.dumps(manifest_doc(entry)))
             return os.fspath(path)
 
-        fake_pw = mock.Mock(pw_dir=os.fspath(self.home))
+        fake_pw = mock.Mock(pw_dir=os.fspath(self.home), pw_gid=20)
+        fake_pw.pw_name = "relayuser"
         label = "com.teamleaderleo.glaeda.cmux-runner.dedicated.fleet-route"
         agents = self.home / "Library/LaunchAgents"
+        daemons = self.home / "Library/LaunchDaemons"
         socket_dir = self.home / ".local/state/glaeda/lan-relay"
         args = ("--member", "mini-std", "--dedicated", "fleet-route")
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw), \
@@ -20825,13 +21855,19 @@ class DedicatedRunnerTest(unittest.TestCase):
             receipt = self.invoke("--apply", "--manifest", write(relayed), *args)
         self.assertTrue(receipt["ready"], receipt["blocking"])
         self.assertEqual(self.by_kind(receipt)["relay"]["label"], f"{label}.relay")
-        relay = plistlib.loads((agents / f"{label}.relay.plist").read_bytes())
+        relay = plistlib.loads((daemons / f"{label}.relay.plist").read_bytes())
         self.assertEqual(relay["ProgramArguments"],
                          ["/usr/bin/nc", "-G", str(cr.LAN_RELAY_CONNECT_S), "-w", str(cr.LAN_RELAY_IDLE_S),
                           "172.20.1.5", "22"])
         self.assertEqual(relay["inetdCompatibility"], {"Wait": False})
         self.assertEqual(relay["Sockets"], {"Listener": {"SockPathName": os.fspath(socket_dir / "fleet-route.sock"),
-                                                         "SockPathMode": 0o600, "SockType": "stream"}})
+                                                         "SockPathMode": 0o600, "SockPathOwner": os.getuid(),
+                                                         "SockPathGroup": 20, "SockType": "stream"}})
+        # a LaunchDaemon (system domain) run as the relay user, so it outlives a logout (incident #1174)
+        self.assertEqual(relay["UserName"], "relayuser")
+        self.assertFalse((agents / f"{label}.relay.plist").exists(), "no gui LaunchAgent for the relay")
+        self.assertIn(["bootstrap", "system", os.fspath(daemons / f"{label}.relay.plist")],
+                      [e["argv"] for e in self.log() if e["tool"] == "launchctl"])
         self.assertNotIn("KeepAlive", relay)
         self.assertNotIn("EnvironmentVariables", relay, "the relay holds no key and reads no job input")
         self.assertEqual(stat.S_IMODE(socket_dir.stat().st_mode), 0o700)
@@ -20846,7 +21882,7 @@ class DedicatedRunnerTest(unittest.TestCase):
             stale.bind(os.fspath(socket_dir / "fleet-route.sock"))
             again = self.invoke("--apply", "--manifest", write(changed), *args)
         self.assertEqual(self.by_kind(again)["relay"]["state"], "update")
-        self.assertIn("172.20.1.6", plistlib.loads((agents / f"{label}.relay.plist").read_bytes())["ProgramArguments"])
+        self.assertIn("172.20.1.6", plistlib.loads((daemons / f"{label}.relay.plist").read_bytes())["ProgramArguments"])
         self.assertFalse((socket_dir / "fleet-route.sock").exists())
         self.assertEqual(stat.S_IMODE(socket_dir.stat().st_mode), 0o700)
         # LAN_RELAY_ADAPTERS: a list runs Apple's /bin/sh with the fixed loop over Apple's nc, the addresses as
@@ -20855,7 +21891,7 @@ class DedicatedRunnerTest(unittest.TestCase):
                 mock.patch.object(cr, "SOCKET_PATH_MAX", 4096):
             listed = self.invoke("--apply", "--manifest", write({**relayed, "lanRelay": adapters}), *args)
         self.assertEqual(self.by_kind(listed)["relay"]["state"], "update")
-        relay = plistlib.loads((agents / f"{label}.relay.plist").read_bytes())
+        relay = plistlib.loads((daemons / f"{label}.relay.plist").read_bytes())
         self.assertEqual(relay["ProgramArguments"],
                          ["/bin/sh", "-c", cr.LAN_RELAY_LOOP, "glaeda-lan-relay", str(cr.LAN_RELAY_CONNECT_S),
                           str(cr.LAN_RELAY_IDLE_S), "22", "172.20.1.6", "172.20.1.5"])
@@ -20873,11 +21909,11 @@ class DedicatedRunnerTest(unittest.TestCase):
                 mock.patch.object(cr, "SOCKET_PATH_MAX", 4096), mock.patch.object(cr, "runner_busy", return_value=True):
             busy = self.invoke("--apply", "--manifest", write(relayed), *args, expect=1)
         self.assertEqual(self.by_kind(busy)["relay"]["state"], "failed")
-        self.assertIn("172.20.1.6", plistlib.loads((agents / f"{label}.relay.plist").read_bytes())["ProgramArguments"])
+        self.assertIn("172.20.1.6", plistlib.loads((daemons / f"{label}.relay.plist").read_bytes())["ProgramArguments"])
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw), \
                 mock.patch.object(cr, "runner_busy", return_value=True):
             busy = self.invoke("--uninstall", "--apply", "--manifest", write(relayed), *args, expect=1)
-        self.assertTrue((agents / f"{label}.relay.plist").exists(), "nothing removed under a job")
+        self.assertTrue((daemons / f"{label}.relay.plist").exists(), "nothing removed under a job")
         self.assertTrue((agents / f"{label}.plist").exists())
         (self.state / "loaded.json").unlink()
         # a socket path longer than sun_path refuses the relay, and nothing is written
@@ -20889,20 +21925,20 @@ class DedicatedRunnerTest(unittest.TestCase):
             self.invoke("--apply", "--manifest", write(relayed), *args)
         # the manifest drops lanRelay: the relay agent this install wrote is booted out and removed, even when its
         # plist was deleted by hand while launchd still runs it
-        (agents / f"{label}.relay.plist").unlink()
+        (daemons / f"{label}.relay.plist").unlink()
         (self.state / "loaded.json").write_text(json.dumps([f"{label}.relay"]))
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw):
             dropped = self.invoke("--apply", "--manifest", write(route), *args)
         self.assertEqual(self.by_kind(dropped)["relay"]["state"], "remove")
-        self.assertFalse((agents / f"{label}.relay.plist").exists())
-        self.assertIn(["bootout", f"gui/{os.getuid()}/{label}.relay"],
+        self.assertFalse((daemons / f"{label}.relay.plist").exists())
+        self.assertIn(["bootout", f"system/{label}.relay"],
                       [e["argv"] for e in self.log() if e["tool"] == "launchctl"])
         # and an uninstall removes it with the runner
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw), \
                 mock.patch.object(cr, "SOCKET_PATH_MAX", 4096):
             self.invoke("--apply", "--manifest", write(relayed), *args)
             self.invoke("--uninstall", "--apply", "--manifest", write(relayed), *args)
-        self.assertFalse((agents / f"{label}.relay.plist").exists())
+        self.assertFalse((daemons / f"{label}.relay.plist").exists())
         self.assertFalse((agents / f"{label}.plist").exists())
         self.assertEqual(self.by_kind(receipt)["relay"]["socket"], os.fspath(socket_dir / "fleet-route.sock"))
         # by receipt alone (no manifest entry in ctx): the recorded socket, else the label's name, and only a socket
@@ -20920,6 +21956,43 @@ class DedicatedRunnerTest(unittest.TestCase):
             cr.remove_relay_socket(ctx, {"label": f"{label}.relay", "socket": os.fspath(elsewhere)})
             self.assertTrue(elsewhere.exists(), "never outside the relay directory")
             cr.remove_relay_socket(ctx, {"label": "unrelated"})
+
+    def test_a_lan_relay_reconciles_a_stale_gui_agent_into_the_system_daemon(self) -> None:
+        """Incident #1174: an install that left the relay a gui/<uid> LaunchAgent (it dies at logout) is moved to the
+        system LaunchDaemon: the agent is booted out and its plist removed, the daemon written and bootstrapped, and a
+        second apply changes nothing."""
+        route = {"name": "fleet-route", "repo": "manaflow-ai/cmuxterm-hq", "trustedRef": "refs/heads/main",
+                 "trustedRepo": "manaflow-ai/cmuxterm-hq", "admit": ["/usr/bin/true"],
+                 "labels": ["glaeda-hq-fleet-route", "glaeda-runner-mini-std-fleet-route"],
+                 "lanRelay": "172.20.1.5:22"}
+        doc = dedicated_manifest(route)
+        doc["hosts"]["mini-std"]["overrides"]["runner"]["dedicatedOnly"] = True
+        manifest = self.state / "mini-fleet.json"
+        manifest.write_text(json.dumps(doc))
+        fake_pw = mock.Mock(pw_dir=os.fspath(self.home), pw_gid=20)
+        fake_pw.pw_name = "relayuser"
+        label = "com.teamleaderleo.glaeda.cmux-runner.dedicated.fleet-route"
+        agents, daemons = self.home / "Library/LaunchAgents", self.home / "Library/LaunchDaemons"
+        args = ("--apply", "--manifest", os.fspath(manifest), "--member", "mini-std", "--dedicated", "fleet-route")
+        with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw), \
+                mock.patch.object(cr, "SOCKET_PATH_MAX", 4096):
+            self.invoke(*args)
+            legacy = agents / f"{label}.relay.plist"
+            legacy.write_bytes(b"<plist/>")  # what the old installer wrote
+            (daemons / f"{label}.relay.plist").unlink()
+            (self.state / "loaded.json").write_text(json.dumps([f"{label}.relay"]))
+            moved = self.invoke(*args)
+            self.assertEqual(self.by_kind(moved)["relay"]["legacyAgent"], os.fspath(legacy))
+            self.assertFalse(legacy.exists())
+            self.assertEqual(plistlib.loads((daemons / f"{label}.relay.plist").read_bytes())["UserName"], "relayuser")
+            argvs = [e["argv"] for e in self.log() if e["tool"] == "launchctl"]
+            self.assertIn(["bootout", f"gui/{os.getuid()}/{label}.relay"], argvs)
+            self.assertIn(["bootstrap", "system", os.fspath(daemons / f"{label}.relay.plist")], argvs)
+            # the fake launchctl tracks labels, not domains: say the gui agent is gone for good
+            (self.state / "loaded.json").write_text("[]")
+            again = self.invoke(*args)
+            self.assertEqual(self.by_kind(again)["relay"]["state"], "unchanged")
+            self.assertNotIn("legacyAgent", self.by_kind(again)["relay"])
 
     def test_a_lan_relay_list_forwards_to_the_first_adapter_address_that_connects(self) -> None:
         """LAN_RELAY_ADAPTERS: the relay's loop runs nc to each declared address in order, stops at the first that
@@ -20997,14 +22070,15 @@ class DedicatedRunnerTest(unittest.TestCase):
         # the plist: the follow loop, its fixed arguments, then the declared addresses in order
         path = self.state / "mini-fleet.json"
         path.write_text(json.dumps(manifest_doc({**route, "lanRelayFollow": follow})))
-        fake_pw = mock.Mock(pw_dir=os.fspath(self.home))
+        fake_pw = mock.Mock(pw_dir=os.fspath(self.home), pw_gid=20)
+        fake_pw.pw_name = "relayuser"
         label = "com.teamleaderleo.glaeda.cmux-runner.dedicated.fleet-route"
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw), \
                 mock.patch.object(cr, "SOCKET_PATH_MAX", 4096):
             receipt = self.invoke("--apply", "--manifest", os.fspath(path), "--member", "mini-std",
                                   "--dedicated", "fleet-route")
         self.assertTrue(receipt["ready"], receipt["blocking"])
-        relay = plistlib.loads((self.home / f"Library/LaunchAgents/{label}.relay.plist").read_bytes())
+        relay = plistlib.loads((self.home / f"Library/LaunchDaemons/{label}.relay.plist").read_bytes())
         self.assertEqual(relay["ProgramArguments"],
                          ["/bin/sh", "-c", cr.LAN_RELAY_FOLLOW_LOOP, "glaeda-lan-relay", str(cr.LAN_RELAY_CONNECT_S),
                           str(cr.LAN_RELAY_IDLE_S), "22", "100.100.1.2", "nTESTNODE1CNTRL", "172.20.1.",
@@ -21346,6 +22420,85 @@ class DedicatedHookTest(unittest.TestCase):
         with mock.patch.object(hook.Gate, "low_disk", return_value="disk: 10 GiB free"):
             self.assertEqual(yielding.claimed(), "disk: 10 GiB free")
 
+    def nightly_mac(self) -> dict[str, Path]:
+        """A Mac with a dedicated nightly builder, two pool runners, a nightly slot and a trusted signing runner."""
+        flags = {"actions-runner-glaeda-nightly-only-xl-2": "--allowed-repo manaflow-ai/cmux --dedicated-admit /x/a.sh",
+                 "actions-runner-glaeda-3": "--allowed-owner manaflow-ai --capacity-units 30 --instance 3",
+                 "actions-runner-glaeda-4": "--allowed-owner manaflow-ai --capacity-units 30 --gateway-runner",
+                 "actions-runner-glaeda-5": "--capacity-units 30 --nightly-runner",
+                 "actions-runner-glaeda": "--capacity-units 30 --trusted-next-signing",
+                 "actions-runner-glaeda-6": "--capacity-units 30 --trusted-next-nightly"}
+        runners = {}
+        for name, flag in flags.items():
+            runner = self.dir / name
+            (runner / cr.HOOK_DIR).mkdir(parents=True)
+            (runner / cr.HOOK_DIR / "job-started.sh").write_text(f"#!/bin/bash\nexec python3 hook job-started {flag}\n")
+            runners[name] = runner
+        return runners
+
+    def test_nothing_else_starts_on_a_mac_while_its_nightly_builder_runs_a_job(self) -> None:
+        # Leo, 2026-11-12: "Nothing else on it: no light jobs on that machine during a nightly." ultra2, 2026-11-13
+        # 06:57Z: build-nightly-app ran on its nightly-only-xl runner beside four pool runners' PR jobs, load 53.
+        runners = self.nightly_mac()
+        builder, pool = runners["actions-runner-glaeda-nightly-only-xl-2"], runners["actions-runner-glaeda-3"]
+        self.assertTrue(hook.runner_scope(builder).dedicated)
+        worker = f"{builder}/bin/Runner.Worker spawnclient 160 163"
+        pool_worker = f"{pool}/bin.2.330.0/Runner.Worker spawnclient 159 162"
+        self.assertIsNone(hook.nightly_running(self.dir, commands=["/bin/zsh", pool_worker]), "a PR job is no nightly")
+        self.assertIn("nightly-only-xl-2 runs a job", hook.nightly_running(self.dir, commands=[worker]))
+        self.assertIsNone(hook.nightly_running(self.dir, skip=builder, commands=[worker]), "the builder itself")
+        self.assertIsNone(hook.nightly_running(self.dir / "elsewhere", commands=[worker]), "no builder: no read")
+
+        def gate(runner: Path) -> Any:
+            return hook.Gate(runner, os.fspath(self.dir / "host.lock"), os.fspath(self.dir / "reservation.json"),
+                             self.dir / "state", waiters=False)
+
+        why = "the nightly builder actions-runner-glaeda-nightly-only-xl-2 runs a job on this Mac"
+        with mock.patch.object(hook, "nightly_running", return_value=why) as running:
+            for name in ("actions-runner-glaeda-3", "actions-runner-glaeda-4"):  # a PR runner and a gateway runner
+                self.assertEqual(gate(runners[name]).nightly_alone(), why, name)
+                self.assertEqual(gate(runners[name]).claimed(), why, name)
+                # the fresh reading right before an idle listener's stop holds too (review of #1980: it did not)
+                self.assertEqual(gate(runners[name]).confirmed(), why, name)
+            self.assertEqual(running.call_args.args, (self.dir, runners["actions-runner-glaeda-4"]))
+            # the nightly's own runners never wait for it
+            for name in ("actions-runner-glaeda-nightly-only-xl-2", "actions-runner-glaeda-5", "actions-runner-glaeda",
+                         "actions-runner-glaeda-6"):
+                self.assertIsNone(gate(runners[name]).nightly_alone(), name)
+        # NEXT's app build on a --trusted-next-nightly runner counts as the nightly too
+        trusted = f"{runners['actions-runner-glaeda-6']}/bin/Runner.Worker spawnclient 1 2"
+        self.assertIn("glaeda-6 runs a job", hook.nightly_running(self.dir, commands=[trusted]))
+        # one ps per NIGHTLY_ALONE_READ_S, not per poll; a fresh reading always looks
+        held = gate(pool)
+        with mock.patch.object(hook, "nightly_running", side_effect=[why, None, None]) as running:
+            self.assertEqual((held.nightly_alone(), held.nightly_alone()), (why, why))
+            self.assertIsNone(held.nightly_alone(fresh=True))
+            self.assertEqual(running.call_count, 2)
+        # a process table that cannot be read holds nothing at the listener (job-started still waits)
+        with mock.patch.object(hook, "nightly_running", side_effect=subprocess.TimeoutExpired("ps", 30)):
+            self.assertIsNone(gate(pool).nightly_alone())
+
+    def test_job_started_waits_for_the_nightly_builders_job_then_starts(self) -> None:
+        why = "the nightly builder actions-runner-glaeda-nightly-only-xl-2 runs a job on this Mac"
+        owner = mock.Mock()
+        owner.gone.return_value = False
+        with mock.patch.object(hook.time, "sleep"):
+            with mock.patch.object(hook, "nightly_running", return_value=None):
+                self.assertEqual(hook.yield_to_nightly(self.dir, owner), "", "nothing to wait for")
+            with mock.patch.object(hook, "nightly_running", side_effect=[why, why, None]):
+                self.assertIn("for the nightly builder's job to end", hook.yield_to_nightly(self.dir, owner))
+            with mock.patch.object(hook, "nightly_running", return_value=why):
+                # bounded: a busy Mac makes a job slower, never fails it
+                self.assertIn("admitted anyway", hook.yield_to_nightly(self.dir, owner, cap=0.0))
+                owner.gone.return_value = True
+                self.assertEqual(hook.yield_to_nightly(self.dir, owner), hook.ABANDONED)
+            with mock.patch.object(hook, "nightly_running", side_effect=OSError("ps")):
+                self.assertEqual(hook.yield_to_nightly(self.dir, owner), "")
+            owner.gone.return_value = False
+            with mock.patch.object(hook, "nightly_running", return_value=None) as running:
+                hook.yield_to_nightly(self.dir, owner, skip=self.dir / "r")
+                self.assertEqual(running.call_args.args, (self.dir, self.dir / "r"), "never waits on its own runner")
+
 
 POOL_USER = "cmuxpool"
 
@@ -21507,11 +22660,24 @@ FAKE_SUDO = FAKE_LOG_HEADER + r'''
 argv = sys.argv[1:]
 log("sudo", argv)
 rule = os.path.exists(os.path.join(state, "sudoers"))  # the root step's drop-in (RUNNER_SUDOERS) is in place
+if argv == ["-n", "-l"]:
+    # the listing glaeda-cmux-runner reads (sudo_nopasswd): sudo-listing beside the log (a host's own sudoers),
+    # else cmux11s's password rule, plus the root step's drop-in once it is in place
+    custom = os.path.join(state, "sudo-listing")
+    print("User cmux may run the following commands on mini-std:")
+    if os.path.exists(custom):
+        print(open(custom).read())
+    else:
+        print("    (ALL) ALL")
+    if rule:
+        print("    (root) NOPASSWD: " + ", ".join(open(os.path.join(state, "sudoers")).read().split("\n")))
+    sys.exit(0)
 if argv[:2] == ["-n", "-l"]:
-    sys.exit(0 if rule and "bootstrap" in argv else 1)  # never a plist write: that is the root step's
+    sys.exit(0)  # `sudo -l CMD` exits 0 for a password rule too: glaeda-cmux-runner must not read this
 if argv[:1] == ["-n"]:
     argv = argv[1:]
-if not rule:
+if not rule or (os.path.basename(argv[0]) == "launchctl" and any(a.startswith(("gui/", "user/")) for a in argv)):
+    # the root step's drop-in allows launchctl on system/<label> only: a gui/ or user/ domain asks for the password
     print("sudo: a terminal is required to read the password"); sys.exit(1)
 os.execv(argv[0], argv)
 '''
@@ -21649,7 +22815,7 @@ class RoleDaemonTest(unittest.TestCase):
         staged = self.home / ".local/state/glaeda/cmux-runner/instance-2" / cr.DAEMON_STAGE
         (self.daemons / f"{self.label(2)}.plist").write_bytes(staged.read_bytes())
         (self.daemons / f"{self.label(2)}.plist").chmod(0o644)
-        (self.state / "sudoers").write_text("")
+        (self.state / "sudoers").write_text(f"{cr.LAUNCHCTL} bootstrap system {self.daemons}/{self.label(2)}.plist")
         with mock.patch.object(cr, "helper_stale", return_value=False), \
                 mock.patch.object(cr, "ensure_headless_helper", lambda ctx: None):
             receipt = self.run_instance(2, "--apply")
@@ -21663,6 +22829,80 @@ class RoleDaemonTest(unittest.TestCase):
         bootouts = [e["argv"] for e in self.log() if e["tool"] == "launchctl" and e["argv"][0] == "bootout"]
         self.assertIn(["bootout", f"gui/{os.getuid()}/{self.label(2)}"], bootouts)
         self.assertTrue(receipt["ready"], receipt["blocking"])
+        # every sudo is -n: a host whose sudo asks for a password refuses at once, never prompts on an operator's tty
+        sudos = [e["argv"] for e in self.log() if e["tool"] == "sudo"]
+        self.assertTrue(sudos)
+        self.assertEqual([a for a in sudos if a[:1] != ["-n"]], [])
+        # 2026-11-29 cmux11s 14-19: a sudo'd `launchctl bootout gui/501/...` asked for the password, so agent-move
+        # failed as "the runner has a job" on idle runners. This user's own domains take no sudo.
+        self.assertEqual([a for a in sudos if any(x.startswith(("gui/", "user/")) for x in a)], [])
+
+    def test_a_password_sudo_that_allows_all_is_no_root_write(self) -> None:
+        """2026-11-29 cmux11s: `cmux ALL=(ALL) ALL` (a password rule) made `sudo -n -l CMD` exit 0, so gateway
+        instances 14-19 took the headless path and every apply failed in `sudo -n install`. It is no root write: the
+        runner stays a LaunchAgent and the apply stages the plist and names the root step."""
+        receipt = self.run_instance(2, "--apply", expect=1)
+        kinds = self.by_kind(receipt)
+        self.assertFalse(receipt["headless"])
+        self.assertEqual(Path(kinds["agent"]["path"]).parent, self.home / "Library/LaunchAgents")
+        self.assertEqual(kinds["root-step"]["state"], "failed")
+        self.assertTrue((self.home / ".local/state/glaeda/cmux-runner/instance-2" / cr.DAEMON_STAGE).is_file())
+        self.assertNotIn(["-n", "/usr/bin/install"], [e["argv"][:2] for e in self.log() if e["tool"] == "sudo"])
+
+    def test_a_nopasswd_all_host_writes_the_daemon_itself(self) -> None:
+        (self.state / "sudo-listing").write_text("    (ALL) NOPASSWD: ALL")
+        plan = self.run_instance(2)
+        self.assertTrue(plan["headless"])
+        self.assertNotIn("root-step", self.by_kind(plan))
+
+    def test_a_failed_applys_headless_receipt_does_not_stick_without_the_daemon_plist(self) -> None:
+        """The receipt a failed headless apply wrote (headless true, no LaunchDaemon plist) is not kept: the next
+        apply decides afresh and stages the root step instead of retrying the same sudo."""
+        (self.state / "sudo-listing").write_text("    (ALL) NOPASSWD: ALL")
+        # cmux11s: the supervisor was already root's, so the apply registered, then `sudo -n install` of the plist
+        # refused (the fake's sudo asks for a password) and the receipt said headless
+        with mock.patch.object(cr, "ensure_headless_helper", lambda ctx: None):
+            self.run_instance(2, "--apply", expect=1)
+        receipt = json.loads((self.home / ".local/state/glaeda/cmux-runner/instance-2/receipt.json").read_text())
+        self.assertTrue(receipt["headless"])
+        self.assertIn("ROOT STEP NEEDED", " ".join(str(a.get("note")) for a in receipt["actions"]))
+        (self.state / "sudo-listing").unlink()  # cmux11s: a password rule only
+        again = self.run_instance(2, "--apply", expect=1)
+        kinds = self.by_kind(again)
+        self.assertFalse(again["headless"])
+        self.assertEqual(Path(kinds["agent"]["path"]).parent, self.home / "Library/LaunchAgents")
+        self.assertEqual(kinds["root-step"]["state"], "failed")
+        self.assertTrue(kinds["root-step"]["staged"])
+
+    def test_a_refusal_that_names_the_root_step_stages_its_plist(self) -> None:
+        (self.state / "sudo-listing").write_text("    (ALL) NOPASSWD: ALL")
+        receipt = self.run_instance(2, "--apply", expect=1)
+        notes = " ".join(str(a.get("note")) for a in receipt["actions"])
+        self.assertIn("ROOT STEP NEEDED", notes)
+        self.assertTrue((self.home / ".local/state/glaeda/cmux-runner/instance-2" / cr.DAEMON_STAGE).is_file(),
+                        "the note says the apply staged the plist: it did")
+
+    def test_sudo_nopasswd_matches_glaeda_mini_health(self) -> None:
+        health = load("glaeda_mini_health_for_runner", ROOT / "scripts" / "glaeda-mini-health")
+        head = "User cmux may run the following commands on h:\n"
+        cmd = "/usr/bin/install -o root -g wheel -m 644 /dev/null /Library/LaunchDaemons/x.plist"
+        for rules in ("    (ALL) ALL", "    (ALL) NOPASSWD: ALL", f"    (root) NOPASSWD: {cmd}",
+                      f"    (root) NOPASSWD: ALL, !{cmd}", "    (ALL) NOPASSWD: ALL\n    (ALL) PASSWD: ALL",
+                      "    (cmux) NOPASSWD: ALL", ""):
+            with self.subTest(rules=rules):
+                self.assertEqual(cr.sudo_nopasswd(head + rules, cmd), health.sudo_nopasswd(head + rules, cmd))
+        self.assertFalse(cr.sudo_nopasswd(head + "    (ALL) ALL", cmd), "cmux11s's password rule")
+        self.assertTrue(cr.sudo_nopasswd(head + "    (ALL) NOPASSWD: ALL", cmd))
+
+    def test_a_sudo_that_wants_a_password_names_the_fleet_sudo_root_step(self) -> None:
+        ctx = mock.Mock(uid=os.getuid(), instance=2, host_name="mini-std", state=self.home, show=str)
+        with mock.patch.object(cr, "daemon_plist_bytes", return_value=b"<plist/>"):
+            note = cr.sudo_refusal(ctx, "sudo: a password is required", "installing /x as root (sudo install exited 1)")
+        self.assertEqual((self.home / cr.DAEMON_STAGE).read_bytes(), b"<plist/>", "the plist the note says it staged")
+        self.assertTrue(note.startswith("ROOT STEP NEEDED: installing /x as root"), note)
+        self.assertTrue(note.endswith("| fleet-sudo mini-std -f -"), note)
+        self.assertEqual(cr.sudo_refusal(ctx, "install: /x: No such file", "w"), "install: /x: No such file")
+        self.assertEqual(cr.sudo_refusal(ctx, "", "w"), "w")
 
     def test_the_move_goes_before_a_relabel_when_the_daemon_is_loaded_and_defers_it_otherwise(self) -> None:
         ctx = types.SimpleNamespace(skip_launchctl=False, label="L", uid=501, pool_user=None, dedicated=None,
@@ -21771,6 +23011,17 @@ class RoleDaemonTest(unittest.TestCase):
         self.assertNotIn("StandardOutPath", plistlib.loads(Path(self.by_kind(receipt)["root-step"]["path"]).read_bytes()))
         agent = plistlib.loads(Path(self.by_kind(receipt)["agent"]["path"]).read_bytes())
         self.assertIn("StandardOutPath", agent, "a LaunchAgent still logs through launchd")
+
+    def test_a_runner_launchagent_lifts_the_stock_256_open_files_and_its_daemon_plist_stays_the_root_steps(self) -> None:
+        # cmux24, 2026-11-29: launchd's stock 256 left "Too many open files" across a shutdown's diagnosis
+        receipt = self.run_instance(2, "--apply", expect=1)
+        agent = plistlib.loads(Path(self.by_kind(receipt)["agent"]["path"]).read_bytes())
+        self.assertEqual(agent["SoftResourceLimits"], {"NumberOfFiles": cr.RUNNER_NOFILE})
+        self.assertNotIn("HardResourceLimits", agent)  # launchd's (unlimited): never above kern.maxfilesperproc
+        daemon = plistlib.loads(Path(self.by_kind(receipt)["root-step"]["path"]).read_bytes())
+        self.assertNotIn("SoftResourceLimits", daemon)  # glaeda-runner-daemon-root accepts no other key
+        root, _ = daemon_root_module()
+        self.assertTrue(set(daemon) <= root.REQUIRED | root.OPTIONAL, sorted(daemon))
 
 
 class PoolNodeViewTest(unittest.TestCase):
@@ -22262,7 +23513,13 @@ class FleetLabelsModuleTest(unittest.TestCase):
         manifest["hardware"] = {"m4pro-48": {"acceptance": {"xcode_build": "17F113"}}}
         member, _ = fleet_labels.member_labels(manifest, "mini-std", lambda app: True)
         self.assertEqual(member["xcodeApps"], ["/Applications/Xcode_26.6.app", "/Applications/Xcode_27.2.app"])
-        self.assertEqual(member["labels"], newest["labels"], "only the pool Xcode moves; labels keep manifest order")
+        # POOL_LABEL_FOLLOWS_XCODE (2026-11-28): the pool label follows the pool Xcode too, so a 26.6 receipt never
+        # advertises glaeda-std-xcode-27.2; the xcode-<v> labels still list every ready app in manifest order.
+        self.assertEqual([l for l in member["labels"] if not l.startswith("glaeda-std-xcode-")],
+                         [l for l in newest["labels"] if not l.startswith("glaeda-std-xcode-")])
+        self.assertIn("glaeda-std-xcode-27.2", newest["labels"])
+        self.assertIn("glaeda-std-xcode-26.6", member["labels"])
+        self.assertNotIn("glaeda-std-xcode-27.2", member["labels"])
         ctx = mock.Mock(python=sys.executable, hook_dir=HOOK.parent, runner_dir=Path("/tmp/r"), org="manaflow-ai",
                         repo=None, min_free_gib=0, capacity_units=4, labels=["glaeda-mini"], session_runner=False,
                         member=member)
@@ -22480,8 +23737,11 @@ class FleetLabelsModuleTest(unittest.TestCase):
         std["simRunners"] = 1
         manifest["hosts"]["mini-std"]["overrides"] = {"runner": {"trustedRef": "refs/heads/main",
                                                                  "trustedRepo": "manaflow-ai/cmux"}}
-        self.assertIn("simRunners needs a dedicated runner without trustedRef",
-                      fleet_labels.member_labels(manifest, "mini-std", lambda a: True)[1])
+        # A trustedRef member that can boot simulators gets none, not a refusal: before, the refusal held cmux22
+        # (a trusted-only promote host) out of every relabel and its 19 runners stayed offline (2026-11-28).
+        trusted_sim, why = fleet_labels.member_labels(manifest, "mini-std", lambda a: True)
+        self.assertIsNotNone(trusted_sim, why)
+        self.assertEqual((trusted_sim["simRunners"], trusted_sim["simPools"]), (0, []))
         manifest["hosts"]["mini-std"]["overrides"] = {"runner": {"poolPrefix": "sim-"}}
         self.assertIn("poolPrefix", fleet_labels.member_labels(manifest, "mini-std", lambda a: True)[1])
 
@@ -22792,6 +24052,111 @@ class JobTelemetryTest(unittest.TestCase):
         self.assertEqual((record["cpu_src"], record["wall_s"], record["provider"], record["schema_minor"]),
                          ("tree-sampled", 60.0, "mac-mini", 1))
         self.assertEqual(record["schema"], "glaeda-cmux-job/v1")
+
+    def test_summary_carries_per_job_disk_and_network(self) -> None:
+        # Leo, 2026-11-27: "shiet we might even wanna measure disk per job maybe bandwidth per job to keep track?"
+        mib = 1024 * 1024
+        samples = self.hook.JobSamples({}, 14, 0.0)
+        none = samples.summary(60.0)
+        self.assertNotIn("disk_write_mb", none, "nothing read: absent, never 0")
+        self.assertNotIn("net_rx_mb", none)
+        samples.add_disk({10: (5 * mib, 1 * mib), 11: (2 * mib, 0)})
+        samples.add_disk({10: (9 * mib, 3 * mib)})  # pid 11 exited: its last reading stays in the sum
+        samples.add_disk({11: (1 * mib, 0)})  # a reused pid restarts lower: the old process still counts
+        samples.add_workers(1)
+        samples.add_workers(3)
+        samples.net_start, samples.net_end = {"rx": 10 * mib, "tx": 4 * mib}, {"rx": 110 * mib, "tx": 24 * mib}
+        record = samples.summary(60.0)
+        self.assertEqual((record["disk_write_mb"], record["disk_read_mb"], record["disk_src"]), (12, 3, "tree-sampled"))
+        self.assertEqual((record["net_rx_mb"], record["net_tx_mb"], record["net_workers"]), (100, 20, 3))
+        samples.net_end = {"rx": 1, "tx": 1}  # counters reset mid-job (an interface went away): unknown
+        self.assertNotIn("net_rx_mb", samples.summary(60.0))
+
+    def test_summary_carries_workspace_peak_and_cache_growth(self) -> None:
+        # Leo, 2026-11-27: "shiet we might even wanna measure disk per job maybe bandwidth per job to keep track?"
+        mib = 1024 * 1024
+        samples = self.hook.JobSamples({}, 14, 0.0)
+        samples.space = self.hook.JobSpace()
+        none = samples.summary(60.0)
+        self.assertNotIn("workspace_peak_mb", none, "no du finished: absent, never 0")
+        self.assertNotIn("cache_grow_mb", none)
+        for size in (100 * mib, 900 * mib, 400 * mib, None):  # None: a du killed past its timeout
+            samples.space.add_ws(size)
+        for size in (5000 * mib, None, 5300 * mib, 5200 * mib):
+            samples.space.add_cache(size)
+        record = samples.summary(60.0)
+        self.assertEqual(record["workspace_peak_mb"], 900)
+        self.assertEqual((record["cache_grow_mb"], record["cache_grow_peak_mb"]), (200, 300))
+
+    def test_nettop_tree_bytes_attribute_network_to_the_job(self) -> None:
+        # several runners share the host's interfaces: the job's own processes' bytes, a floor
+        mib = 1024 * 1024
+        text = ("time,,bytes_in,bytes_out,\n"
+                "22:01:02.123456,launchd.1,5242880,1048576,\n"
+                "22:01:02.123456,git-remote-https.4242,10485760,2097152,\n"
+                "22:01:02.123456,xcodebuild.4243,3145728,0,\n"
+                "22:01:02.123456,Runner.Worker.900,1048576,1048576,\n"
+                "22:01:02.123456,garbage,x,y,\n")
+        got = self.hook.parse_nettop_bytes(text)
+        self.assertEqual(got[4242], (10 * mib, 2 * mib))
+        self.assertEqual(got[900], (mib, mib), "a dotted name splits at its last dot")
+        self.assertNotIn(123456, got, "the time column is not a process")
+        self.assertEqual(self.hook.parse_nettop_bytes("no header\nlaunchd.1,5,5\n"), {})
+        samples = self.hook.JobSamples({}, 14, 0.0)
+        self.assertNotIn("net_tree_rx_mb", samples.summary(60.0), "nothing read: absent, never 0")
+        samples.add_net(got, {4242, 4243, 77})  # launchd is not the job's
+        samples.add_net({4242: (12 * mib, 2 * mib)}, {4242})  # 4243 exited: its last reading stays
+        samples.add_net({4243: (mib, 0)}, {4243})  # a reused pid restarts lower: the old process still counts
+        record = samples.summary(60.0)
+        self.assertEqual((record["net_tree_rx_mb"], record["net_tree_tx_mb"], record["net_tree_src"]),
+                         (16, 2, "nettop-tree-floor"))
+
+    def test_space_du_reads_dirs_and_kills_past_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            Path(a, "f").write_bytes(os.urandom(3 * 1024 * 1024))
+            Path(b, "g").write_bytes(os.urandom(1024 * 1024))
+            du = self.hook.SpaceDu(timeout=30.0)
+            self.assertTrue(du.start([a, b]))
+            self.assertFalse(du.start([a]), "one du at a time")
+            got = du.poll(wait=20.0)
+            self.assertGreaterEqual(got, 4 * 1024 * 1024)
+            self.assertIsNotNone(du.took)
+            self.assertIsNone(du.poll(), "read once")
+            slow = self.hook.SpaceDu(timeout=0.2, du=sys.executable)
+            slow.du = sys.executable  # a stand-in that never finishes inside the bound
+            slow.proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=subprocess.PIPE, text=True)
+            slow.started = time.monotonic()
+            self.assertIsNone(slow.poll(wait=1.0))
+            self.assertIsNone(slow.proc, "killed past its timeout")
+            self.assertIsNone(slow.took, "a killed du is none, never 0")
+        self.assertEqual(self.hook.du_kib_total("4\t/a\n8\t/b\n"), 12 * 1024)
+        self.assertIsNone(self.hook.du_kib_total(""))
+
+    def test_job_space_dirs_skip_missing_and_duplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as ws:
+            self.assertEqual(self.hook.job_space_dirs({"GITHUB_WORKSPACE": ws, "RUNNER_TEMP": ws}), [ws])
+            self.assertEqual(self.hook.job_space_dirs({"GITHUB_WORKSPACE": ws + "/gone"}), [])
+            Path(ws, ".cache").mkdir()
+            self.assertEqual(self.hook.job_cache_dirs({}, home=ws), [os.path.join(ws, ".cache")])
+
+    def test_netstat_ibn_sums_link_rows_without_loopback(self) -> None:
+        text = ("Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll\n"
+                "lo0        16384 <Link#1>                        100     0       5000      100     0       5000     0\n"
+                "en0        1500  <Link#6>      aa:bb:cc:dd:ee:ff 900     0     800000      700     0     300000     0\n"
+                "en0        1500  192.168.1     192.168.1.5       900     -     800000      700     -     300000     -\n"
+                "utun3      1380  <Link#20>                       10      0       2000       10     0       1000     0\n")
+        self.assertEqual(self.hook.parse_netstat_ibn(text), {"rx": 802000, "tx": 301000})
+        self.assertIsNone(self.hook.parse_netstat_ibn("no header here"))
+        self.assertIsNone(self.hook.parse_netstat_ibn(""))
+
+    @unittest.skipUnless(sys.platform == "darwin", "proc_pid_rusage is Darwin's")
+    def test_tree_disk_bytes_reads_this_process(self) -> None:
+        path = Path(tempfile.mkdtemp()) / "w"
+        path.write_bytes(os.urandom(2 * 1024 * 1024))
+        os.fsync(os.open(path, os.O_RDONLY))
+        got = self.hook.tree_disk_bytes([os.getpid()])
+        self.assertIn(os.getpid(), got)
+        self.assertGreaterEqual(got[os.getpid()][0], 0)
 
     def test_xcode_version_comes_from_the_developer_dir(self) -> None:
         self.assertIsNone(self.hook.xcode_version_of(None))
@@ -24900,6 +26265,64 @@ class GitShimTest(unittest.TestCase):
         self.assertNotIn("going direct", result.stderr)
 
 
+class MirrorKickTest(unittest.TestCase):
+    """MIRROR_KICK: a push job on a kept branch whose commit the mirror lacks starts a mirror pass at job-started and
+    logs the mirror record (run 46142021653: three jobs waited 90-180 s for a pass that never brought 435816af)."""
+
+    setUp, tearDown, git = GitShimTest.setUp, GitShimTest.tearDown, GitShimTest.git
+
+    def kick(self, sha: str, ref: str = "refs/heads/nightly-next", event: str = "push", **env: str) -> tuple[str, list]:
+        started: list = []
+        tool = self.dir / "glaeda-git-mirror"
+        tool.write_text("")
+        note = hook.mirror_miss_kick("manaflow-ai/cmux", self.mirror,
+                                     {**self.job_env, "GITHUB_SHA": sha, "GITHUB_REF": ref, "GITHUB_EVENT_NAME": event,
+                                      hook.MIRROR_KICK_ENV: os.fspath(tool), **env}, start=started.append)
+        return note, started
+
+    def test_a_miss_on_a_kept_branch_starts_one_pass_and_logs_the_record(self) -> None:
+        (self.mirror.parent / "cmux.json").write_text(json.dumps({
+            "time": "2026-11-28T12:38:00Z", "state": "fetch-failed", "fetched_at": "2026-11-28T11:50:00Z",
+            "fetch": {"ok": False, "via": "github", "errors": ["try 3: exit 128: The requested URL returned error: 403"],
+                      "proxy_errors": ["try 1: exit 128: Failed to connect to the proxy"]}}))
+        note, started = self.kick(self.pr_sha)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][-2:], [os.fspath(self.dir / "glaeda-git-mirror"), "--apply"])
+        self.assertIn(f"lacks this run's nightly-next {self.pr_sha[:12]}", note)
+        self.assertIn("last pass fetch-failed", note)
+        self.assertIn("via github", note)
+        self.assertIn("Failed to connect to the proxy", note)
+        # the GitHub fallback's own error shows too, not only the proxy's
+        self.assertIn("github error: try 3: exit 128: The requested URL returned error: 403", note)
+        self.assertIn("proxy error: try 1", note)
+        self.assertIn("started a mirror pass now", note)
+
+    def test_the_kick_tool_is_the_launchagent_install_before_the_staged_copy(self) -> None:
+        home = self.dir / "home"
+        installed = home / ".local/bin/glaeda-git-mirror"
+        self.assertNotEqual(hook.mirror_kick_tool({}, home), installed)  # absent: the staged copy's path
+        installed.parent.mkdir(parents=True)
+        installed.write_text("")
+        self.assertEqual(hook.mirror_kick_tool({}, home), installed)
+        self.assertEqual(hook.mirror_kick_tool({hook.MIRROR_KICK_ENV: "/x/y"}, home), Path("/x/y"))
+
+    def test_no_kick_when_the_mirror_has_it_or_the_job_is_not_a_kept_branch_push(self) -> None:
+        for sha, ref, event in ((self.main_sha, "refs/heads/nightly-next", "push"),
+                                (self.pr_sha, "refs/pull/1/merge", "pull_request"),
+                                (self.pr_sha, "refs/heads/nightly-next", "pull_request_target"),
+                                (self.pr_sha, "refs/heads/some-lane", "push")):
+            self.assertEqual(self.kick(sha, ref, event), ("", []), (sha, ref, event))
+        self.assertEqual(self.kick(self.pr_sha, GLAEDA_GIT_SHIM="0"), ("", []))
+        (self.mirror / "glaeda-repair-pending").write_text("")
+        self.assertEqual(self.kick(self.pr_sha), ("", []))
+
+    def test_no_record_and_no_tool_still_say_so(self) -> None:
+        note, started = self.kick(self.pr_sha, **{hook.MIRROR_KICK_ENV: os.fspath(self.dir / "absent")})
+        self.assertEqual(started, [])
+        self.assertIn("no mirror record", note)
+        self.assertIn("no glaeda-git-mirror at", note)
+
+
 class SubmoduleShimTest(unittest.TestCase):
     """GIT_SHIM for submodules: a cold cmux checkout's `git submodule update` clones each submodule from the
     mirror pass's submodule mirror (glaeda-git-mirror SUBMODULES), so it sends github.com no git fetch."""
@@ -24998,6 +26421,21 @@ class SubmoduleShimTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue((self.ws / "ghostty" / "build.zig").exists())
         self.assertEqual(self.log(), ["github"])
+
+    def test_a_no_fetch_update_is_git_s_answer_and_never_a_counted_fetch(self) -> None:
+        # cmux run 46231823568 nightly-next-one: the checkout's local-only first try (https forbidden, --no-fetch)
+        # failed in the shim's mirror pass, fell to "asking github.com" and counted 1; the real update that followed
+        # came from the mirror
+        self.warm_mirror()
+        for argv in (["-c", "protocol.https.allow=never", "submodule", "update", "--init", "--force", "--no-fetch",
+                      "--recursive"], ["submodule", "update", "--init", "-N"]):
+            self.shim(*argv)
+            self.assertEqual(self.log(), [], argv)
+        done = self.shim("-c", "protocol.version=2", "submodule", "update", "--init", "--force", "--depth=1",
+                         "--recursive")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.log(), ["mirror"])
+        self.assertIn("github.com git fetches: 0", hook.git_fetch_summary(self.job_env))
 
     def test_a_submodule_already_here_sends_nothing_anywhere(self) -> None:
         self.warm_mirror()

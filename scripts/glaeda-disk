@@ -103,7 +103,9 @@ it has 40 or more, while its runner has no Runner.Worker and its git dir was qui
 into it with gc.auto=0 (cmux's nightly.yml writes it), so git never consolidates them itself.
 A runner's own _work/_temp is emptied by the runner around each job, but a job it never finished (killed, a reboot
 mid-job) leaves its scratch there: runner-temp (a pool runner) and dedicated-runner-temp take each entry once idle an
-hour, runner-temp only while its runner has no Runner.Worker; the file-command dirs and ci-derived-data's stay.
+hour, each only while its runner has no Runner.Worker (a job's pinned tools sit read-only and untouched for hours
+mid-job: a fleet Mac's dedicated runner lost $RUNNER_TEMP/job-tools 1.8 h into a probe job, 2026-11-29); the file-command
+dirs and ci-derived-data's stay.
 
 Tests leave one small scratch entry per case in the runner user's $TMPDIR (cmux-cli-socket-<uuid>,
 git-pr-<uuid>, TemporaryDirectory.<rand>, ...): tens of thousands, each under the 50 MiB item floor, so no
@@ -397,9 +399,11 @@ _EVICT_RANK = 1  # 0: this run is one the floor needs (floor_evict_wait_until), 
 _EVICT_HALTS = 0  # the yield check's calls while holding: the first (before the first deletion) never yields
 _MEASURE_BUDGET_REACHED = False
 _REFRESH_PROGRESS_KNOWN: dict[str, int] | None = None
-# A timed-out walk is left unsized and protected.  Do not relaunch the same
-# pathological walk on every scheduled pass; the next pass after the cooldown
-# retries it with fresh evidence.
+# A timed-out walk is left unsized and is not relaunched on every scheduled pass; the next pass after the cooldown
+# retries it with fresh evidence.  Unsized is not "skip": a candidate whose walk timed out (or is on that cooldown)
+# is still judged by age, ownership and every hold below, with its size unknown (size_unknown_bytes).  Under load 50-75
+# on a freestyle slot (fs-agent-lane-12, forum/1097, 2026-11-28) every candidate's 30 s walk timed out, every one was
+# dropped before judging, and the 15 min pressure pass freed 0 bytes at 97% full.
 TIMEOUT_COOLDOWN_S = 30 * 60
 TIMEOUT_STATE = HOME / ".cache/glaeda-disk/timeout-paths.json"
 _TIMED_OUT_PATHS: dict[str, float] = {}
@@ -902,6 +906,11 @@ DEDICATED_RUNNER_TEMP = "dedicated-runner-temp"
 # once idle DEFAULT_AGE_HOURS, only while that runner has no Runner.Worker (runner_job_live), like its checkout's
 # build output.
 RUNNER_TEMP_FAMILY = "runner-temp"
+# Both keep a runner's _temp while it has a Runner.Worker: age alone cannot see a live job's scratch. The 1 h idle
+# window (#2138, 2026-11-17) made the dedicated family's old "nothing here is younger than 12 h" false, and a probe
+# job's read-only $RUNNER_TEMP/job-tools went mid-job (a fleet Mac's dedicated runner, 2026-11-29: 22/22 rows
+# tools_manifest_changed, "the manifest is unreadable").
+RUNNER_TEMP_FAMILIES = (DEDICATED_RUNNER_TEMP, RUNNER_TEMP_FAMILY)
 RUNNER_TEMP_SKIP = ("_github_home", "_github_workflow", "_runner_file_commands")
 
 
@@ -1414,6 +1423,40 @@ CMUX_NEXT_DRAIN_HOOK_SHA256 = frozenset({
     "437ef961cf402a93c693170bd9c71bb1ab59467a069059467e9881b31a1fb3fb",
     "3291efc58cc15135884ac79cf75416db6fbc5e600b093f078d6546a11ac7db19",
     "a9b0e15f31397e59776c441dc9aab5971b459dedede3f0b993527d0baa9c5309",
+    "c0656b6cb5f3214deb03a4365a20c032a35c6319ddc6a63a3a24b7e87b03d535",
+    "5c5208e6088a6b5001fe4cea951de8c9c2a2f2516b025108b2b0d3ec9196152d",
+    "9f931ed199e70854a876f2a0de8679de33ad1bf551d85f96f3dbd972ae4da52d",
+    "9cf34b241be69f4c0fa1af2b69717de96cf6d15990025dbfa98d2e02de256727",
+    "d87c0c9300573ebbbebb0efbb1f535dc14e6842b0b3f81dd16aaa577156b4a88",
+    "d1cb9061f61d6fb122ec8119257042a9c045d9bb6f11f35204db44fcfca071e9",
+    "94f9f7ba96d09efd3989a7c82d1008bfb40c8ea6a083f1590ba54609ec5942b2",
+    "91e8bf0daa940545fd1b04a6382ce96ee558b5b8bd940073925266b025614bd8",
+    "6e51cd19af41e2d7a9af4c4918a90d6214a4754c5b5d0688a2a49f053a8ebd94",
+    "c51b44ea0876cb151e3ee7fe3527ba34542ca92a4f22b4b8bedd32c1545dfaa4",
+    "9f0c134b5deb51ebef23dbf5a79e56c3c353eb0af66e46465aeec9a17faabda3",
+    "acd2bd5a2d49b0e4850f3eaa1ba59fad0317be655e741e848b0422fcbfd9c90c",
+    "1649c8911fa4f44f99b4c2a722005413a8ad0553adca4607ff2f0997e2169351",
+    "bfd91a1f5e31dbe42411344e5232b8b7ad941fb49e452a5b7844a113ecc8b8ae",
+    "db9d21092e6057d114cc1f9296bb051628576b2d25d117869448c0aa632f8829",
+    "aa904ea303b749730c8914ff4e83f0ff284ea67f89c02a90e517f3c869cd80fd",
+    "d29c5c0c6610f77e0c89cc38c85b6d867340c294958094429aae7f442030be5f",
+    "1a474f2cd15cb3eb9bce2b35f5a692cb32b696ad8105576909b4a212b8904a8b",
+    "95e2a5825cdce3f71ab77837a131a6c9470c820e020046287330cac8861ea288",
+    "cc7ef1c703ddea91a49cf97735ef26abc69d64340c3e4131d233df8be3b436a4",
+    "fa6763141e528d3423289ffb922f90f0f81b8815c424fe0de0bcc5ee762be929",
+    "2be9ab497006352c007987c46d4ffc1b687a718b898c5ca0d881a96097f7cbde",
+    "c915a6f8e2dece67ccc81e19e11c128a35966c4d030ebe29ec29982d2fd3a72d",
+    "1d80d84c048fa67a852c79b43f4f60f653a98f857d8cbc2c8d136a8333631c61",
+    "f91a79c6ffe5824d57c5cab29f883f447d929dbdb0ebd03af315f9fb80bf01e2",
+    "70edaf8e93d847efbed4f1bdd01f625725f111696bc8110d21b171c14d743a6d",
+    "12a23a2c7b759de8cffbe936891abf1fb5bc4b0e0d049b61dbb6ee421ae436b6",
+    "bf361c5ef5b951037ba6ae3fd95d4e761b038aadf0f095b303600e7bb9221f04",
+    "069922c2080aef99e2471230fe1996eff0af2b2abf80181eb39ba23b73756de4",
+    "488278e77d478392abdd187401e31d174178e9357cc2f1512c9ce72890a0ecf4",
+    "6d34fa432eb27903b1ab8063528fbc9f97d97bec5862e29bff30ac354cfbc656",
+    "2f14ba574414be1148b0f0f3bd04cab787cda5afd902f540aafd5f94fe6c4b82",
+    "46a93adb1df767f0ab880081fb4f91cf79122e77395e0669621cf43b3a0d0297",
+    "f673fcf3ff0fa05157237a8018914e63bdc36eaf20e1d60b29a1ffcea1a07ecc",
 })
 CMUX_NEXT_CI_PRESERVED_NAMES = frozenset({
     "SourcePackages", "ModuleCache.noindex", "SDKStatCaches.noindex",
@@ -1503,7 +1546,8 @@ def fleet_families(ci: Path | None = None) -> list[Family]:
                            platform="macos"))
     if fams:  # root 1's store is the mini's, and the only one that holds SwiftPM scratch (cmux mini_store)
         fams.append(spm_scratch_family(fleet_stores(ci)[0]))
-    for seed_root, fid in ((CMUX_SEED_ROOT, SEED_ROOT_FAMILY), (CMUX_SECOND_SEED_ROOT, SECOND_SEED_ROOT_FAMILY)):
+    for seed_root, fid in ((CMUX_SEED_ROOT, SEED_ROOT_FAMILY), (CMUX_SECOND_SEED_ROOT, SECOND_SEED_ROOT_FAMILY),
+                           (CMUX_THIRD_SEED_ROOT, THIRD_SEED_ROOT_FAMILY)):
         packages = seed_root / "cmux/Packages"
         if (packages.is_dir() and not seed_root.is_symlink()  # a fast-tier job used the seed root here
                 and (seed_root / SEED_ROOT_MARKER).is_file()):
@@ -1786,7 +1830,12 @@ SEED_ROOT_FAMILY = "cmux-fast-tier-seed-root"
 # timeouts in 6 h (2026-11-23) had the one root held. Its own id, so apply's family-by-id map keeps each root's lock.
 CMUX_SECOND_SEED_ROOT = Path("/Users/runner/_work/cmux-2")
 SECOND_SEED_ROOT_FAMILY = "cmux-fast-tier-seed-root-2"
-SEED_ROOT_FAMILIES = (SEED_ROOT_FAMILY, SECOND_SEED_ROOT_FAMILY)
+# The third seed root (cmux owned_spm_scratch.THIRD_SEED_WORKSPACE), taken while the first two are held, only on a
+# mini whose provisioning marked it (hq build-fleet/mini-fleet.json seedRoots: ultra2). ultra2 refused 118 fast-tier
+# jobs in 7 d to 2026-11-29 with every seed root held (ci-dash jobs.csv). Its own family, under the same bound.
+CMUX_THIRD_SEED_ROOT = Path("/Users/runner/_work/cmux-3")
+THIRD_SEED_ROOT_FAMILY = "cmux-fast-tier-seed-root-3"
+SEED_ROOT_FAMILIES = (SEED_ROOT_FAMILY, SECOND_SEED_ROOT_FAMILY, THIRD_SEED_ROOT_FAMILY)
 SEED_ROOT_LOCK = ".cmux-seed-root.lock"  # owned_spm_scratch.SEED_LOCK
 # owned_spm_scratch.SEED_MARKER: provisioning marks the seed root. The nightly-next builder's runner also works in
 # /Users/runner/_work/cmux/cmux; without the marker those builds are its runner checkout's, not this family's.
@@ -2106,8 +2155,11 @@ def media_tour_stray(fam: Family, path: Path) -> bool:
 
 def item_window(fam: Family, path: Path, idle_hours: float, archived: frozenset[str] = frozenset()) -> float:
     """The idle window for one candidate: none for a build cache on a fleet mini (build_cache_unwindowed), else
-    family_item_window's."""
-    if build_cache_unwindowed(fam, path):
+    family_item_window's. A Cargo target in the live hq worker's cache on a fleet-mini pressure pass
+    (worker_build_output) is a build cache too: before this its family's 1 h window held
+    cmux-tui-target (4-14 GiB, idle 0.1-0.8 h) on cmux19-22 at 7-26 GiB free, under the 50 GiB a lent build needs,
+    while the ci_mini_reclaim pressure pass freed 0 bytes every five minutes (2026-11-29)."""
+    if build_cache_unwindowed(fam, path) or (BUILD_CACHES_UNWINDOWED and worker_build_output(fam, path)):
         return 0.0
     return family_item_window(fam, path, idle_hours, archived)
 
@@ -2231,7 +2283,8 @@ BUDGET_FAMILY_IDS = frozenset({
     "journey-fetch", "tart-vms", "lima-vms",
     # the build state no family held until 2026-11-18 (BUILD_STATE_STALE_HOURS), the folders lanes leave in the home
     # and aside trees a killed deletion left: their bytes are build leftovers whoever evicts them
-    "fleet-release-derived-data", "fleet-source-packages", "runner-leftovers", "runner-diag", "home-scratch",
+    "fleet-release-derived-data", "fleet-source-packages", "runner-leftovers", "runner-diag", "lan-cache-copies",
+    "home-scratch",
     "retired-runner", "interrupted-deletions",
 })  # RUNNER_BUILD_FAMILY, HQ_CACHE_FAMILY, the JOURNEY_SUBDIRS families, TART_VMS and LIMA_VMS, defined below (a test
 #    keeps them equal). Only a stale VM's bytes count (vm_budget_counted): a running or referenced one is no cache.
@@ -2697,6 +2750,11 @@ POLICY_DEFAULTS: dict[str, Any] = {
     # a pressure pass (under the floor) trims units unused this long instead: least recently used first by age, the
     # newest unit of every crate stem and anything open still stay. 0: the pressure pass uses cargo_stale_hours too
     "pressure_cargo_stale_hours": 1.0,
+    # a size cap on the shared Cargo targets (enforce_cargo_target_cap): a root in cargo_cap_roots over cargo_cap_gib
+    # is trimmed, oldest units first, until it is under 90% of the cap. gcp-agent-lane-21 (2026-11-27) grew
+    # ~/.cache/cargo-target by 117 GB a day with every unit inside the 6 h window. 0 or [] turns it off.
+    "cargo_cap_roots": ["~/.cache/cargo-target"],
+    "cargo_cap_gib": 48.0,
     # The fleet controller's base URL (http://host:port, over the tailnet). Set, shared-mirror-compact asks its
     # POST /v1/seeds/release before a fold deletes a mirror's packs and folds only on "ok" (seed_release_veto).
     # "" (the default): no call; the seed heartbeat that fills the controller's holder index is not built yet, so
@@ -2846,7 +2904,9 @@ def item_due(fam: "Family", idle_hours: float, window: float) -> tuple[bool, int
     jobs = jobs_since_use(fam, idle_hours)
     if fam.id in BUILD_STATE_FAMILY_IDS:  # stale only by hours untouched: a busy host's job count never shortens it
         return idle_hours >= window, None
-    if window <= 0 and build_cache_unwindowed(fam):
+    if window <= 0 and (build_cache_unwindowed(fam)
+                        or (BUILD_CACHES_UNWINDOWED and PRESSURE_WORKER_BUILD_OUTPUT
+                            and fam.id in WORKER_CACHE_FAMILY_IDS)):
         return True, jobs
     if ACTIVITY_MODE == "pressure" and fam.id in FLEET_FAMILY_IDS:
         # Pressure spends disposable hot state until the free target, even on a quiet host.
@@ -3905,9 +3965,11 @@ FLEET_RELEASE_DD = "fleet-release-derived-data"  # FLEET_ROOT/xcode/<slot>/Deriv
 FLEET_SOURCE_PACKAGES = "fleet-source-packages"  # FLEET_ROOT/{ci,ci-ios-packages}/source-packages
 RUNNER_LEFTOVERS = "runner-leftovers"  # <runner>/{bin.<v>,externals.<v>}, <runner>/_work/{_tool,_update}
 RUNNER_DIAG = "runner-diag"  # <runner>/_diag/*.log
+LAN_CACHE_COPIES = "lan-cache-copies"  # HOME/.local/state/glaeda/lan-fetch/objects/*.obj (glaeda-lan-fetch)
 RUNNER_VERSION_DIRS = ("bin.", "externals.")
 RUNNER_WORK_LEFTOVERS = ("_tool", "_update")
-BUILD_STATE_FAMILY_IDS = frozenset({FLEET_RELEASE_DD, FLEET_SOURCE_PACKAGES, RUNNER_LEFTOVERS, RUNNER_DIAG})
+BUILD_STATE_FAMILY_IDS = frozenset({FLEET_RELEASE_DD, FLEET_SOURCE_PACKAGES, RUNNER_LEFTOVERS, RUNNER_DIAG,
+                                    LAN_CACHE_COPIES})
 
 
 def runner_of_path(path: Path) -> Path | None:
@@ -3995,6 +4057,15 @@ def build_state_families(home: Path | None = None, fleet: Path | None = None) ->
                                include=("source-packages",), build_output=True,
                                min_idle_hours=BUILD_STATE_STALE_HOURS, reference_root=fleet,
                                owner="cmux CI (shared SwiftPM package store)", rebuild_minutes=5, platform="macos"))
+    # glaeda-lan-fetch's copies of the CI cache objects it fetched: the compressed form of the package stores above
+    # (2.2 GB against 6.1 GB unpacked), so a pressure pass takes the store first and the next restore unpacks the copy
+    # in a minute instead of a 3 to 11 minute fetch from the site's LAN cache host (cmux8s, 2026-11-29 03:04Z: 655 s).
+    copies = home / ".local/state/glaeda/lan-fetch/objects"
+    if copies.is_dir() and not copies.is_symlink():
+        fams.append(Family(LAN_CACHE_COPIES, copies, True, "the next restore fetches it from the LAN cache host again",
+                           files=True, min_bytes=1, min_idle_hours=BUILD_STATE_STALE_HOURS,
+                           owner="glaeda-lan-fetch (cache objects, LOCAL_COPY_BYTES)", rebuild_minutes=11,
+                           platform="macos"))
     for runner in enrolled_runners(home):
         fams.append(Family(RUNNER_LEFTOVERS, runner, True, "the runner's next self-update downloads it again",
                            include=RUNNER_VERSION_DIRS, build_output=True, min_idle_hours=BUILD_STATE_STALE_HOURS,
@@ -5402,6 +5473,54 @@ def sweep_cargo_targets(receipt: Path, roots: list[Path] | None = None, apply: b
     return out
 
 
+CARGO_CAP_FAMILY = "cargo-target-cap"
+CARGO_CAP_TARGET_SHARE = 0.9
+CARGO_CAP_STEP_HOURS = (3.0, 1.0, 0.25, 1 / 60)  # least recently used first: ever shorter unused windows
+
+
+def enforce_cargo_target_cap(receipt: Path, roots: list[Path] | None = None, cap_gib: float | None = None,
+                             apply: bool = True, halt=None, size=None) -> dict[str, Any]:
+    """The growth bound the 6 h cargo-stale pass cannot give: a shared Cargo target root (cargo_cap_roots) whose
+    bytes exceed CAP_GIB (cargo_cap_gib) is trimmed with sweep_cargo_targets over ever shorter unused windows
+    (CARGO_CAP_STEP_HOURS: oldest units first) until it is under CARGO_CAP_TARGET_SHARE of the cap. The same
+    protections hold: the newest unit of each crate stem, anything a process has open, a profile a build locks.
+    With APPLY false it only measures. Returns {roots: {path: {before, after, over}}, bytes, units}."""
+    cap_gib = float(POLICY.get("cargo_cap_gib") or 0) if cap_gib is None else cap_gib
+    out: dict[str, Any] = {"roots": {}, "bytes": 0, "units": 0}
+    if cap_gib <= 0:
+        return out
+    roots = capture_dedupe_roots(list(POLICY.get("cargo_cap_roots") or []), None) if roots is None else roots
+    size = du_bytes if size is None else size
+    cap, goal = int(cap_gib * GIB), int(cap_gib * GIB * CARGO_CAP_TARGET_SHARE)
+    for root in roots:
+        used = size(root)
+        if used is None or used <= cap:
+            continue
+        rec = out["roots"][os.fspath(root)] = {"before": used, "after": used, "over": used - cap}
+        if not apply:
+            continue
+        for hours in CARGO_CAP_STEP_HOURS:
+            res = sweep_cargo_targets(receipt, [root], halt=halt, stale_hours=hours)
+            used = max(0, used - res["bytes"])
+            out["bytes"] += res["bytes"]
+            out["units"] += res["units"]
+            rec["after"] = used
+            if used <= goal or res["stopped"]:
+                break
+    if apply and out["roots"]:
+        line = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "host": platform.node(), "family": CARGO_CAP_FAMILY,
+                "outcome": "reclaimed" if out["bytes"] else "none", "bytes": out["bytes"], "items": out["units"],
+                "cap_gib": cap_gib, "roots": out["roots"]}
+        with contextlib.suppress(OSError), receipt.open("a") as f:
+            f.write(json.dumps(line) + "\n")
+    return out
+
+
+def cargo_cap_text(res: dict[str, Any], applied: bool) -> str:
+    return "; ".join(f"  {'trimmed' if applied else 'over its cap'} {r['before'] / GIB:.1f}G -> {r['after'] / GIB:.1f}G  "
+                     f"{p} ({CARGO_CAP_FAMILY})" for p, r in res["roots"].items())
+
+
 def cargo_stale_text(res: dict[str, Any], applied: bool) -> str:
     """One line for a cargo-stale-artifacts pass: what it freed (or would free) and where most of it was."""
     top = sorted(res["by_target"].items(), key=lambda kv: -kv[1])[:3]
@@ -6263,8 +6382,14 @@ def default_families(role: str = "fleet-mini") -> list[Family]:
         # while a Go build runs) stays recent. Any git data inside keeps it, as everywhere else.
         Family("user-cache", HOME / ".cache", True, "the tool re-downloads or rebuilds it",
                # glaeda* holds glaeda-gh daemon state, the minis' native cache root, fleet-cas deployments
-               # and benchmark receipts; huggingface keeps its token; codex-runtimes is an install
-               skip=("cmux-job", "huggingface", "codex-runtimes", JOURNEY_CACHE.parts[-1]), skip_prefixes=("glaeda",),
+               # and benchmark receipts; huggingface keeps its token; codex-runtimes is an install;
+               # cmux-projection holds the keep dirs of projected wt checkouts (<owner>/<repo>/<name>-<hash>/real is
+               # the checkout's written files), owned by leo-workspace tools/wt and reclaimed by worktree_reclaim
+               # once no worktree names them. As one cache item it was uncommitted checkout state judged as a
+               # cache, and its single du (16 GB, 112 checkouts on a lane host) outran DU_TIMEOUT_S every
+               # pass: eviction_stuck on a lane host, 2026-11-29, 13.1 GB never sized or owned.
+               skip=("cmux-job", "huggingface", "codex-runtimes", "cmux-projection", JOURNEY_CACHE.parts[-1]),
+               skip_prefixes=("glaeda",),
                owner="tools (XDG cache)", rebuild_minutes=5, pressure_only=role == "devbox", platform=host_cache_platform()),
         Family("library-caches", HOME / "Library/Caches", True, "the app re-downloads or rebuilds it",
                mirror_idle_hours=CMUX_JOB_MIRROR_HOURS if mirror_host else None, mirror_include=("cmux",),
@@ -6655,6 +6780,8 @@ class Item:
     # Every item that stays says why (hold_record): what holds it, its last use, its family's window and whether it is
     # stale (idle past that window), so a dry run's "blocked" total is a list of reasons, never a bare verdict
     hold: dict[str, Any] | None = None
+    # its du walk timed out (size_timed_out): `bytes` is the family floor, a lower bound, never a measurement
+    bytes_unknown: bool = False
 
 
 @dataclass
@@ -6838,6 +6965,28 @@ def _measurement_path_allowed(path: Path) -> bool:
     # stat module does not define it on every SDK, so probe the platform value when present.
     dataless = getattr(stat, "UF_DATALESS", 0)
     return not bool(getattr(st, "st_flags", 0) & dataless)
+
+
+SIZE_UNKNOWN_REASON = (f"size unknown: its du walk timed out ({DU_TIMEOUT_S}s) or is on its {TIMEOUT_COOLDOWN_S // 60} min "
+                       "retry cooldown; judged by age and holds, counted at its family floor")
+
+
+def size_unknown_bytes(floor: int) -> int:
+    """The bytes a candidate with an unknown size counts as: its family floor (a walk that outran DU_TIMEOUT_S is
+    not a small tree), at least one byte, so it orders after measured candidates of its tier and never reads as 0."""
+    return max(1, int(floor))
+
+
+def size_timed_out(fam: Family, path: Path) -> bool:
+    """A candidate whose size is unknown because its walk timed out, not because it was never walked (a spent
+    budget) or is not measurable: it is still judged (_survey).  Only a tree on its family root's filesystem: du
+    is -x, so a timeout on another mount (a hung remote filesystem) stays unsized and is not deleted through."""
+    try:
+        if not os.path.lexists(path) or not _measurement_on_timeout_cooldown(path):
+            return False
+        return os.lstat(path).st_dev == os.stat(fam.root).st_dev
+    except OSError:
+        return False
 
 
 def _measurement_on_timeout_cooldown(path: Path) -> bool:
@@ -7786,7 +7935,11 @@ SHARED_MIRROR_DOMINANT_SHARE = 0.8
 # folds read as a 22.8 GiB an hour fetch storm (2026-11-09). Lines older than REPACKED_KEEP_S go at the next write.
 SHARED_MIRROR_REPACKED_FILE = "clone-care-repacked"
 SHARED_MIRROR_REPACKED_KEEP_S = 2 * 3600
-SHARED_MIRROR_GLOBS = (".wt-mirrors/*/*.git", "*/.wt-mirrors/*/*.git")  # wt's root is home or a folder in it
+# wt's root is home or a folder in it. tools/spotlight_noindex moved ~/Projects/.wt-mirrors to .wt-mirrors.noindex and left
+# a symlink at the old name, which shared_mirrors never follows: cmux16 (2026-11-27) held 15 GiB of mirrors, 130 packs in
+# one, and no fold ran on any host that had the rename.
+WT_MIRROR_DIRS = (".wt-mirrors", ".wt-mirrors.noindex")
+SHARED_MIRROR_GLOBS = tuple(g for d in WT_MIRROR_DIRS for g in (f"{d}/*/*.git", f"*/{d}/*/*.git"))
 # The full repack's memory: unbounded, the cmuxterm-hq mirror's took 9.6 GB resident; two threads with a
 # bounded delta window took 5.3 GB and 209 s for the same 3.5 GiB pack, a background job beside builds.
 SHARED_MIRROR_REPACK_ARGS = ("repack", "-a", "-d", "-k", "-l", "-q", "--threads=2", "--window-memory=256m")
@@ -7878,7 +8031,7 @@ SEED_PACK_NAME = re.compile(r"pack-(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 def mirror_repo(gitdir: Path) -> str:
     """owner/name of a tools/wt mirror (<root>/.wt-mirrors/<owner>/<name>.git), or ""."""
-    if gitdir.suffix != ".git" or gitdir.parent.parent.name != ".wt-mirrors":
+    if gitdir.suffix != ".git" or gitdir.parent.parent.name not in WT_MIRROR_DIRS:
         return ""
     return f"{gitdir.parent.name}/{gitdir.stem}"
 
@@ -7994,13 +8147,22 @@ def one_pack_dominates(gitdir: Path) -> bool:
     A pack with a .keep beside it counts for neither side: `repack -a` leaves it, so it can never be merged in.
     fs-agent-lane-22, 2026-11-27: a dead fetch's 1.1 GiB kept pack beside the 1.8 GiB fold pack read as 61%, so
     the cmux mirror was folded 59 times in 24 h (every 15 min, 180-600 CPU-s and up to 2.9 GB resident each on a
-    4-core, 8 GB VM) to free 26 MiB a fold; the pressure pass drove the load to 60-104."""
-    sizes = []
+    4-core, 8 GB VM) to free 26 MiB a fold; the pressure pass drove the load to 60-104.
+    In a partial clone `repack -a` writes two packs, not one: the promisor objects (a .promisor beside the pack) and
+    the rest. So the largest promisor pack and the largest other pack together are the dominant side.
+    fs-agent-lane-1, 2026-11-29: the blobless cmuxterm-hq mirror's fold left a 3.05 GB promisor pack and a 9.99 GB
+    pack; the larger read as 77%, so four small fetch packs refolded it every ~15 min (13 GB rewritten, pack-objects
+    at 1.2 GB PSS each time)."""
+    packdir = gitdir / "objects/pack"
+    largest = {False: 0, True: 0}  # by promisor
+    total = 0
     for stem in mirror_fold_packs(gitdir):
         with contextlib.suppress(OSError):
-            sizes.append((gitdir / "objects/pack" / f"{stem}.pack").stat(follow_symlinks=False).st_size)
-    total = sum(sizes)
-    return total > 0 and max(sizes) > SHARED_MIRROR_DOMINANT_SHARE * total
+            size = (packdir / f"{stem}.pack").stat(follow_symlinks=False).st_size
+            total += size
+            promisor = (packdir / f"{stem}.promisor").exists()
+            largest[promisor] = max(largest[promisor], size)
+    return total > 0 and largest[False] + largest[True] > SHARED_MIRROR_DOMINANT_SHARE * total
 
 
 def compact_wrapper(lock: Path, record: Path | None, argv: list[str]) -> list[str]:
@@ -8379,17 +8541,35 @@ SESSION_HOLD_FAMILY_IDS = LANE_TMP_FAMILY_IDS | LANE_HOME_FAMILY_IDS | {"claude-
 #   GIT_CACHE_PARTIAL_IDLE_HOURS (the cache's own STALE_PARTIAL: every live writer touches its file) and no process
 #   holds them open. Nothing reads them: git never serves a tmp pack.
 # - GIT_CACHE_MIRRORS: a whole mirror, and the crates store, under pressure only, once nothing below it changed for
-#   GIT_CACHE_MIRROR_IDLE_HOURS and no process (an upload-pack serving it, a fill) has a file open in it. The cache
-#   refills a mirror on the next miss, and only above its own disk floor (cmux-git-cache room.rs), so an evicted
-#   mirror stays away until the host has room.
+#   GIT_CACHE_MIRROR_IDLE_HOURS and no process (an upload-pack serving it, a fill) has a file open in it, and only
+#   while free space is below the cache's own refill floor, min(25% of the disk, 16 GiB) (cmux-git-cache room.rs;
+#   git_cache_floor_keep). Above that floor the cache refills an evicted mirror on its next miss, so evicting at the
+#   30% pressure band was a loop: gcp-agent-lane-13/17 rewrote a 19 GB cmux mirror every day (2026-11-28).
 GIT_CACHE_ROOT = Path("/var/cache/cmux/git-cache")
 GIT_CACHE_PARTIAL = "git-cache-partial-writes"
 GIT_CACHE_MIRRORS = "git-cache-mirrors"
 GIT_CACHE_CRATES = "git-cache-crates"
 GIT_CACHE_PARTIAL_IDLE_HOURS = 1.0
 GIT_CACHE_MIRROR_IDLE_HOURS = 0.5
+GIT_CACHE_FLOOR_PERCENT = 25  # cmux-git-cache room.rs FREE_FLOOR_PERCENT
+GIT_CACHE_FLOOR_MAX_BYTES = 16 * 1024**3  # room.rs FREE_FLOOR_MAX_GIB
+
+
+def git_cache_floor_bytes(total: int) -> int:
+    return min(total * GIT_CACHE_FLOOR_PERCENT // 100, GIT_CACHE_FLOOR_MAX_BYTES)
+
+
 GIT_CACHE_OWNER = "cmux host git-cache (leo-workspace tools/lane_vm_git_cache.py)"
 ACPMUX_DEAD_STATUSES = frozenset({"closed"})  # acpmux's own: a closed session's folder goes at its purge
+# A session no turn runs in (acpmux's `idle`: hibernated, no agent process; `ready`: its turn ended) keeps its TMPDIR
+# only while something below it changed in RESTING_SESSION_TMP_IDLE_HOURS: acpmux makes the folder again when the session
+# resumes (session_tmp.rs), so it is scratch by contract either way. Only `closed` went before, and acpmux closes few:
+# A lane VM, 2026-11-29: 175 of 185 session folders (68 GB) were idle or ready sessions'
+# (105 idle, 54 ready, 16 running of 610 listed), so the pressure pass freed 0.0G of the family and four lane VMs sat
+# over their disk target or below their floor for up to 20 h. A running process whose
+# ACPMUX_SESSION_ID or TMPDIR names the folder still holds it (session_env, below): a `ready` session's live agent.
+ACPMUX_RESTING_STATUSES = frozenset({"idle", "ready"})
+RESTING_SESSION_TMP_IDLE_HOURS = 12.0
 SESSION_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 SESSION_ENV_KEYS = ("ACPMUX_SESSION_ID",)
 SESSION_TMP_ENV_KEYS = ("TMPDIR", "ACPMUX_SESSION_TMPDIR")
@@ -8577,8 +8757,13 @@ def session_hold(fam: Family, path: Path, cmds: str, fresh: bool = False) -> str
         row = next((r for r in rows if r.get("sessionId") == name), None)
         if row is None:
             return "a session acpmux does not list: liveness unknown"
-        if row.get("status") not in ACPMUX_DEAD_STATUSES:
-            return f"acpmux session {row.get('name') or name} is {row.get('status') or 'in an unknown state'}"
+        status = row.get("status")
+        if status not in ACPMUX_DEAD_STATUSES and not (
+                status in ACPMUX_RESTING_STATUSES
+                and time.time() - deep_newest_mtime(path) >= RESTING_SESSION_TMP_IDLE_HOURS * 3600):
+            why = f"acpmux session {row.get('name') or name} is {status or 'in an unknown state'}"
+            return why + (f" and its TMPDIR changed within {RESTING_SESSION_TMP_IDLE_HOURS:g} h"
+                          if status in ACPMUX_RESTING_STATUSES else "")
     if fam.id == "claude-scratchpad":
         for r in rows:
             if r.get("agentSessionId") == name and r.get("status") not in ACPMUX_DEAD_STATUSES:
@@ -8647,11 +8832,13 @@ def git_outside_index(fresh: bool = False) -> list[tuple[str, str, str]]:
                 out.append((co, target, "a checkout's .git file points into it"))
         elif dotgit.is_dir():
             out += [(co, alt, "a checkout borrows its objects (alternates)") for alt in _alternates(dotgit)]
-    mirrors = HOME / "Projects/.wt-mirrors"
-    for depth in ("*", "*/*", "*/*/*"):
-        for g in glob.glob(os.fspath(mirrors / depth)):
-            if g.endswith(".git") and os.path.isdir(g):
-                out += [(g, alt, "a wt mirror borrows its objects (alternates)") for alt in _alternates(Path(g))]
+    for mirrors in (HOME / "Projects" / d for d in WT_MIRROR_DIRS):
+        if mirrors.is_symlink():
+            continue  # .wt-mirrors points at .wt-mirrors.noindex: read once, through the real folder
+        for depth in ("*", "*/*", "*/*/*"):
+            for g in glob.glob(os.fspath(mirrors / depth)):
+                if g.endswith(".git") and os.path.isdir(g):
+                    out += [(g, alt, "a wt mirror borrows its objects (alternates)") for alt in _alternates(Path(g))]
     _GIT_OUTSIDE_INDEX = out
     return out
 
@@ -10226,7 +10413,7 @@ def git_loss(path: Path) -> str:
         common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
         if common is None or os.path.realpath(common.strip()).startswith(os.path.realpath(path) + "/"):
             return "repository inside the worktree"
-        if os.path.lexists(os.path.join(own.strip(), "locked")):
+        if worktree_locked(own.strip()):
             return "locked worktree"
         # refs/bisect and refs/worktree belong to the worktree and go with it
         refs = git("for-each-ref", "--count=1", "--contains", "HEAD", "--format=%(refname)",
@@ -11588,13 +11775,47 @@ def _gone_record_is_empty(gitdir: Path, tree: Path) -> bool:
             return False
         if named != tree:
             continue
-        if os.path.lexists(rec / "locked"):
+        if worktree_locked(rec):
             return False
         tips = local_tips(rec, worktree_only=True)
         if tips is None:
             return False
         return True  # its commits: reachable, or bundled by bundle_unpushed with the repository's own
     return False
+
+
+def _orphaned_inside(dotgit: Path, inside: str) -> bool:
+    """A .git file whose gitdir is missing and named a path inside the item (inside: its real path plus /)."""
+    if not dotgit.is_file():
+        return False
+    try:
+        text = dotgit.read_text(errors="replace").strip()
+    except OSError:
+        return False
+    if not text.startswith("gitdir:"):
+        return False
+    named = text.split(":", 1)[1].strip()
+    if not os.path.isabs(named):
+        named = os.path.join(os.fspath(dotgit.parent), named)
+    named = moved_git_path(os.path.normpath(named))
+    if os.path.lexists(named):
+        return False
+    return (os.path.realpath(named) + "/").startswith(inside)  # moved_git_path: at the renamed-aside path
+
+
+def _checkouts_below(root: Path) -> list[Path] | None:
+    """Every checkout below root's own directories (root holds a .git, so checkouts(root) stops at it)."""
+    found: list[Path] = []
+    try:
+        with os.scandir(root) as it:
+            subdirs = [Path(e.path) for e in it if e.name != ".git" and e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return None
+    for d in subdirs:
+        if (inner := checkouts(d, NESTED_DEPTH, NESTED_BUDGET, strict=True)) is None:
+            return None
+        found += inner
+    return found
 
 
 def mirror_repos(path: Path, external: dict[str, tuple[Path, list[str]]] | None = None
@@ -11625,6 +11846,16 @@ def mirror_repos(path: Path, external: dict[str, tuple[Path, list[str]]] | None 
             continue
         if dotgit.is_symlink():
             return f"{where}: .git is a symlink", {}, []
+        if _orphaned_inside(dotgit, inside):
+            # Its .git file names a git dir inside this item that is gone: the item's own repository was deleted,
+            # and git holds nothing of this tree any more, so it is plain files. A real checkout below it is still
+            # judged. cmux21 kept /Users/Shared/cmux-build-fleet/cache/hot-verify (2.8 GiB) as blocked:bundle-failed
+            # on every pass: daemon-src's .git named hot-verify/cmux/.git/worktrees/daemon-src, and hot-verify/cmux
+            # was gone, so `git status` there failed (2026-11-29).
+            if (inner := _checkouts_below(root)) is None:
+                return f"{where}: too deep or large to find every checkout below its orphaned worktree", {}, []
+            queue += inner
+            continue
         trees.append(root)  # its uncommitted work is archive_mirror's (archive_work_tree)
         if (inner := _ignored_checkouts(root)) is None:
             return f"{where}: too deep or large to find every checkout in its ignored files", {}, []
@@ -11643,11 +11874,13 @@ def mirror_repos(path: Path, external: dict[str, tuple[Path, list[str]]] | None 
         common = git_common_dir(root)
         if not common:
             return f"{where}: unreadable worktree", {}, []
-        if os.path.lexists(os.path.join(own.strip(), "locked")):  # as git_loss: wherever its repository is
+        if worktree_locked(own.strip()):  # as git_loss: wherever its repository is
             return f"{where}: locked worktree", {}, []
         if (os.path.realpath(common) + "/").startswith(inside):
             gitdirs[os.path.realpath(common)] = Path(common)
             continue
+        if os.path.lexists(os.path.join(own.strip(), "locked")):
+            continue  # a seed's lock (worktree_locked let it through): its owner re-creates it, so its reflog keeps nothing
         tips = local_tips(Path(own.strip()), worktree_only=True)
         if tips and external is not None:
             tips = _present_commits(Path(common), tips)  # a reflog entry gc already took is lost already
@@ -11729,6 +11962,43 @@ def mount_below(path: Path, budget: int = MOUNT_WALK_BUDGET) -> str:
     return ""
 
 
+# The reasons a seed tree's worktree is git-locked with, so git never prunes it: tools/wt's BASE_REASON ("wt base: the
+# tree new checkouts clone copy-on-write; nobody works here") and cmux's worktree seed ("cmux-worktree seed: clean
+# checkout new worktrees clone; never edit it"). Both say nobody works there and both are rebuilt by their owner.
+WT_SEED_LOCK_PREFIXES = ("wt base:", "cmux-worktree seed:")
+
+
+def worktree_locked(gitdir) -> bool:
+    """Whether a linked worktree's git dir holds a lock that means someone works there. A wt base's own lock
+    (wt registers each copy-on-write seed tree under it so git does not prune it, and says nobody works there) is
+    no hold: cmux16's ~/Library/Caches/cmux-worktree-seed/<key> was blocked:bundle-failed on it every pass, 63 h
+    idle (2026-11-27), because a wt-locked worktree read as unbundleable. A `wt new` still checking out holds
+    "wt new: checking out" and a person's own lock keeps whatever reason it has: both still hold."""
+    lock = Path(gitdir) / "locked"
+    try:
+        return not lock.read_text(errors="replace").strip().startswith(WT_SEED_LOCK_PREFIXES)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def prune_removed_seed_records(common: str) -> None:
+    """git worktree prune, after dropping the lock of each record whose tree is gone and whose lock is a seed's
+    (worktree_locked): prune never drops a locked record, and the owner's next `git worktree add` of the seed's
+    path then refuses on the missing-but-locked one."""
+    with contextlib.suppress(OSError):
+        for rec in Path(common, "worktrees").iterdir():
+            try:
+                tree = Path((rec / "gitdir").read_text().strip()).parent
+            except (OSError, ValueError):
+                continue
+            if not os.path.lexists(tree) and (rec / "locked").is_file() and not worktree_locked(rec):
+                with contextlib.suppress(OSError):
+                    (rec / "locked").unlink()
+    subprocess.run(["git", "--git-dir", common, "worktree", "prune"], capture_output=True, timeout=60)
+
+
 def mount_below_why(why: str) -> str:
     """why when it is one of mount_below's answers (a tree kept for what is below it, not a failed bundle), else ""."""
     return why if why.startswith(("another filesystem is mounted below it", "too large to rule out another",
@@ -11776,10 +12046,17 @@ def external_unbundled(now: dict[str, tuple[Path, list[str]]], bundled: dict[str
 
 BUNDLE_FAILURE_RETRY_S = 12 * 3600  # a tree whose bundle failed is not bundled again for this long unless it changes
 NETWORK_FAILURE_RETRY_S = 3600  # sooner when a remote did not answer: a slow uplink or a timeout passes
+# Failures that say nothing about the tree, so an hour, not 12 h: a remote that did not answer, and git's
+# pack-objects dying under the pass (killed by memory pressure, or out of space mid-write on a full disk, which
+# relief_room's estimate did not foresee). cmux21, 2026-11-28 23:20Z: ~/swap-proof.8x08VX's bundle failed "error:
+# pack-objects died" at 13 GiB free and the 3.0 GiB tree was kept 12 h, while the same `git bundle create` passed by
+# hand at 01:32Z; the host sat under its gui runner's 15.3 GiB listen floor all that time, so its Screen
+# Recording-granted gui runner (cmux21-glaeda-10) stayed offline and every screen-share probe pick skipped it.
+TRANSIENT_BUNDLE_FAILURES = (" did not answer", "pack-objects died")
 
 
 def bundle_failure_retry_s(why: str) -> int:
-    return NETWORK_FAILURE_RETRY_S if " did not answer" in why else BUNDLE_FAILURE_RETRY_S
+    return NETWORK_FAILURE_RETRY_S if any(m in why for m in TRANSIENT_BUNDLE_FAILURES) else BUNDLE_FAILURE_RETRY_S
 
 
 def bundle_failures_path() -> Path:
@@ -12277,9 +12554,8 @@ def job_busy(fam: Family, path: Path) -> bool:
         # slots (cmux13s, 2026-10-27: 24.4 GiB "in-use" with no tour there). Its in-use signals are the tour tag
         # lock (media_tour_tag_held) and the process, cwd and open-file evidence every item gets.
         return False
-    if fam.id == DEDICATED_RUNNER_TEMP:  # a job's scratch can be wider than the budget; a running job is seen by
-        return False                     # its processes and open files, and nothing here is younger than 12 h
-    if fam.id == RUNNER_TEMP_FAMILY:  # as above; its runner's Runner.Worker is its in-use signal
+    if fam.id in (DEDICATED_RUNNER_TEMP, RUNNER_TEMP_FAMILY):  # a job's scratch can be wider than the budget; its
+        return False                                           # runner's Runner.Worker is its in-use signal
         return False
     if fam.id == CMUX_NEXT_CI_FAMILY and (path in cmux_next_ci_state_roots(fam.root)
                                          or cmux_next_ci_host_root(fam, path) or cmux_next_ci_tui_tree(fam, path)):
@@ -13001,6 +13277,25 @@ def pressure_measure_budget_s() -> float:
 # step stops on its halt there: what was measured is in the snapshot, so the next pass goes on from it.
 RUN_DEADLINE_ENV = "HYGIENE_RUN_DEADLINE"
 RUN_DEADLINE_MARGIN_S = 60.0
+# A pass length in seconds (GLAEDA_DISK_PASS_S, as scripts/disk-pressure.sh reads it): with no caller deadline set,
+# the run takes now + it as its RUN_DEADLINE_ENV. systemd's glaeda-disk-pressure.service sets it below its
+# TimeoutStartSec, which otherwise kills the pass mid-walk before it deletes: a loaded lane VM, 2026-11-29, three
+# passes in a row reached the measure budget at 25 min and were killed at 30 with nothing freed, 30 GB free.
+PASS_S_ENV = "GLAEDA_DISK_PASS_S"
+
+
+def adopt_pass_deadline(env=os.environ, now: float | None = None) -> bool:
+    """Set RUN_DEADLINE_ENV from PASS_S_ENV when the caller set a pass length but no deadline; True when it did."""
+    if (env.get(RUN_DEADLINE_ENV) or "").strip():
+        return False
+    try:
+        pass_s = float(env.get(PASS_S_ENV) or "")
+    except ValueError:
+        return False
+    if not math.isfinite(pass_s) or pass_s <= 0:
+        return False
+    env[RUN_DEADLINE_ENV] = f"{(time.time() if now is None else now) + pass_s:.0f}"
+    return True
 
 
 def run_deadline_left(now: float | None = None) -> float | None:
@@ -13385,9 +13680,11 @@ def _survey(families, idle_hours, min_bytes, known, evidence, defer_bulk=False,
     global _REFRESH_PROGRESS_KNOWN
     if _REFRESH_PROGRESS_KNOWN is not None:
         _REFRESH_PROGRESS_KNOWN = dict(known)
-    work = [(fam, path) for fam, path in work if str(path) in known]
-    sizes = [known[str(path)] for _, path in work]
+    unknown = {str(path) for fam, path in work if str(path) not in known and size_timed_out(fam, path)}
+    work = [(fam, path) for fam, path in work if str(path) in known or str(path) in unknown]
     floors = [min_bytes if fam.min_bytes is None else fam.min_bytes for fam, _ in work]
+    sizes = [known[str(path)] if str(path) not in unknown else size_unknown_bytes(floor)
+             for (_, path), floor in zip(work, floors)]
     judge_deadline = deadline if judge_deadline is None else judge_deadline
     if judge_deadline is None:
         idles: list[float | None] = [(now - item_mtime(fam, path)) / 3600
@@ -13431,7 +13728,8 @@ def _survey(families, idle_hours, min_bytes, known, evidence, defer_bulk=False,
                 reasons.append(busy_reason)
         if fam.id == RUNNER_BUILD_FAMILY and not blind and (why := runner_job_live(fam.root.parent, cmds)):
             reasons.append(why)
-        if fam.id == RUNNER_TEMP_FAMILY and not blind and (why := runner_job_live(runner_temp_runner(fam), cmds)):
+        if (fam.id in RUNNER_TEMP_FAMILIES and not blind
+                and (why := runner_job_live(runner_temp_runner(fam), cmds))):
             reasons.append(why)
         if fam.id == RUNNER_ROOT_ADMISSION and not blind and (why := runner_root_job_live(path, cmds)):
             reasons.append(why)
@@ -13514,6 +13812,9 @@ def _survey(families, idle_hours, min_bytes, known, evidence, defer_bulk=False,
             verdict = "report-only"
         elif reasons:
             verdict = "in-use"
+        elif why := git_cache_floor_keep(fam):
+            verdict = "kept"
+            reasons.append(why)
         elif fam.retired_only and not owner_retired(fam) and not worker_build_output(fam, path):
             verdict = "report-only"
         elif keep:
@@ -13579,8 +13880,10 @@ def _survey(families, idle_hours, min_bytes, known, evidence, defer_bulk=False,
             reasons.append(f"a checkout of build-worker step {steps}, which ended (its step directory is gone)")
         if policy_note:
             reasons.append(policy_note)
+        if sp in unknown:
+            reasons.append(SIZE_UNKNOWN_REASON)
         fields = (fam.id, sp, size, round(idle, 1), verdict, reasons, jobs,
-                  platform_label(fam), hold_record(fam, verdict, reasons, idle, window, due))
+                  platform_label(fam), hold_record(fam, verdict, reasons, idle, window, due), sp in unknown)
         items.append(WebUpdateArchiveItem(*fields, identity=web_archives[path])
                      if fam.id == WEB_UPDATE_ARCHIVES else Item(*fields))
     items.sort(key=lambda i: i.bytes, reverse=True)
@@ -13590,6 +13893,32 @@ def _survey(families, idle_hours, min_bytes, known, evidence, defer_bulk=False,
 def free_bytes(path: Path) -> tuple[int, int]:
     u = shutil.disk_usage(path)
     return u.free, u.total
+
+
+def git_cache_free() -> tuple[int, int]:
+    return free_bytes(GIT_CACHE_ROOT)
+
+
+def git_cache_floor_keep(fam: "Family") -> str:
+    """A whole git-cache mirror (or the crates store) stays while its disk is above the cache's own fill floor.
+
+    The cache refills a missing mirror whenever free space after the fill stays above floor_bytes(total) =
+    min(25% of the disk, 16 GiB) (cmux-tui crates/cmux-git-cache room.rs). A pressure run evicts at 30% free, far
+    above that floor on any disk over ~53 GiB, so it deleted the 19 GB manaflow-ai/cmux mirror, the next clone
+    refilled it, and the next run deleted it again: gcp-agent-lane-13 +19.7 GB/day, gcp-agent-lane-17 +20.4 GB/day
+    of git-cache writes (2026-11-28). Evicting only below the floor gives back exactly what the cache would refuse
+    to refill, so an evicted mirror stays away and a kept one costs only its incremental fetches."""
+    if fam.id not in (GIT_CACHE_MIRRORS, GIT_CACHE_CRATES):
+        return ""
+    try:
+        free, total = git_cache_free()
+    except OSError:
+        return ""
+    floor = git_cache_floor_bytes(total)
+    if free > floor:
+        return (f"git cache: {free / GIB:.1f}G free is above its refill floor {floor / GIB:.1f}G "
+                "(room.rs), so evicting it only buys a refill")
+    return ""
 
 
 def filesystem_receipt_state(fss: list[Fs] | dict[int, Fs]) -> list[dict[str, Any]]:
@@ -16771,7 +17100,7 @@ def apply(items: list[Item], families: dict[str, Family], receipt: Path,
             cwds = open_index(opened)
         if fam.build_output and fam.root.is_relative_to(FLEET_CI):
             cmds = command_lines() or cmds
-        if fam.id in (RUNNER_BUILD_FAMILY, RUNNER_TEMP_FAMILY, NIGHTLY_NEXT_FAMILY) or fam.app_clones:
+        if fam.id in (RUNNER_BUILD_FAMILY, *RUNNER_TEMP_FAMILIES, NIGHTLY_NEXT_FAMILY) or fam.app_clones:
             # the runner may have taken a job since the survey (its Runner.Worker shows in a fresh ps), or an
             # app may have started from a clone: a running app names only its installed path, so ps it is
             cmds = command_lines()
@@ -16820,7 +17149,7 @@ def apply(items: list[Item], families: dict[str, Family], receipt: Path,
         elif (cmux_next_ci_busy(fam, p, cwds, cmds)
                 or (fam.id == INTERRUPTED and cmux_next_ci_aside_busy(p, cwds, cmds))
                 or (fam.id == RUNNER_BUILD_FAMILY and runner_job_live(fam.root.parent, cmds))
-                or (fam.id == RUNNER_TEMP_FAMILY and runner_job_live(runner_temp_runner(fam), cmds))
+                or (fam.id in RUNNER_TEMP_FAMILIES and runner_job_live(runner_temp_runner(fam), cmds))
                 or (fam.id == RUNNER_ROOT_ADMISSION and runner_root_job_live(p, cmds))
                 or (fam.id == NIGHTLY_NEXT_FAMILY and nightly_next_runner_busy(p, cmds))
                 or (fam.app_clones and app_clone_running(p, cmds))
@@ -16880,7 +17209,7 @@ def apply(items: list[Item], families: dict[str, Family], receipt: Path,
             outcome = "blocked:uncommitted" if dirty else "blocked:mount" if mounted else "blocked:bundle-failed"
             i.reasons.append(bundled[0])
             if not dirty and not mounted:
-                remember_bundle_failure(i.path, item_mtime(fam, p), bundled[0], i.bytes)
+                remember_bundle_failure(i.path, item_mtime(fam, p), bundled[0], None if i.bytes_unknown else i.bytes)
                 RUN.setdefault("bundle_failed", []).append(i.path)
                 print(f"glaeda-disk: ALERT: kept {i.path}: bundling its unpushed git work failed: {bundled[0]}",
                       file=sys.stderr)
@@ -16959,8 +17288,7 @@ def apply(items: list[Item], families: dict[str, Family], receipt: Path,
                             if bdev in budget_left:
                                 budget_left[bdev] -= took  # anything a budget family gives back counts toward it
                 if common:  # drop the deleted worktree's record from its repository
-                    subprocess.run(["git", "--git-dir", common, "worktree", "prune"],
-                                   capture_output=True, timeout=60)
+                    prune_removed_seed_records(common)
             except SlotTaken as e:
                 outcome = "changed:in-use"
                 if str(e):
@@ -19295,6 +19623,10 @@ def _main_impl(argv: list[str] | None = None) -> int:
             RUN["cargo_stale_gib"] = round(cargo_stale_freed / GIB, 1)
             if cargo_stale["units"] or cargo_stale["stopped"]:
                 print(cargo_stale_text(cargo_stale, applied=True))
+            cargo_cap = enforce_cargo_target_cap(a.receipt, halt=halt)
+            cargo_stale_freed += cargo_cap["bytes"]
+            if cargo_cap["roots"]:
+                print(cargo_cap_text(cargo_cap, applied=True))
         logical_released = (stale_marker_released + cas_budget_freed + cargo_stale_freed
                             + apply_pass([i for i in items if id(i) not in last]))
         # A drained runner is explicitly held by cmux_mini_fix; once its listener and worker
@@ -19988,6 +20320,7 @@ def _logged_main(args: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Run the disk command, bounding only the owned background refresh process."""
     args = list(sys.argv[1:] if argv is None else argv)
+    adopt_pass_deadline()
     if "--census" in args:
         return census_main(args)
     if "--root-census" in args:

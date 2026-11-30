@@ -141,6 +141,7 @@ import math
 import os
 import platform
 import plistlib
+import pwd
 import re
 import select
 import shlex
@@ -276,7 +277,7 @@ def disk_low_turn(capacity_dir: Path, worker: int, lock_wait_s: float | None = N
     try:
         capacity_dir.mkdir(parents=True, exist_ok=True)
         share_fleet_path(capacity_dir)
-        lock = os.open(capacity_dir / f"{DISK_LOW}.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        lock = open_ledger(capacity_dir / f"{DISK_LOW}.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     except OSError as error:
         return f"cannot open the disk ledger ({type(error).__name__})"
     try:
@@ -414,6 +415,204 @@ def share_fleet_fd(fd: int, path: Path | str) -> bool:
         return True
     except OSError:
         return False
+
+
+# LEDGER_SELF_HEAL (manaflow-ai/cmuxterm-hq#16180): a second account can create one
+# capacity file before the runner does.  Waiting cannot repair EACCES/EPERM, but the
+# runner can safely replace a regular file when its directory is ours.  The old inode
+# is kept as a hard link so an operator can inspect it; the named path is replaced by
+# one atomic rename and is never absent.  This is deliberately a narrow helper: it
+# never follows links, changes a directory, or guesses that another account's tool is
+# idle.
+LEDGER_SELF_HEAL_MARK = "(LEDGER_SELF_HEAL)"
+LEDGER_SELF_HEAL_GUARD = ".glaeda-ledger-self-heal.lock"
+LEDGER_SELF_HEAL_ERRNOS = frozenset({errno.EACCES, errno.EPERM})
+LEDGER_SELF_HEAL_TOOLS = ("glaeda", "with-host-lock", "runner-hook")
+
+
+def _ledger_path(path: Path | str) -> tuple[Path, Path] | None:
+    """Return (path, parent) only for a non-symlink path below FLEET_DIR."""
+    candidate = Path(path)
+    try:
+        # Check the spelling before resolving it: realpath() would otherwise hide a
+        # symlinked parent and let a path escape the runner-owned fleet tree.
+        if candidate.is_symlink() or candidate.parent.is_symlink():
+            return None
+        fleet = Path(os.path.realpath(FLEET_DIR))
+        parent = Path(os.path.realpath(candidate.parent))
+        if parent != fleet and fleet not in parent.parents:
+            return None
+        if not parent.is_dir():
+            return None
+        return candidate, parent
+    except OSError:
+        return None
+
+
+def _ledger_owner(st: os.stat_result) -> str:
+    try:
+        return pwd.getpwuid(st.st_uid).pw_name
+    except (KeyError, OSError):
+        return f"uid{st.st_uid}"
+
+
+def _ledger_other_tool() -> str | None:
+    """Return a reason when ps cannot be trusted or another account has a fleet tool running."""
+    try:
+        table = subprocess.run([PS, "-Aww", "-o", "pid=,uid=,command="], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return "ps could not be read"
+    if table.returncode != 0 or not table.stdout.strip():
+        return "ps could not be read"
+    uid = os.getuid()
+    for line in table.stdout.splitlines():
+        fields = line.strip().split(None, 2)
+        if len(fields) < 3:
+            continue
+        try:
+            pid, owner = int(fields[0]), int(fields[1])
+        except ValueError:
+            continue
+        if pid == os.getpid() or owner == uid:
+            continue
+        command = fields[2]
+        if any(tool in command for tool in LEDGER_SELF_HEAL_TOOLS):
+            return f"another account's fleet tool is running (pid {pid})"
+    return None
+
+
+def _ledger_acl(path: Path) -> tuple[bool, list[str]]:
+    """Read explicit macOS ACL entries; Linux has no ls -le ACL stream to preserve."""
+    if sys.platform != "darwin":
+        return True, []
+    try:
+        listing = subprocess.run(["/bin/ls", "-led", os.fspath(path)], stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False, []
+    lines = listing.stdout.splitlines()
+    if listing.returncode != 0 or not lines:
+        return False, []
+    if "+" not in lines[0].split(None, 1)[0]:
+        return True, []
+    entries = [line.split(": ", 1)[1] for line in lines[1:] if ": " in line]
+    return (bool(entries), entries)
+
+
+def heal_ledger_file(path: Path | str, error: OSError | None = None) -> bool:
+    """Swap one runner-owned replacement for an inaccessible foreign ledger file.
+
+    True means the named path was replaced and the caller may retry once. False means
+    the refusal is intentional (or another runner already healed it).
+    """
+    candidate = _ledger_path(path)
+    if error is not None and error.errno not in LEDGER_SELF_HEAL_ERRNOS:
+        return False
+    if candidate is None:
+        return False
+    target, parent = candidate
+    reason = _ledger_other_tool()
+    if reason:
+        print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: {reason}", file=sys.stderr)
+        return False
+    try:
+        guard = os.open(parent / LEDGER_SELF_HEAL_GUARD, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: cannot lock directory ({type(exc).__name__})",
+              file=sys.stderr)
+        return False
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        try:
+            st = os.lstat(target)
+            parent_st = os.stat(parent, follow_symlinks=False)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid == os.getuid():
+            return False  # another runner healed it, or the path is not safe to replace
+        if parent_st.st_uid != os.getuid() or not stat.S_ISDIR(parent_st.st_mode):
+            print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: runner does not own its directory",
+                  file=sys.stderr)
+            return False
+        acl_ok, acl_entries = _ledger_acl(target)
+        if not acl_ok:
+            print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: ACL could not be read",
+                  file=sys.stderr)
+            return False
+        aside_base = parent / f"{target.name}.{_ledger_owner(st)}-owned.{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}"
+        aside = aside_base
+        for suffix in range(100):
+            if not aside.exists():
+                break
+            aside = parent / f"{aside_base.name}.{suffix + 1}"
+        else:
+            return False
+        try:
+            os.link(target, aside, follow_symlinks=False)
+        except OSError as exc:
+            print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: cannot keep aside ({type(exc).__name__})",
+                  file=sys.stderr)
+            return False
+        temporary: Path | None = None
+        try:
+            fd, name = tempfile.mkstemp(prefix=f".{target.name}.self-heal-", dir=os.fspath(parent))
+            temporary = Path(name)
+            # Lock files normally have no payload; preserve bytes when the caller can read them.
+            try:
+                with open(target, "rb") as source, os.fdopen(fd, "wb") as dest:
+                    shutil.copyfileobj(source, dest)
+            except OSError:
+                os.close(fd)
+            os.chmod(temporary, stat.S_IMODE(st.st_mode), follow_symlinks=False)
+            try:
+                os.chown(temporary, os.getuid(), st.st_gid, follow_symlinks=False)
+            except OSError:
+                # A shared group is part of the protocol; do not silently drop it.
+                raise
+            for entry in acl_entries:
+                applied = subprocess.run(["/bin/chmod", "+a", entry, os.fspath(temporary)],
+                                         stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                         timeout=3, check=False)
+                if applied.returncode != 0:
+                    raise OSError(errno.EPERM, "cannot copy ACL")
+            # Review follow-up on #2633 (F1): the check above ran before this guard was taken, so a fleet tool of
+            # another account started since (during the guard wait, the link or the copy) would have the inode it
+            # locks swapped out from under it. Read ps again under the guard, right before the one atomic step.
+            reason = _ledger_other_tool()
+            if reason:
+                temporary.unlink()
+                temporary = None
+                with contextlib.suppress(OSError):
+                    aside.unlink()
+                print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: {reason} (under the guard)",
+                      file=sys.stderr)
+                return False
+            os.replace(temporary, target)
+            temporary = None
+        except OSError as exc:
+            if temporary is not None:
+                with contextlib.suppress(OSError):
+                    temporary.unlink()
+            print(f"{PREFIX}: not healing the ledger file {target} {LEDGER_SELF_HEAL_MARK}: {type(exc).__name__}", file=sys.stderr)
+            return False
+        print(f"{PREFIX}: healed the ledger file {target} {LEDGER_SELF_HEAL_MARK}: it was {_ledger_owner(st)}'s, not this runner's, so it is now {aside}",
+              flush=True)
+        return True
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(guard, fcntl.LOCK_UN)
+        os.close(guard)
+
+
+def open_ledger(path: Path | str, flags: int, mode: int = 0o644) -> int:
+    """Open a ledger path, healing one safe foreign-owner EACCES/EPERM case and retrying once."""
+    try:
+        return os.open(path, flags, mode)
+    except OSError as error:
+        if error.errno not in LEDGER_SELF_HEAL_ERRNOS or not heal_ledger_file(path, error):
+            raise
+        return os.open(path, flags, mode)
 
 
 RESERVATION = f"{FLEET_DIR}/reservation.json"
@@ -557,6 +756,17 @@ SIGNING_JOBS = (("nightly.yml", "promote-nightly-next"), ("nightly.yml", "build-
                 # like the rest, so the trust rule (only nightly.yml at refs/heads/nightly-next reaches the
                 # signer) is unchanged; it adds no secret and no entitlement. continue-on-error in the workflow.
                 ("nightly.yml", "sign-live-code-variant"),
+                # NIGHTLY_NEXT_PKG (cmux nightly.yml nightly-next-pkg; cmux scripts/ci/signing_runner.py lists it):
+                # "Finish a published nightly-next build" packages, signs and notarizes the published app's .pkg
+                # on glaeda-trusted-next-signing with the release-next keychain. Missing here, every Finish dispatch
+                # was refused ("NEXT nightly needs its exact nightly.yml signing job push or dispatch"; cmux run
+                # 46100308507, 2026-11-28, and each one since 2026-11-25). CMUX_SIGNING_JOBS below is the guard.
+                ("nightly.yml", "nightly-next-pkg"),
+                # NIGHTLY_NEXT_HEDGE (cmux#63757, cmux scripts/ci/signing_runner.py lists it): the hedge compile on
+                # the other signer Mac. It signs nothing and gets no signing secret, but it is nightly.yml's own job on
+                # nightly-next, routed to glaeda-trusted-next-signing and holding the whole Mac like nightly-next-one.
+                # Missing here, every hedge was refused at "Set up runner" (cmux run 46264162060, 0/6 since 11-28).
+                ("nightly.yml", "nightly-next-hedge"),
                 # AUTO_RESUME (below trusted_refusal): the classic continuation's key-holding jobs that do
                 # work. Its three jobs that only wait on Apple's notary queue are not here: they are light
                 # (AUTO_RESUME_POLL_JOBS), because an exclusive class has no bound on how long a job runs and
@@ -573,6 +783,17 @@ SIGNING_JOBS = (("nightly.yml", "promote-nightly-next"), ("nightly.yml", "build-
 # its own (cmux at e46f9264703d).
 TREE_BUILD_CALLERS = ("cmux-tui-artifacts.yml", "cmux-tui-nightly.yml", "cmux-tui-release.yml",
                       "macos-cross-parity.yml")
+# The workflows whose jobs run cmux's step table (ci/steps.toml through pr-pipeline.yml or its batch copies): pr-router.yml
+# per PR, and cmux-next-post-merge.yml, whose pr-pipeline-{mac,ios}-batch legs (cmux-next-pr-pipeline-*-batch.yml)
+# key their `mac` and `ios` jobs by it. Listed only under pr-router.yml, the batch's `mac` was a compile: on 2026-11-28
+# cmux run 46164328032's mac leg waited 165 min for persistent-dd on cmux11s-mac-mini-glaeda-4 (held by a readback
+# on glaeda-7) and was cancelled by its job timeout, holding the feat-cmux-next batch (and every base-red row's
+# clearing) 3 h.
+STEP_TABLE_CALLERS = ("pr-router.yml", "cmux-next-post-merge.yml")
+# PREBUILD_RESERVE (docs/CMUX_MINI_RUNNER.md 2n): defined here, before the class table that names them.
+RESERVED_JOBS = (("nightly.yml", "nightly-next-one"),)
+PREBUILD_JOBS = (("nightly.yml", "nightly-next-prebuild"),)
+PREBUILD_CLASS = "prebuild-guest"
 WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds the FFI xcframework, then xcodebuild tests
                         # in one booted simulator, so a simulator step's units and the simulator token. As an unknown
                         # job it was a compile (5 units, persistent-dd and a canonical root, no simulator token).
@@ -583,6 +804,12 @@ WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds
                         # cmux-next-ios kit tests: swift test on the Mac, then xcodebuild test in one booted
                         # simulator; the picker sends it to the sim-first runner too.
                         ("cmux-next-ios-kit.yml", "kit-tests"): "simulator-step",
+                        # kit-sim-pool-mac (owned Mac submit) is a sparse scripts/ci checkout that runs
+                        # `kit_sim_fleet.sh pool`: it submits the simulator tests to the Linux pool and waits for the
+                        # verdict, with no build here. As an unknown job it was a compile (5 units) and waited its
+                        # whole 60 min for capacity (cmux run 46194270445 job 141138916717, 2026-11-28 22:31Z), so the
+                        # Linux pool never ran when the Linux runner had no route to the controller.
+                        ("cmux-next-ios-kit.yml", "kit-sim-pool-mac"): "light",
                         # cmux's step table (pr-pipeline.yml, run by `ci/run`) is a reusable workflow, so its jobs
                         # are keyed by the caller, pr-router.yml. `mac` (the fast tier's Swift suites in an
                         # owned_spm_scratch lease) and `mac-fallback` (swift build of the canary targets in the
@@ -591,8 +818,25 @@ WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds
                         # were compiles and waited with no bound for persistent-dd: on 2026-11-25 every runner of
                         # cmux18 sat busy 58 min ("waiting (3291 s so far) ... for persistent-dd; held by
                         # persistent-dd: cmux18-glaeda-3") with the host's CPU idle.
-                        ("pr-router.yml", "mac"): "isolated", ("pr-router.yml", "mac-fallback"): "isolated",
-                        ("pr-router.yml", "ios"): "simulator-step",
+                        # The same under every STEP_TABLE_CALLERS caller (the post-merge batch's legs too).
+                        **{(caller, job): klass for caller in STEP_TABLE_CALLERS
+                           for job, klass in (("mac", "isolated"), ("mac-fallback", "isolated"),
+                                              ("ios", "simulator-step"))},
+                        # cmux swift-linux-packages.yml `mac-fallback`: reruns on a Mac the packages that failed on
+                        # Linux (package-test-lane.sh suite; each package's .build and the FFI xcframework stay in the
+                        # workspace, no canonical root or kept DerivedData). As an unknown job it was a compile and
+                        # sat its whole 40-min timeout in "Set up runner" for persistent-dd behind readback jobs on
+                        # cmux11s-mac-mini-glaeda-5/6, cancelling three feat-cmux-next runs in a row (cmux runs
+                        # 46163879438, 46170277921, 46176651336, 2026-11-28).
+                        ("swift-linux-packages.yml", "mac-fallback"): "isolated",
+                        # cmux auto-journey.yml (Auto mode journey, staging): `journey` builds cmux-tui with cargo
+                        # into its workspace's target and drives staging from $RUNNER_TEMP: no canonical root, no
+                        # kept DerivedData. As an unknown job it was a compile and sat its whole 90-min timeout in
+                        # "Set up runner" for persistent-dd, held by a readback that only waited on a fleet step
+                        # (cmux run 46196857253 on cmux11s-mac-mini-glaeda-6, behind run 46194451188, 2026-11-28).
+                        # `nightly-journal-recovery` reads a published NIGHTLY's journal: no build.
+                        ("auto-journey.yml", "journey"): "isolated",
+                        ("auto-journey.yml", "nightly-journal-recovery"): "light",
                         # `ios-fast` (the iOS fast verdict: xcodebuild build-for-testing of the changed kit and app
                         # targets, then their tests in one booted simulator) under both its callers. As an unknown
                         # job it was a compile (5 units, persistent-dd and a canonical root), so a busy mini turned
@@ -621,6 +865,13 @@ WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds
                         # The live code variant's secret-free -interposable build (LIVE_CODE_VARIANT above):
                         # scripts/cmux-next/swap-binary.sh with its root under RUNNER_TEMP, no canonical root.
                         ("nightly.yml", "build-live-code-variant"): "isolated",
+                        # cmux ios-internal-nightly.yml `archive` (merge -> cmux INTERNAL on TestFlight): an unsigned
+                        # xcarchive into its own $HOME/cmux-mobile-builds/<date>-<sha>-testflight folder (sparse
+                        # checkout in RUNNER_TEMP), never /private/tmp/cmux-ci or the kept DerivedData. As an unknown
+                        # job it was a compile and sat in "Set up runner" for persistent-dd behind another job's loop
+                        # before a 7.5 min build: 1290 s on cmux28 (cmux run 46181608427) and 1276 s on cmux26 (run
+                        # 46175938590), 2026-11-28, so those merges reached TestFlight in 48 and 56 min, not ~25.
+                        ("ios-internal-nightly.yml", "archive"): "isolated",
                         # cmux's app FFI release build: cargo tests and scripts/cmux-next/build-app-ffi.sh, which
                         # writes only under its workspace (cmux-tui/target/cmux-app-ffi) and a mktemp dir. As an
                         # unknown job it was a compile and waited for canonical root 1 (cmux run 43952668846).
@@ -719,7 +970,8 @@ WORKFLOW_JOB_CLASSES = {# the iOS reliability matrix's phone cells: cargo builds
                         ("nightly.yml", "verify-nightly-identity-legacy"): "light",
                         # SIGNING_JOBS: the jobs that import the Developer ID key into a temporary keychain take the
                         # whole mini (the exclusive class, below).
-                        **{key: "exclusive" for key in SIGNING_JOBS}}
+                        **{key: "exclusive" for key in SIGNING_JOBS},
+                        **{key: PREBUILD_CLASS for key in PREBUILD_JOBS}}
 # root: the canonical root (/private/tmp/cmux-ci) that compiles build in and that app-host test consumers
 # restore a product into with rm -rf of its src, so one root job per root per mini (cmux#14338 adds a second).
 # product (cli-product-tests) runs its XCTest bundle through the same user testmanagerd as the gui jobs, so it
@@ -879,6 +1131,30 @@ EXCLUSIVE_CAPACITY_WAIT_S = 300.0  # NIGHTLY_CAPACITY_WAIT_S: the same owned-poo
 # it fits in the job's timeout-minutes (160) with its signing and Apple's 20 min notarization wait.
 SIGNING_DRAIN_WAIT_S = 3600.0
 JOB_CLAIM_ENV = "GLAEDA_JOB_CLAIM"
+# PREBUILD_RESERVE (Leo, 2026-11-25, on the nightly's publishing and notarizing: "the publishing notarizing step, like
+# that doesn't need to take over the entire machine ... give it relatively ample for its needs, reservations ...
+# Just keep the train going like 24/7, constantly. And, making sure that like these asynchronous things, like they
+# don't randomly wait each other forever and deadlock"). nightly.yml's nightly-next-one (RESERVED_JOBS) signs,
+# notarizes and publishes run N for ~30 min while it holds the whole mini; run N+1's compile waits behind it. With
+# prebuild units configured (the fleet file PREBUILD_UNITS_FILE or $GLAEDA_PREBUILD_UNITS, a positive integer R; absent
+# or 0 leaves everything exactly as before) nightly-next-one still takes the exclusive class (every token, the gui and
+# fast and gateway tokens: no PR job, ci-step or idle lane runs beside it) but leaves R units free and holds the
+# reserve token (RESERVE_TOKEN), and exports GLAEDA_JOB_CLAIM=reserved instead of exclusive. Only nightly.yml's
+# nightly-next-prebuild (PREBUILD_CLASS, a compile-only job of the signing guest user, which cannot reach the keys)
+# takes those R units, one at a time (PREBUILD_TOKEN): every other class is refused while the reserve token is held
+# (take_capacity), so the mini stays closed to everything but that one guest compile. A mini with fewer than
+# R + PREBUILD_MIN_REST units behaves exactly as exclusive.
+# Bounds, each a PATCH: the guest waits PREBUILD_CAPACITY_WAIT_S for its units then is refused (nightly-next-one
+# compiles for itself; ROOT FIX: a per-run lease the signer and the compile both hold, so neither waits on a ledger
+# poll). The reserved job waits the same SIGNING_DRAIN_WAIT_S as any signing job for total-R free units; it never
+# waits for a running guest to end (the guest holds only the R units it leaves) and never kills one.
+RESERVED_CLAIM = "reserved"
+PREBUILD_TOKEN = "prebuild"
+RESERVE_TOKEN = "reserve"
+PREBUILD_UNITS_DEFAULT = 6
+PREBUILD_MIN_REST = 4
+PREBUILD_UNITS_FILE = "prebuild-units"
+PREBUILD_CAPACITY_WAIT_S = 300.0  # PATCH: a guest that cannot start in 5 min is refused, its run compiles itself
 # The sha256 of this hook file, written beside JOB_CLAIM_ENV: a job that holds the whole mini can tell which hook
 # admitted it (cmux's signing jobs accept only hooks that wait out an earlier job's leftover processes).
 HOOK_SHA_ENV = "GLAEDA_HOOK_SHA256"
@@ -886,7 +1162,8 @@ CLASS_COST: dict[str, tuple[int, tuple[str, ...]]] = {
     "compile": (5, ("persistent-dd", "root")), "gui": (1, ("gui", "root")), "product": (1, ("gui", "root")),
     "compile-gui": (4, ("root",)), "gui-step": (1, ("gui", "root")),
     "isolated": (4, ()), "simulator": (1, ("simulator",)), "light": (2, ()), "seed": (5, ()),
-    "fast": (0, FAST_TOKENS), "exclusive": (EXCLUSIVE_UNITS, (*FAST_TOKENS, "gui", *GATEWAY_TOKENS)),
+    "fast": (0, FAST_TOKENS), PREBUILD_CLASS: (PREBUILD_UNITS_DEFAULT, (PREBUILD_TOKEN,)),
+    "exclusive": (EXCLUSIVE_UNITS, (*FAST_TOKENS, "gui", *GATEWAY_TOKENS)),
     # a gateway runner's thin client (GATEWAY): no shared unit, any one gateway token
     GATEWAY_CLASS: (0, (GATEWAY_TOKEN_KIND,)),
     # a simulator ci-step (STEP_COST_CLASS): it builds the app it then runs (cmux-next-ios-sim.sh), so it costs an
@@ -1136,6 +1413,27 @@ def _need_cores(cores_p90: float | None, base_units: int) -> int | None:
     return 0 if base_units == 0 else max(1, math.ceil(cores_p90))
 
 
+def prebuild_reserve_units() -> int:
+    """R: the units nightly-next-one leaves free for the prebuild guest (PREBUILD_RESERVE); 0 when off. Read at each
+    admission, so writing or removing the fleet file turns it on or off with no runner restart."""
+    raw = os.environ.get("GLAEDA_PREBUILD_UNITS")
+    if raw is None:
+        with contextlib.suppress(OSError):
+            raw = (Path(FLEET_DIR) / PREBUILD_UNITS_FILE).read_text().strip()
+    try:
+        return max(0, int(raw or 0))
+    except ValueError:
+        return 0
+
+
+def reserve_for_job(klass: str, workflow: str, job: str, repo: str | None, home_repo: str, total: int) -> int:
+    """The units a RESERVED_JOBS job leaves free on a mini of `total` units, else 0 (PREBUILD_RESERVE)."""
+    if klass != EXCLUSIVE_CLASS or (workflow, job) not in RESERVED_JOBS or is_guest(repo, home_repo):
+        return 0
+    reserve = prebuild_reserve_units()
+    return reserve if reserve > 0 and total >= reserve + PREBUILD_MIN_REST else 0
+
+
 def job_need(klass: str, job: str, repo: str | None, home_repo: str = DEFAULT_HOME_REPO, workflow: str = "",
              needs: Any = _LOAD) -> Need:
     """The cores and RAM this job is estimated to need (CAPACITY_ARITHMETIC)."""
@@ -1143,6 +1441,8 @@ def job_need(klass: str, job: str, repo: str | None, home_repo: str = DEFAULT_HO
     key = (workflow, job) if not is_guest(repo, home_repo) else ((repo or "").lower(), workflow, job)
     if klass == EXCLUSIVE_CLASS:
         return Need(EXCLUSIVE_UNITS)
+    if klass == PREBUILD_CLASS:  # exactly what nightly-next-one leaves free (PREBUILD_RESERVE)
+        return Need(prebuild_reserve_units() or PREBUILD_UNITS_DEFAULT)
     if needs is _LOAD:
         needs = load_job_needs()[0]
     if not needs:
@@ -2342,6 +2642,46 @@ BOUNDED_WAIT_JOBS = {("cmux-next.yml", "fast-tier"): FAST_TIER_CAPACITY_WAIT_S,
                      ("cmux-next.yml", "generated-files"): GENERATED_FILES_CAPACITY_WAIT_S}
 
 
+# ISOLATED_WAIT: an isolated job whose need fills the mini (its units, with the idle reserve it must leave, are every
+# unit there) is admitted only when the mini is empty, and a mini that runs PR work is never empty: each job that ends
+# frees its units to a smaller one already waiting ahead (fair_turn ranks a DEV job, or one waiting FEED_JUMP_S, first)
+# or to a ci-step. generated-files (isolated; 6 units and the reserve on a 7-unit mini) on cmux13s, job 137308886591,
+# 2026-11-22: it waited in job-started from 18:39Z ("6 of 7 units free ... needs 7" to 18:55Z, "3 of 7" at 18:56Z,
+# "4 of 7" at 19:06Z) until its run was cancelled at 19:48Z, 4160 s, never seeing 7 free; of 11 generated-files jobs
+# in 15:40-18:40Z, 9 were cancelled while waiting so (106 min), 2 ran. Holding every smaller admission while it
+# waits would idle the mini for as long as its longest running job, so it is the job that gives way: past
+# ISOLATED_CAPACITY_WAIT_S it is refused, and cmux's owned-pool rescue (hook_refused()) places the re-run again,
+# where a mini with room can take it. A smaller isolated job keeps its unbounded wait (CAPACITY_WAIT): it fits
+# beside running work and the fair turn admits it. GLAEDA_RUNNER_ISOLATED_WAIT_S sets the bound on a runner; "off"
+# or 0 lifts it. 600 s, like GUEST_WAIT_S: in the job above no unit freed for its first 16 min.
+ISOLATED_WAIT_ENV = "GLAEDA_RUNNER_ISOLATED_WAIT_S"
+ISOLATED_CAPACITY_WAIT_S = 600.0
+
+
+def isolated_capacity_wait(repo: str | None, home_repo: str, klass: str, tier: str,
+                           env: str | None = None) -> float | None:
+    """ISOLATED_CAPACITY_WAIT_S (or GLAEDA_RUNNER_ISOLATED_WAIT_S; "off" or 0 for no bound) for an ordinary home-repo
+    job of the isolated class, else None (ISOLATED_WAIT). The wait loop applies it only while the job's need fills
+    the mini (isolated_need_fills). A guest has GUEST_WAIT_S, and a nightly, stack or feed job keeps its own bound or
+    rank."""
+    if repo is None or repo.lower() != home_repo.lower() or klass != "isolated" or tier:
+        return None
+    raw = (os.environ.get(ISOLATED_WAIT_ENV) if env is None else env) or ""
+    if raw.strip().lower() == "off":
+        return None
+    try:
+        bound = float(raw) if raw.strip() else ISOLATED_CAPACITY_WAIT_S
+    except ValueError:
+        bound = ISOLATED_CAPACITY_WAIT_S  # a bad value keeps the default, never an unbounded wait by typo
+    return bound if bound > 0 and math.isfinite(bound) else None
+
+
+def isolated_need_fills(need: Any, total: int) -> bool:
+    """Whether a waiting job's need (take_capacity's taken_out need: its units with the reserve it must leave) is
+    every unit of a total-unit mini, so it can start only on an empty one (ISOLATED_WAIT)."""
+    return isinstance(need, int) and not isinstance(need, bool) and total > 0 and need >= total
+
+
 def fast_tier_capacity_wait(repo: str | None, home_repo: str, workflow: str, job: str) -> float | None:
     """The home repository's BOUNDED_WAIT_JOBS bound, else None (FAST_TIER_WAIT, GENERATED_FILES_WAIT)."""
     if repo is None or repo.lower() != home_repo.lower():
@@ -2368,10 +2708,19 @@ def slot_capacity_wait(cap: float | None, dev_compile_runner: bool) -> float | N
 SIM_SLOT_JOBS = frozenset({"ios-simulator-build"})
 
 
+# STEP_TABLE_UNLISTED: cmux's step table (pr-pipeline.yml, keyed by its callers, STEP_TABLE_CALLERS) never touches a canonical
+# root or the kept DerivedData (no CMUX_CI_CANONICAL_ROOT or owned-state step in it, cmux feat-cmux-next f65bb4fb71c0),
+# yet each job it added was a compile here until someone listed it: `mac`, `mac-fallback` and `ios` waited 58 min for
+# persistent-dd on cmux18 (2026-11-25), then `ios-fast` up to its 40-min timeout for root 1 (2026-11-27). So a job of
+# it that no table names is isolated (its own units, no shared token). GLAEDA_STEP_TABLE_UNLISTED_ISOLATED=0 costs it
+# as a compile again.
+STEP_TABLE_UNLISTED_ENV = "GLAEDA_STEP_TABLE_UNLISTED_ISOLATED"
+
+
 def job_class(job: str, repo: str | None, home_repo: str = DEFAULT_HOME_REPO,
               workflow: str = "") -> tuple[str, bool]:
-    """The job's class and whether it is pinned to /private/tmp/cmux-ci (an unknown job of the home repo). A
-    SIM_SLOT_JOBS job is a simulator job where this mini's simulator ceiling is above 1 (SIM_DYNAMIC)."""
+    """The job's class and whether no job table names it (an unknown job of the home repo, unlisted_class): as a
+    compile such a job is pinned to /private/tmp/cmux-ci (canonical root 1). A SIM_SLOT_JOBS job is a simulator job where this mini's simulator ceiling is above 1 (SIM_DYNAMIC)."""
     if is_guest(repo, home_repo):
         name = job.lower()
         if name.endswith("-sim") or name.endswith("simulator"):
@@ -2386,17 +2735,47 @@ def job_class(job: str, repo: str | None, home_repo: str = DEFAULT_HOME_REPO,
         # most, so a job they add costed as a compile (5 units and a root) is refused on a busy mini and cancels
         # every scheduled run (the canary's pick, 2026-11-17). Unlisted, such a job is light.
         return "light", False
-    return JOB_CLASSES.get(job, "compile"), job not in JOB_CLASSES
+    if workflow in STEP_TABLE_CALLERS and job not in JOB_CLASSES and os.environ.get(STEP_TABLE_UNLISTED_ENV, "1") != "0":
+        # STEP_TABLE_UNLISTED: a job cmux's step table adds builds in its workspace, so it is isolated, not a compile
+        return "isolated", False
+    if job in JOB_CLASSES:
+        return JOB_CLASSES[job], False
+    return unlisted_class(workflow), True
+
+
+# CANONICAL_ROOT_WORKFLOWS: the cmux workflow files whose jobs build in a canonical root (/private/tmp/cmux-ci*) or
+# the kept DerivedData (cmux .github/workflows and scripts/ci grepped for /private/tmp/cmux-ci,
+# CMUX_CI_CANONICAL_ROOT, CMUX_OWNED_STATE_ROOT and persistent-dd, 2026-11-25; ci.yml calls ci-macos.yml and is
+# the caller file the hook sees). Only an unlisted job of one of these, or of an unknown workflow, is costed as a
+# compile. Any other unlisted job is isolated: it builds in its workspace, so it needs units but no token. Costed
+# as a compile, such a job waited unbounded in "Set up runner" for the persistent-dd and root tokens on a runner
+# whose listener never looks at either (only a root runner's listener checks them, mini_full), and every later job
+# on the mini queued behind it (fair_turn): on 2026-11-25 the new pr-router.yml step-table jobs and billing.yml
+# ios-billing took the Mac PR setup-wait p95 from about 15 min to 2 h (docs/handbook
+# job-handed-to-a-runner-that-cannot-start-it.md in cmuxterm-hq).
+CANONICAL_ROOT_WORKFLOWS = frozenset({
+    "app-host-test-rerun.yml", "ci.yml", "ci-macos.yml", "main-compile-probe.yml", "nightly.yml",
+    "seed-derived-data.yml", "seed-swiftpm-manifests.yml", "test-e2e.yml"})
+
+
+def unlisted_class(workflow: str) -> str:
+    """The class of a home-repo job no job table names: a compile in a CANONICAL_ROOT_WORKFLOWS file or an unknown
+    one (the safe side for a job that uses the kept DerivedData or a root), else isolated (no token to wait for)."""
+    return "compile" if not workflow or workflow in CANONICAL_ROOT_WORKFLOWS else "isolated"
 
 
 def unlisted_job_note(workflow: str, job: str) -> str:
-    """What a home-repo job that no job table names is told once, before it waits (UNLISTED_JOB). It is costed as a
-    compile, the safe side for a job that does use the kept DerivedData or a root, and a long wait for a job that
-    uses neither (TREE_BUILD): the line names the table to list it in, so the job's own log says why it queued."""
-    units, tokens = CLASS_COST["compile"]
-    return (f"{workflow or 'an unknown workflow'} {job or 'job'} is in no job table of this hook, so it is costed as "
-            f"a compile: {units} units and the {' and '.join(tokens)} tokens (canonical root 1). If it builds only "
-            "in its workspace, list it in WORKFLOW_JOB_CLASSES")
+    """What a home-repo job that no job table names is told once, before it waits (UNLISTED_JOB): the class it was
+    given (unlisted_class) and the table to list it in, so the job's own log says why it queued."""
+    klass = unlisted_class(workflow)
+    units, tokens = CLASS_COST[klass]
+    if tokens:
+        return (f"{workflow or 'an unknown workflow'} {job or 'job'} is in no job table of this hook, so it is costed "
+                f"as a compile: {units} units and the {' and '.join(tokens)} tokens (canonical root 1). If it builds "
+                "only in its workspace, list it in WORKFLOW_JOB_CLASSES")
+    return (f"{workflow} {job or 'job'} is in no job table of this hook; {workflow} is not one of "
+            f"CANONICAL_ROOT_WORKFLOWS, so it is costed as {klass}: {units} units and no token. If it uses a "
+            "canonical root or the kept DerivedData, list it in WORKFLOW_JOB_CLASSES")
 
 
 def job_units(klass: str, job: str, repo: str | None, home_repo: str = DEFAULT_HOME_REPO, workflow: str = "") -> int:
@@ -3178,6 +3557,14 @@ CAPTURE_LEASE_ACTIVITY_FRESH_S = 120.0
 # 2026-11-16: the reboot drain pid 61199 waited 70 min from 05:40Z, let go at 10 min each cycle, and never got the
 # mini its stalled performance cores needed rebooted.
 ONCE_DRAIN_MARKER = re.compile(r"([1-9][0-9]*)-[0-9]+-[a-z_][a-z0-9_-]*-drain")
+# ONBOARD_WAITER: glaeda-mini-fleet repair/upgrade/onboard --wait (scripts/cmux_mini_fix.sh host_drain) registers
+# `<pid>-onboard` in host.lock.waiters, live while its perl pid is, and ends it when the operator's --wait timeout
+# passes or its ssh drops. That timeout already bounds it, so the gate honours it for as long as it lives and never
+# waives it: a runner job running still finishes first, only new jobs wait. 2026-11-29, one fleet Mac: three repair
+# runs in a row (90, 90 and 75 min) timed out without the lock, because the 10 min GATE_WAITER_MAX_HOLD_S waiver let a
+# runner take a new job on every cycle, so the host was never free. A build waiter with no such bound is still
+# waived (the 2026-10-26 incident above).
+ONBOARD_WAITER_MARKER = re.compile(r"([1-9][0-9]*)-onboard")
 WAITER_SPANS_FILE = "fleet-waiter-spans.json"  # in the state dir, shared by every runner's gate and job-started
 # Nightly jobs come first on the fleet (Leo, 2026-10-27): a nightly-tier job is admitted ahead of a waiting fleet build
 # (take_capacity), and each such admission counts against NIGHTLY_WAITER_PASSES per waiter, which the nightly slot's
@@ -3287,6 +3674,14 @@ TAILSCALE_CLI_ENV = {"TAILSCALE_BE_CLI": "1"}  # the app's binary is its CLI onl
 # A new refusal is looked at once more this soon, and holds only when that look agrees: a probe that timed out on a
 # busy mini reads as a refusal (an empty xcodebuild or node status) and must not hold a good runner for 300 s.
 GATE_ELIGIBLE_RECHECK_S = 30.0
+# FIRST_LOOK_FIRST: a gate with no listener up holds it off until its first eligibility look answers (and while a
+# first refusal is rechecked), for at most GATE_FIRST_LOOK_MAX_S, so a new or restarted gate never starts a listener
+# that takes a job job-started refuses. 2026-11-28: cmux14's restarted gates started their listeners at once, the
+# look answered "node not eligible" after the first poll, and the jobs taken meanwhile failed in "Set up job".
+# ELIGIBLE_LOOK_BOUND: a look still running GATE_ELIGIBLE_LOOK_MAX_S after it started is replaced by a new one and
+# its answer dropped: a hung look kept the last held refusal for good, so the runner never listened again.
+GATE_FIRST_LOOK_MAX_S = float(os.environ.get("GLAEDA_RUNNER_GATE_FIRST_LOOK_MAX_S") or 90.0)
+GATE_ELIGIBLE_LOOK_MAX_S = float(os.environ.get("GLAEDA_RUNNER_GATE_ELIGIBLE_LOOK_MAX_S") or 120.0)
 # The held answer across a reload's exec (as GATE_LISTENING_SINCE_ENV), so a hook --apply does not start every
 # held runner listening while the new gate's first look runs.
 GATE_INELIGIBLE_ENV = "GLAEDA_RUNNER_GATE_INELIGIBLE"
@@ -3300,6 +3695,17 @@ GATE_INELIGIBLE_ENV = "GLAEDA_RUNNER_GATE_INELIGIBLE"
 # finds the node eligible; that look also removes the note. A refusal that names a probe timeout is no evidence (a
 # busy mini) and writes no note: the gate's own recheck decides those.
 ELIGIBILITY_REFUSED_FILE = "eligibility-refused.json"
+# INELIGIBLE_STOPS_NOW: an eligibility hold ("ineligible: ...") stops the listener as its job ends and at a new
+# listener's first poll, with no POST_JOB_POLL / first_poll wait. That wait keeps a poll that may carry the next job,
+# so the stop does not lose it (hq#12960); on an ineligible node the job it keeps is one job-started refuses at once,
+# and the wait is where more of them come from. cmux31, 2026-11-28: the gate held at 01:21:28Z yet logged "keeping
+# the listener through its first poll after its job (60 s): ineligible: ..." six times through 01:45Z, and the
+# 01:38:58Z poll took synthetic-probes' notify-banner-click, which job-started refused (42 refusals in all). A job a
+# stop cancels in flight fails "not acquired" as it would have failed refused; one not yet handed goes elsewhere.
+# RECEIPT_CHANGE_LOOKS: the class receipt (class-acceptance/<class>.json) and enrollment pin the toolchain the node
+# must have. Their mtimes are read every poll; a change starts an eligibility look at once, and that first look after
+# it holds on its own refusal, with no recheck: a new pin is a real cause, not a flaky probe. cmux31's m5pro-24 receipt
+# pinning rustc 1.100.0 landed at 2026-11-27 23:38Z; the gate's first hold came 1 h 43 min later.
 # Across a reload: "clean" when this gate started its listener with listener_env, else why its env is stale.
 GATE_LISTENER_ENV = "GLAEDA_RUNNER_GATE_LISTENER_ENV"
 GATE_RESERVE_FD_ENV = "GLAEDA_RUNNER_GATE_RESERVE_FD"  # a reload hands its reserve flock's fd to the new gate
@@ -3385,9 +3791,25 @@ HQ_DISPATCH_REPO = "manaflow-ai/cmuxterm-hq"
 HQ_DISPATCH_REF = "refs/heads/main"
 # The two probes take no inputs, and their dispatch on main routes here (runs-on: fleet_route_lan / hq-fleet-route when
 # vars.HQ_OWNED_DISPATCH is 'live'); left out, every dispatch was refused at setup (hq run 45270411254, 2026-11-23).
+# 2026-11-29: freestyle-loop.yml's `again` job (cmuxterm-hq#39728) dispatches the next loop at once after a failed one;
+# left out, that dispatch was refused at setup (hq run 46235855696, 06:58Z), so Freestyle had no runner maker until the
+# next cron and the freestyle_linux runner canary went unstarted (goal linux-pool-canary). The others below also route
+# here on a main dispatch (their runs-on reads vars.HQ_OWNED_DISPATCH) and take no input that names code to run: no
+# inputs, or freestyle-pool.yml's target count and dry_run.
+# 2026-11-29: app-chat-fault-production.yml too (decision d-e49001fa02; Leo 14:5xZ: "cmux24 i think you can decide this
+# isn't really for me"). Its app_url input names a build to run, but only the way synthetic-probes.yml's given build
+# (already here) does: the same four inputs, checked by given_build.py against its sha256, commit and tag from the
+# fleet artifact store, and with app_url set its rows are printed, never recorded. Left out, its main dispatch was
+# refused at setup on cmux24's hq-app-probe runner, so the fault drill read a fix only at the next cron.
+# 2026-11-29: screen-share-viewer-only-probe.yml's record job (cmuxterm-hq#38965) dispatches the slot again when its
+# measure step found no worker (input `retry`, a count 1-2, never code); left out, that dispatch was refused at setup
+# (hq run 46239993725, 07:5xZ), so the viewer-only latency number waited for the next cron (goal screen-share-fast).
 HQ_DISPATCH_WORKFLOWS = ("fleet-reconciler-*", "fleet-selfheal.yml", "freestyle-runners.yml", "next-dogfood.yml",
                          "synthetic-probes.yml", "synthetic-probes-environments-production.yml",
-                         "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml")
+                         "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml",
+                         "freestyle-loop.yml", "freestyle-pool.yml", "freestyle-template-store.yml",
+                         "cloud-click-canary.yml", "ios-cold-launch-probe.yml", "ios-read-first-probe.yml",
+                         "screen-share-viewer-only-probe.yml", "app-chat-fault-production.yml")
 
 
 def hq_dispatch_workflow(workflow_path: str) -> bool:
@@ -3540,7 +3962,7 @@ def trusted_refusal(event_name: str | None, ref: str | None, repository: str | N
         # other signer now). They take the exclusive class here like on any mini (SIGNING_JOBS). ONE_MINI_NIGHTLY:
         # on a dispatch of that exact nightly.yml too, which cmux's one-mini mode also sends here.
         if exact and event_name in ("push", "workflow_dispatch") and trusted_next_signing \
-                and ("nightly.yml", job) in SIGNING_JOBS:
+                and (("nightly.yml", job) in SIGNING_JOBS or ("nightly.yml", job) in PREBUILD_JOBS):
             return None
         return ("untrusted: NEXT nightly needs its exact nightly.yml "
                 + " or ".join(filter(None, ("build-nightly-app push on attempt 1" if trusted_next_nightly else "",
@@ -3914,8 +4336,11 @@ APPLY_DRAIN_STALE = "APPLY_DRAIN_STALE"
 
 def runner_drain(runner_dir: Path, now: float, fleet_dir: str | None = None) -> str | None:
     """Why this runner is draining (RUNNER_DRAIN, or HOST_RUNNER_PAUSE on any runner but the nightly slot), or None:
-    no marker, an expired one, or one that cannot be read."""
+    no marker, an expired one, or one that cannot be read. A gateway runner never drains for cmux-ci's measurement
+    pause (GATEWAY_NO_MEASURE_DRAIN)."""
     doc = runner_drain_doc(runner_dir, now) or host_runner_pause_for(runner_dir, now, fleet_dir)
+    if doc is not None and doc.get("by") == CMUX_CI_DRAIN_BY and gateway_runner_dir(os.fspath(runner_dir)):
+        doc = None
     return None if doc is None else f"draining for {str(doc.get('reason') or 'glaeda-cmux-runner --apply')[:200]}"
 
 
@@ -3951,7 +4376,33 @@ def drain_doc_at(path: Path, now: float, owner_uid: int | None = None) -> dict[s
         return None
     if not math.isfinite(until) or until <= now or until > now + DRAIN_TTL_S + 60:
         return None
+    if measure_drain_overdue(doc, now):
+        return None
     return doc
+
+
+# MEASURE_DRAIN_BOUND: cmux-ci's lend drain rewrites its marker (RUNNER_DRAIN by CMUX_CI_DRAIN_BY, and the host's
+# runner-pause.json) every few minutes with a fresh `until`, so the expiry above never ends a drain the worker keeps
+# asking for. 2026-11-28 02:17-03:20Z: cmux14, cmux22, cmux23, cmux28, cmux29, cmuxs-mac-mini-3 and ultra2 held every
+# runner but the nightly slot off for "cmux-ci lend drain: a measurement waits for this mini", the markers rewritten
+# with until 10 min ahead each pass, and the gateway label read 33 of 113 runners online. The worker now writes the
+# drain's start (`since`) into the marker and ends its own pause after its hard bound (cmuxterm-hq runner_pause.go
+# runnerPauseMaxHold); a marker whose `since` is older than MEASURE_DRAIN_MAX_S is ignored here as well, so a worker
+# that keeps rewriting past its bound (an old release, a bug) still frees the runners. A marker with no `since` (a
+# worker from before it) keeps the expiry alone. Other writers' markers (an apply, a hand drain) are untouched.
+# GLAEDA_MEASURE_DRAIN_MAX_S sets the bound; 0 turns it off.
+MEASURE_DRAIN_MAX_S = float(os.environ.get("GLAEDA_MEASURE_DRAIN_MAX_S") or 60 * 60)
+
+
+def measure_drain_overdue(doc: dict[str, Any], now: float) -> bool:
+    """Whether doc is cmux-ci's measurement drain and has stood past MEASURE_DRAIN_MAX_S since its `since`."""
+    if MEASURE_DRAIN_MAX_S <= 0 or doc.get("by") != CMUX_CI_DRAIN_BY:
+        return False
+    try:
+        since = float(doc.get("since") or 0)
+    except (ValueError, TypeError, OverflowError):
+        return False
+    return math.isfinite(since) and 0 < since <= now and now - since > MEASURE_DRAIN_MAX_S
 
 
 # HOST_DRAIN: a hand drain that empties a mini for a repair marks every runner on it (RUNNER_DRAIN), and every listener
@@ -3965,6 +4416,20 @@ def drain_doc_at(path: Path, now: float, owner_uid: int | None = None) -> dict[s
 APPLY_DRAIN_BY = "glaeda-cmux-runner --apply"
 HOST_DRAIN_RUNNER_DIR = re.compile(r"actions-runner-glaeda(?:-(\d+|[a-z][a-z0-9-]*))?")
 
+# HOST_DRAIN_OWN_PAUSE (2026-11-28, Leo: "Why are these iPhone builds still so slow and unverified? Don't we have
+# freed up Mac capacity?"): cmux-ci's own runner pauses are no hand drain either. A simulator or look hold drains a
+# lent mini for one queued ci-step, and its worker writes the measurement marker (CMUX_CI_DRAIN_BY) in every runner but
+# the nightly slot; a blind CuaDriver writes CMUX_CI_GUI_PAUSE_BY on the gui runner. On a mini with no nightly slot
+# those cover every runner, and HOST_DRAIN read the mini as hand-drained: `fits` advertised nothing and `admit`
+# refused every ci-step, the held one the pause was for included, until the worker's 60 min pause bound lifted the
+# markers. 14:01Z: cmux22 (1 of 1 runners), cmux23 (21 of 21) and cmux33 (6 of 6) marked by the lend drain, cmux26-32
+# 23 of 24 plus the 24th by the blind pause, each offering only `exclusive` while 114-123 simulator steps queued and
+# 4 ran; at 14:09:38-14:10:10 the bound lifted and eight of them started sim steps together. The worker decides what
+# runs beside its own drain (the controller's hold leases a held mini only its held step), so neither marker counts
+# here; per runner both still stop the listener (runner_drain). Detector:
+# test_cmux_cis_own_runner_pause_never_drains_the_host.
+CMUX_CI_GUI_PAUSE_BY = "cmux-ci cua-driver blind"  # cmuxterm-hq build-fleet/cmd/worker/gui_runner_pause.go
+
 
 def host_drain(home: Path, now: float) -> str | None:
     """Why this mini is drained (HOST_DRAIN), or None: some runner under home has no live hand-written RUNNER_DRAIN,
@@ -3977,7 +4442,7 @@ def host_drain(home: Path, now: float) -> str | None:
     first = None
     for runner in runners:
         doc = runner_drain_doc(runner, now)
-        if doc is None or doc.get("by") == APPLY_DRAIN_BY:
+        if doc is None or doc.get("by") in (APPLY_DRAIN_BY, CMUX_CI_DRAIN_BY, CMUX_CI_GUI_PAUSE_BY):
             return None
         first = first or str(doc.get("reason") or "a hand drain")[:200]
     return f"host draining: all {len(runners)} runners are draining for {first}" if first else None
@@ -4999,19 +5464,22 @@ def export_job_claim(capacity_units: int, taken: dict[str, Any], note: str) -> s
     job holding the fleet host lock itself (a mini without weighted capacity). Nothing for any other job, and nothing
     when there is no $GITHUB_ENV. Returns a note, or ''."""
     if capacity_units > 0:
-        whole = taken.get("class") == EXCLUSIVE_CLASS and taken.get("units") == capacity_units
+        whole = (taken.get("class") == EXCLUSIVE_CLASS
+                 and taken.get("units") == capacity_units - int(taken.get("reserve") or 0))
     else:
         whole = note.startswith(HOST_LOCK_HELD)  # take_host_lock's own note: never a dedicated runner's, which holds nothing
     target = os.environ.get("GITHUB_ENV")
     if not whole or not target:
         return ""
     with contextlib.suppress(OSError):
-        lines = f"{JOB_CLAIM_ENV}={EXCLUSIVE_CLASS}\n"
+        claim = RESERVED_CLAIM if taken.get("reserve") else EXCLUSIVE_CLASS  # PREBUILD_RESERVE
+        lines = f"{JOB_CLAIM_ENV}={claim}\n"
         with contextlib.suppress(OSError):  # an unreadable hook writes no sha, and a job that needs one refuses itself
             lines += f"{HOOK_SHA_ENV}={hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()}\n"
         with open(target, "a", encoding="utf-8") as env_file:
             env_file.write(lines)
-        return f"{JOB_CLAIM_ENV}={EXCLUSIVE_CLASS} for the job (it holds the whole mini)"
+        return (f"{JOB_CLAIM_ENV}={claim} for the job (it holds the whole mini"
+                + (f" but {taken['reserve']} units for the prebuild guest)" if taken.get("reserve") else ")"))
     return ""
 
 
@@ -6451,6 +6919,10 @@ if [ "$sub" = submodule ]; then
   # whose pin the mirror pass holds is cloned from file://<its mirror> (-c reaches git's own submodule clone and
   # fetch, which never run this shim); a pin it lacks goes to github.com and is counted.
   case " $* " in *" update "*) ;; *) exec "$real" "${orig[@]}" ;; esac
+  # `update --no-fetch` (or https forbidden, as scripts/ci/nightly-source's local-only first try) can reach no network:
+  # git, not the shim, answers it, so a pin it lacks is the caller's miss, never a counted github.com fetch (cmux run
+  # 46231823568 nightly-next-one: one such try counted 1 while every byte came from the mirror).
+  case " ${orig[*]} " in *" --no-fetch "*|*" -N "*|*" protocol.https.allow=never "*) exec "$real" "${orig[@]}" ;; esac
   top=$("$real" "${globals[@]}" rev-parse --show-toplevel 2>/dev/null) || exec "$real" "${orig[@]}"
   gd=$("$real" "${globals[@]}" rev-parse --absolute-git-dir 2>/dev/null) || exec "$real" "${orig[@]}"
   targets=(); dd=; skip=; seen=
@@ -6786,6 +7258,100 @@ def install_git_shim(repo: str | None, mirror: Path = MIRROR_DIR, environ: Mappi
         return f"git shim: {type(error).__name__}"
 
 
+# MIRROR_KICK: a cmux push or schedule job on a kept branch whose own commit ($GITHUB_SHA) the mirror lacks at
+# job-started starts one mirror pass now and says, in the job's log, what the mirror's last pass recorded. The shim
+# waits GIT_SHIM_WAIT_S for "the mirror's next pass" and only polled, so a mini whose passes were not landing waited
+# for nothing: on the NEXT nightly, every job on the nightly-only Studio waited its 90-180 s and then fetched from
+# github.com (run 46142021653: runner-preflight 11:54Z, report-nightly-failure and retry-nightly-next 12:39Z, all for
+# nightly-next 435816af pushed at 11:53Z; the same in every nightly-next run that day back to 05:10Z), while the
+# nightly-only minis' mirrors served the same commits. The pass takes the mirror's own flock (a running one makes it
+# a no-op) and its own bounds; the hook neither waits for it nor fails the job on it. The record line names the pass
+# state, its last good fetch and its fetch error, so a mirror that never catches up says why in the job that missed.
+MIRROR_KICK_BRANCHES = ("refs/heads/main", "refs/heads/feat-cmux-next", "refs/heads/nightly-next")
+MIRROR_KICK_ENV = "GLAEDA_GIT_MIRROR_BIN"
+
+
+def mirror_record_note(record: Mapping[str, Any] | None, now: float | None = None) -> str:
+    """One line from glaeda-git-mirror's record (GIT_DIR/cmux.json): its last pass's state and time, its last good
+    fetch's age and route, and its fetch error, if any."""
+    if not isinstance(record, Mapping):
+        return "no mirror record"
+    now = time.time() if now is None else now
+
+    def age(stamp: object) -> str:
+        try:
+            then = datetime.datetime.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+        except ValueError:
+            return "?"
+        return f"{max(0, now - then) / 60:.0f} min ago"
+    fetch = record.get("fetch") if isinstance(record.get("fetch"), Mapping) else {}
+    parts = [f"last pass {record.get('state') or '?'} {age(record.get('time'))}"]
+    good = record.get("fetched_at") or (record.get("time") if fetch.get("ok") is True else None)
+    parts.append(f"last good fetch {age(good)}" if good else "no good fetch on record")
+    if fetch.get("via"):
+        parts.append(f"via {fetch['via']}")
+    if fetch.get("held"):
+        parts.append(str(fetch["held"])[:160])
+    # A GitHub fallback's errors are its own; the proxy's ride beside them: show each, or a proxy timeout hides why
+    # GitHub failed too (2026-11-28: one signing Mac's mirror 31 h stale said only the proxy's connect failure).
+    errors = list(fetch.get("errors") or [])
+    if errors:
+        source = "github" if fetch.get("via") == "github" else str(fetch.get("via") or "fetch")
+        parts.append(f"{source} error: {str(errors[-1])[:200]}")
+    if fetch.get("proxy_errors"):
+        parts.append(f"proxy error: {str(list(fetch['proxy_errors'])[-1])[:160]}")
+    if record.get("reason"):
+        parts.append(f"reason: {str(record['reason'])[:160]}")
+    return "; ".join(parts)
+
+
+def mirror_kick_tool(env: Mapping[str, str], home: Path | None = None) -> Path:
+    """The glaeda-git-mirror a kick starts: GLAEDA_GIT_MIRROR_BIN, else the install its LaunchAgent runs
+    (glaeda-mini-setup: ~/.local/bin/glaeda-git-mirror), else the copy staged with the runner files. A nightly-only
+    Mac has no staged copy, so looking only there left its kick with no tool (2026-11-28)."""
+    if env.get(MIRROR_KICK_ENV):
+        return Path(env[MIRROR_KICK_ENV])
+    installed = (home or Path.home()) / ".local/bin/glaeda-git-mirror"
+    if installed.is_file():
+        return installed
+    return staged_data_path("glaeda-git-mirror", MIRROR_KICK_ENV)
+
+
+def mirror_miss_kick(repo: str | None, mirror: Path = MIRROR_DIR, environ: Mapping[str, str] | None = None,
+                     start: Callable[[list[str]], None] | None = None) -> str:
+    """MIRROR_KICK: one note when the mirror lacks this push job's own commit (and a pass was started), else ""."""
+    env = os.environ if environ is None else environ
+    try:
+        sha, ref, event = env.get("GITHUB_SHA", ""), env.get("GITHUB_REF", ""), env.get("GITHUB_EVENT_NAME", "")
+        if (repo or "").lower() != GIT_SHIM_REPO or env.get("GLAEDA_GIT_SHIM") == "0" or ref not in MIRROR_KICK_BRANCHES \
+                or event.startswith(("pull_request", "merge_group")) or not re.fullmatch(r"[0-9a-f]{40}", sha) \
+                or mirror_identity(mirror) is None:
+            return ""
+        git = shutil.which("git", path="/usr/bin:/opt/homebrew/bin:/usr/local/bin") or "git"
+        if subprocess.run([git, "--git-dir", os.fspath(mirror), "cat-file", "-e", f"{sha}^{{commit}}"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode == 0:
+            return ""
+        try:
+            record = json.loads((mirror.parent / "cmux.json").read_text())
+        except (OSError, ValueError):
+            record = None
+        note = f"the mirror lacks this run's {ref[len('refs/heads/'):]} {sha[:12]}: {mirror_record_note(record)}"
+        tool = mirror_kick_tool(env)
+        if not tool.is_file():
+            return f"{note}; no glaeda-git-mirror at {tool} to start a pass"
+        argv = [sys.executable, os.fspath(tool), "--apply"]
+        if start is None:
+            subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True, close_fds=True, env={**env, "GLAEDA_GIT_MIRROR_DIR":
+                                                                          os.fspath(mirror.parent)})
+        else:
+            start(argv)
+        return f"{note}; started a mirror pass now (the shim's wait reads it)"
+    except Exception as error:  # noqa: BLE001  (never fail the job on housekeeping)
+        return f"mirror kick: {type(error).__name__}"
+
+
 def git_fetch_summary(environ: Mapping[str, str] | None = None) -> str:
     """job-completed: how many cmux git fetches this job sent to github.com and how many the mirror served, or ""."""
     env = os.environ if environ is None else environ
@@ -7067,9 +7633,10 @@ RUNNER_WORK_GLOBS = ("actions-runner-glaeda*/_work", "glaeda-runner/_work",
                      ".local/state/glaeda/capture/*/runner/_work")  # exclusive lease runners
 
 
-def stray_job_processes(home: Path, owner_pid: int) -> list[int] | None:
+def stray_job_processes(home: Path, owner_pid: int, where: dict[int, str] | None = None) -> list[int] | None:
     """This user's processes working in or naming a runner's _work under home that are not this job's (under
-    owner_pid) and not the hook's or this process's ancestors. None when ps or lsof cannot tell."""
+    owner_pid) and not the hook's or this process's ancestors. None when ps or lsof cannot tell. where, when given,
+    gets each returned pid's runner (STRAY_NAMES_ITS_RUNNER)."""
     works = sorted({os.path.realpath(w) for pattern in RUNNER_WORK_GLOBS for w in home.glob(pattern) if w.is_dir()})
     if not works:
         return []
@@ -7094,15 +7661,21 @@ def stray_job_processes(home: Path, owner_pid: int) -> list[int] | None:
             parent[int(parts[0])], command[int(parts[0])] = int(parts[1]), parts[2] if len(parts) == 3 else ""
     if os.getpid() not in parent:
         return None
-    users = {pid for pid, argv in command.items() if any(inside in argv for inside in insides)}
+    runner_of: dict[int, str] = {}
+    for pid, argv in command.items():
+        for w, inside in zip(works, insides):
+            if inside in argv:
+                runner_of.setdefault(pid, w)
     pid = 0
     for line in cwds.stdout.splitlines():
         if line[:1] == "p" and line[1:].isdigit():
             pid = int(line[1:])
         elif line[:1] == "n" and pid in command:
             cwd = os.path.realpath(line[1:])
-            if any(cwd == w or cwd.startswith(inside) for w, inside in zip(works, insides)):
-                users.add(pid)
+            for w, inside in zip(works, insides):
+                if cwd == w or cwd.startswith(inside):
+                    runner_of[pid] = w
+    users = set(runner_of)
     mine, walk = set(), os.getpid()
     for _ in range(256):  # this process and its ancestors (the hook wrapper, our own Runner.Worker); never launchd
         if walk <= 1:
@@ -7121,8 +7694,32 @@ def stray_job_processes(home: Path, owner_pid: int) -> list[int] | None:
             pid = parent[pid]
         return True  # a loop in the table: leave it alone
 
-    return sorted(pid for pid in users if not ours(pid)
-                  and not any(name in command[pid] for name in ROOT_SETTLE_SPARED))
+    stray = sorted(pid for pid in users if not ours(pid)
+                   and not any(name in command[pid] for name in ROOT_SETTLE_SPARED))
+    if where is not None:
+        for pid in stray:
+            where[pid] = stray_runner_name(home, runner_of[pid])
+    return stray
+
+
+# STRAY_NAMES_ITS_RUNNER (2026-11-28): the drain note named only pids, which are gone by the time anyone reads the log.
+# nightly-next-one run 46146914237 waited 639 s on cmux15 behind back-to-back short jobs whose pids changed every few
+# seconds, and nothing in its log said which runner started them. The note now names each stray's runner directory
+# (actions-runner-glaeda-trusted-main, a capture lease, ...), so the holder is a grep away.
+def stray_runner_name(home: Path, work: str) -> str:
+    """The runner a _work directory belongs to, relative to home (its _work parent), for the drain note."""
+    runner = os.path.dirname(work.rstrip("/"))
+    with contextlib.suppress(ValueError):
+        return os.path.relpath(runner, os.path.realpath(home))
+    return runner
+
+
+def stray_note(stray: list[int], where: dict[int, str]) -> str:
+    """The drain note's "pids ..." part, grouped by runner: "pids 1, 2 in actions-runner-glaeda-trusted-main"."""
+    by_runner: dict[str, list[int]] = {}
+    for pid in stray[:8]:
+        by_runner.setdefault(where.get(pid, "?"), []).append(pid)
+    return "; ".join(f"pids {', '.join(map(str, pids))} in {runner}" for runner, pids in by_runner.items())
 
 
 def settle_root(k: int) -> str:
@@ -7496,6 +8093,15 @@ def holder_file(state_dir: Path, runner: str | None = None) -> Path:
 # main fill, which the next quiet tick redoes from the compile cache (cmux#14792 follow-up). The marker is
 # only a hint: the pid must be alive for the gate, and must hold or wait on the lock (lsof) to be signalled.
 YIELD_SUFFIX = ".yield"
+# SIGNING_PREEMPTS_THE_SLOT (Leo, 2026-11-25: "but we have cmux15, maybe 7, maybe some bit of either ultra1 or 2 which
+# can serve them"; SIGNS_FIRST, Leo 2026-11-05 "A."): the writer's slot (YIELD_TO_FLEET_BUILD) yields to no seed job,
+# by design, but it held cmux15's trusted signing listener off with it: the slot registers as a host.lock waiter, then
+# holds the lock without <host lock>.yield for up to its SLOT_MAX_HOLD, and the gate stopped the signing listener for
+# both (cmux15 2026-11-29 02:57:40-03:17:22Z, "a fleet build holds the host lock"), so NOW read
+# glaeda-trusted-next-signing at 1 of 2 online. The slot now also writes its pid to <host lock>.yield-signing for its
+# whole wait and build: a --trusted-next-signing gate keeps listening through it (its waiter and its hold), and a job
+# on that runner preempts it like a yielding build. Every other runner reads the slot as before.
+SIGNING_YIELD_SUFFIX = ".yield-signing"
 PREEMPTED_SUFFIX = ".preempted"
 PREEMPT_WAIT_S = 90.0
 # Under the admission lock the wait must end well before another admission gives up (ADMISSION_WAIT_S). A fill
@@ -7503,9 +8109,10 @@ PREEMPT_WAIT_S = 90.0
 PREEMPT_ADMISSION_WAIT_S = ADMISSION_WAIT_S / 2
 
 
-def yielding_pid(host_lock: str) -> int | None:
-    """The live pid <host_lock>.yield names, or None. Bounded and untrusted: a regular file of a few bytes."""
-    path = host_lock + YIELD_SUFFIX
+def yielding_pid(host_lock: str, suffix: str = YIELD_SUFFIX) -> int | None:
+    """The live pid <host_lock>.yield (or SUFFIX) names, or None. Bounded and untrusted: a regular file of a few
+    bytes."""
+    path = host_lock + suffix
     try:
         info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode) or info.st_size > 32:
@@ -7522,11 +8129,11 @@ def yielding_pid(host_lock: str) -> int | None:
     return pid
 
 
-def yielding_family(host_lock: str) -> set[int]:
+def yielding_family(host_lock: str, suffix: str = YIELD_SUFFIX) -> set[int]:
     """The yielding build (yielding_pid) and its descendants and their process groups: the fill passes the lock
     fd to its recipe (a new session), so the recipe, xcodebuild and the compilers all have the lock open too.
     Empty without a live marker; just the pid when ps cannot tell."""
-    pid = yielding_pid(host_lock)
+    pid = yielding_pid(host_lock, suffix)
     if pid is None:
         return set()
     try:
@@ -7544,15 +8151,15 @@ def yielding_family(host_lock: str) -> set[int]:
         family = grown
 
 
-def preemptible_pid(host_lock: str, ours: set[int]) -> int | None:
+def preemptible_pid(host_lock: str, ours: set[int], suffix: str = YIELD_SUFFIX) -> int | None:
     """The yielding build (yielding_pid) when it and its own processes (yielding_family) are the only fleet
     processes with host_lock open (lsof), else None. A stale or planted marker never names a process with the
     lock open, and a fill that only waits behind another fleet build (the worker holding the lock) is not what
     keeps the host: neither yields it."""
-    family = yielding_family(host_lock)
+    family = yielding_family(host_lock, suffix)
     if not family:
         return None
-    pid = yielding_pid(host_lock)
+    pid = yielding_pid(host_lock, suffix)
     others = set(lock_open_pids(host_lock, ours))
     return pid if pid in others and others <= family else None
 
@@ -7562,22 +8169,26 @@ def preemptible_pid(host_lock: str, ours: set[int]) -> int | None:
 _gate_yield_verdict: dict[tuple[str, int], tuple[float, bool]] = {}
 
 
-def gate_yields(host_lock: str, ours: set[int]) -> bool:
-    pid = yielding_pid(host_lock)
+def gate_yields(host_lock: str, ours: set[int], suffix: str = YIELD_SUFFIX) -> bool:
+    pid = yielding_pid(host_lock, suffix)
     if pid is None:
         return False
-    key, at = (host_lock, pid), time.monotonic()
+    key, at = (host_lock + suffix, pid), time.monotonic()
     seen = _gate_yield_verdict.get(key)
     if seen is None or at - seen[0] >= GATE_WAITER_EVERY_S:
-        _gate_yield_verdict.clear()
-        seen = _gate_yield_verdict[key] = (at, preemptible_pid(host_lock, ours) == pid)
+        for stale in [k for k in _gate_yield_verdict if k[0] == key[0]]:  # one verdict per marker file
+            del _gate_yield_verdict[stale]
+        seen = _gate_yield_verdict[key] = (at, preemptible_pid(host_lock, ours, suffix) == pid)
     return seen[1]
 
 
-def preempt_yielding(host_lock: str, job: str, ours: set[int]) -> str | None:
+def preempt_yielding(host_lock: str, job: str, ours: set[int], signing: bool = False) -> str | None:
     """Stop the yielding fleet build holding host_lock (preemptible_pid) so this job can have the host; a note
-    for the log, or None when nothing yields. The note names the pid, so the fill honors only its own."""
+    for the log, or None when nothing yields. The note names the pid, so the fill honors only its own. SIGNING: a
+    job on the trusted signing runner, which a slot that yields to signing (SIGNING_PREEMPTS_THE_SLOT) gives way to."""
     pid = preemptible_pid(host_lock, ours)
+    if pid is None and signing:
+        pid = preemptible_pid(host_lock, ours, SIGNING_YIELD_SUFFIX)
     if pid is None:
         return None
     incoming = f"{host_lock}{PREEMPTED_SUFFIX}.{os.getpid()}"
@@ -7622,7 +8233,7 @@ def take_host_lock(path: str, watch_pid: int | JobOwner, state_dir: Path) -> tup
     if not os.path.exists(path):
         return True, "no fleet host lock on this machine"
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)  # flock needs no write access
+        fd = open_ledger(path, os.O_RDONLY | os.O_NOFOLLOW)  # flock needs no write access
     except OSError as error:
         return False, f"cannot open the fleet host lock ({type(error).__name__})"
     try:
@@ -7649,7 +8260,7 @@ def take_host_lock(path: str, watch_pid: int | JobOwner, state_dir: Path) -> tup
 
 def lock_file(path: Path, mode: int) -> int | None:
     """An fd holding flock `mode` (with LOCK_NB) on path, created if missing, or None when it is taken."""
-    fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    fd = open_ledger(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     try:
         fcntl.flock(fd, mode | fcntl.LOCK_NB)
     except OSError:
@@ -8074,6 +8685,10 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
         if klass == EXCLUSIVE_CLASS and gui_token != "gui":
             tokens = (*tokens, "gui")  # the idle fuzzer looks at gui.token itself: hold it whatever this runner's is
     units = min(units, total)
+    reserve = reserve_for_job(klass, workflow, job, repo, home_repo, total)
+    if reserve:  # PREBUILD_RESERVE: every token, but R units stay free for the one prebuild guest
+        units = total - reserve
+        tokens = (*tokens, RESERVE_TOKEN)
     if busy and klass != EXCLUSIVE_CLASS:  # FAST_TIER_BUSY: nothing shared is taken; a signing job never runs busy
         if signing := exclusive_claim(capacity_dir):  # and nothing runs busy beside one (SIGNING_DRAIN)
             return False, f"capacity: {signing}"
@@ -8083,6 +8698,10 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
     # A 0-unit token class (fast, gateway: thin clients bounded by their tokens, whose gates never look at the shared
     # ledger) takes none, so it never waits behind a waiter for units.
     chunks = mem_total if klass == EXCLUSIVE_CLASS else mem_chunks(need.mib) if units > 0 else 0
+    if mem_total and total > 0 and klass == PREBUILD_CLASS:  # PREBUILD_RESERVE: its units' share of the RAM
+        chunks = min(mem_total, math.ceil(mem_total * units / total))
+    elif mem_total and reserve:  # and the reserved signer leaves that share free
+        chunks = mem_total - min(mem_total, math.ceil(mem_total * reserve / total))
     if mem_total and chunks > mem_total:
         # more than the host's RAM less the floor: it takes all of it, so it runs only when the host is otherwise
         # RAM-idle (such jobs run on 16 GiB hosts today; the memory-pressure gate still guards them)
@@ -8109,11 +8728,11 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
             return False, note
         return False, waiter_why(host_lock, passed)
 
-    # pinned: home-repo workflows the hook does not know use /private/tmp/cmux-ci itself
+    # pinned: home-repo jobs the hook does not know, costed as a compile (unlisted_class), use /private/tmp/cmux-ci
     try:
         capacity_dir.mkdir(parents=True, exist_ok=True)
         share_fleet_path(capacity_dir)
-        admission = os.open(capacity_dir / "admission.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        admission = open_ledger(capacity_dir / "admission.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     except OSError as error:
         return False, f"cannot open the capacity ledger ({type(error).__name__})"
     fds: list[int] = []
@@ -8131,6 +8750,11 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
             return False, f"{job or 'this job'} is already admitted"
         if taken_out is not None:
             taken_out.update(wants=list(tokens), need=units, mem=chunks)  # need, mem: STEP_BACKFILL
+        if klass not in (PREBUILD_CLASS, EXCLUSIVE_CLASS) and not probe(capacity_dir / f"{RESERVE_TOKEN}.token"):
+            # PREBUILD_RESERVE: the reserved signing job's R spare units belong to the prebuild guest alone
+            if taken_out is not None:
+                taken_out["wants"] = ["units"]
+            return False, f"capacity: a signing job holds this mini (its spare units are the prebuild guest's) ({job or 'unknown job'} is {klass})"
         # the gui runner's job that fits in the reserve its gate holds takes the reserved unit, which no waiter here
         # could take
         own_reserve = gui_token if gui_runner else FRESH_RESERVE_TOKEN if fresh_runner else None
@@ -8157,7 +8781,7 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
         # its step often needs this very mini (cmuxterm-hq#13078).
         if klass != GATEWAY_CLASS and os.path.isdir(os.path.dirname(host_lock)):
             # created if missing, so a worker that starts later still has to wait for this job
-            fd = os.open(host_lock, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o660)
+            fd = open_ledger(host_lock, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o660)
             share_fleet_fd(fd, host_lock)  # SHARED_FLEET: the other account's job-completed opens it O_RDWR
             for attempt in range(6):  # a fleet probe takes it exclusively for microseconds; a build keeps it
                 try:
@@ -8165,7 +8789,8 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
                     break
                 except OSError:
                     if attempt == 5:
-                        preempted = preempt_yielding(host_lock, job or "a job", holder_pids(state_dir))
+                        preempted = preempt_yielding(host_lock, job or "a job", holder_pids(state_dir),
+                                                     signing=signs_first)  # SIGNING_PREEMPTS_THE_SLOT
                         if preempted is None or not wait_host_shared(fd, PREEMPT_ADMISSION_WAIT_S):
                             os.close(fd)
                             return False, ("capacity: a fleet build holds the host lock"
@@ -8177,7 +8802,8 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
             fds.append(fd)
             waiting = bounded_waiters(state_dir, lock_waiters(host_lock, holder_pids(state_dir) | yielding_family(host_lock)),
                                       log=lambda note: print(f"{PREFIX}: {note}", flush=True),
-                                      drains=drain_lock_waiters(host_lock))
+                                      drains=drain_lock_waiters(host_lock),
+                                      onboards=onboard_lock_waiters(host_lock))
             # lsof sees only this user's processes, which is how the fleet worker runs today.
             if (waiting and tier == TIER_NIGHTLY and (klass in ("light", EXCLUSIVE_CLASS) or nightly_runner)
                     and nightly_pass(state_dir, waiting[0])):
@@ -8282,7 +8908,7 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
         # every job but a reserving runner's own leaves the idle reserves free (GUI_RESERVE, FRESH_RESERVE_TOKEN); a
         # nightly job keeps none (FEED_FIRST)
         def kept_now() -> int:
-            return 0 if tier == TIER_NIGHTLY or busy else reserve_for(gui_reserved(capacity_dir, own_reserve), units,
+            return 0 if tier == TIER_NIGHTLY or busy or klass in (PREBUILD_CLASS, EXCLUSIVE_CLASS) else reserve_for(gui_reserved(capacity_dir, own_reserve), units,
                                                                               total)
 
         kept = kept_now()
@@ -8367,7 +8993,7 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
             note += (f"; admitted though a fleet build waits for the host (pid {handed_past}): GitHub handed this job "
                      "here, so it runs, and the build gets the host when it ends")
         if held and taken_out is not None:
-            taken_out.update(units=units, units_total=total, tokens=list(taken), **{"class": klass})
+            taken_out.update(units=units, units_total=total, tokens=list(taken), reserve=reserve, **{"class": klass})
             if mem_total:
                 taken_out.update(mem_gib=chunks, mem_total_gib=mem_total, need_source=need.source)
         if held and gui_token in taken:
@@ -8614,7 +9240,7 @@ def step_fits(capacity_dir: Path, total: int, compile_slots: int, roots: int, ho
             or host_waiters(host_lock, state_dir):
         return []
     try:
-        admission: int | None = os.open(capacity_dir / "admission.lock", os.O_RDONLY | os.O_NOFOLLOW)
+        admission: int | None = open_ledger(capacity_dir / "admission.lock", os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
         admission = None  # no admission has run on this mini yet, so nothing is taken
     try:
@@ -8752,6 +9378,7 @@ class RunnerScope(NamedTuple):
     sim: bool = False  # --sim-runner (SIM_FIRST): the sim-first runner listens on a full mini
     small: bool = False  # --small-runner (SMALL_ONLY): SMALL_JOBS only, its disk hold is theirs (SMALL_JOB_DISK_GIB)
     waiter_yields: bool = False  # --yield-to-waiters (YIELD_TO_WAITERS): a dedicated gate holds off for host.lock waiters
+    trusted_nightly: bool = False  # --trusted-next-nightly: NEXT's build-nightly-app route (NIGHTLY_ALONE exempts it)
 
 
 def reserve_token(scope: RunnerScope | None) -> str | None:
@@ -8815,7 +9442,8 @@ def plain_side_runner(args: argparse.Namespace) -> bool:
 # logs "refused: seed root:", which the cut read counts.
 SIDE_SEED_FREE_OFF_ENV = "GLAEDA_SIDE_SEED_FREE_OFF"
 SIDE_SEED_FREE_OFF_FILE = "side-seed-free.off"
-CMUX_SEED_ROOTS = (Path("/Users/runner/_work/cmux"), Path("/Users/runner/_work/cmux-2"))
+# The third (cmux-3, glaeda-disk CMUX_THIRD_SEED_ROOT) counts only where provisioning marked it, as the second does.
+CMUX_SEED_ROOTS = (Path("/Users/runner/_work/cmux"), Path("/Users/runner/_work/cmux-2"), Path("/Users/runner/_work/cmux-3"))
 SEED_ROOTS_ENV = "GLAEDA_CMUX_SEED_ROOTS"  # tests: os.pathsep-joined roots instead of CMUX_SEED_ROOTS
 SEED_ROOT_LOCK = ".cmux-seed-root.lock"  # owned_spm_scratch.SEED_LOCK
 SEED_ROOT_MARKER = ".cmux-seed-root"
@@ -9449,6 +10077,65 @@ def exclusive_claim(capacity_dir: Path) -> str | None:
     return None
 
 
+# NIGHTLY_ALONE (Leo, 2026-11-12, on light jobs holding up the nightly: "Nothing else on it: no light jobs on that
+# machine during a nightly" and "THE WHOLE POINT IS \"WHEN IT'S IDLE\""): a Mac whose dedicated builder
+# (runner.dedicated: the nightly-only and trusted nightly runners) runs a job runs nothing else meanwhile, and its
+# other runners take work again the moment that job ends. A dedicated builder holds nothing in the capacity ledger
+# (dedicated_admission), so before this the pool runners beside it never saw it: on ultra2, 2026-11-13 06:57Z, the
+# nightly's build-nightly-app ran on its nightly-only-xl runner while four of its pool runners ran PR jobs (a Debug
+# xcodebuild, an optchat-chief cargo build) and the idle catch-up, at load 53.
+#   - the listener gate of every other runner on the Mac (Gate.nightly_alone) stops an idle listener while the
+#     builder has a job, and a busy one as its job ends (JOB_END_FREEZE), so GitHub hands the job to another Mac;
+#   - job-started (the backstop for a job handed over in the gap) waits NIGHTLY_ALONE_WAIT_S at most for the
+#     builder's job to end, then admits with a note: a busy Mac makes a job slower, never fails it;
+#   - glaeda-idle-warm starts no catch-up while it runs and stops a running one (its nightly_waiter watch).
+# The nightly's own runners never wait for it: a dedicated runner, the nightly slot and the trusted signing runner,
+# and a nightly-tier job on any runner. A job already running when the builder starts finishes; nothing preempts it.
+NIGHTLY_ALONE_WAIT_S = 900.0
+NIGHTLY_ALONE_READ_S = 10.0  # how long a gate keeps its reading (Gate.nightly_alone): a ps per runner per this
+
+
+def nightly_running(home: Path, skip: Path | None = None, commands: list[str] | None = None) -> str | None:
+    """Why no other job starts on this Mac now (NIGHTLY_ALONE): a dedicated builder (or a --trusted-next-nightly runner,
+    NEXT's app build route) under home other than skip has a Runner.Worker, or None. commands is every process's
+    command line (read afresh when None); a failed read raises."""
+    builders = [runner for runner in sorted(home.glob("actions-runner-glaeda*"))
+                if runner.is_dir() and not (skip is not None and os.path.realpath(runner) == os.path.realpath(skip))
+                and (runner_scope(runner).dedicated or runner_scope(runner).trusted_nightly)]
+    if not builders:
+        return None
+    if commands is None:
+        commands = subprocess.run(["/bin/ps", "-axww", "-o", "command="], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=30, check=True).stdout.splitlines()
+    for runner in builders:
+        if any(runner_worker(runner, command) for command in commands):
+            return f"the nightly builder {runner.name} runs a job on this Mac, so nothing else starts here"
+    return None
+
+
+def yield_to_nightly(home: Path, owner: Any, cap: float = NIGHTLY_ALONE_WAIT_S, skip: Path | None = None) -> str:
+    """job-started's NIGHTLY_ALONE backstop: wait while a dedicated builder here has a job, cap seconds at most.
+    Returns "" when none ran, ABANDONED when the job is cancelled meanwhile, else a note for the admission log. A
+    process table that cannot be read waits for nothing."""
+    start, shown = time.monotonic(), ""
+    while True:
+        try:
+            why = nightly_running(home, skip)
+        except Exception:  # noqa: BLE001
+            return ""
+        waited = time.monotonic() - start
+        if why is None:
+            return f"waited {waited:.0f} s for the nightly builder's job to end (NIGHTLY_ALONE)" if shown else ""
+        if owner is not None and owner.gone():
+            return ABANDONED
+        if waited >= cap:
+            return f"{why}; admitted anyway after {waited:.0f} s, its bound (NIGHTLY_ALONE_WAIT_S)"
+        if why != shown:
+            print(f"{PREFIX}: waiting: {why}; this job starts once it ends, {cap:g} s at most", flush=True)
+            shown = why
+        time.sleep(min(ADMIT_POLL_S, max(0.0, cap - waited)))
+
+
 def yield_to_exclusive(capacity_dir: Path, owner: Any, cap: float | None) -> tuple[bool, str]:
     """(True, "") once no signing job wants or holds this mini, (False, why) after cap seconds
     (YIELD_TO_EXCLUSIVE_WAIT_S when None), or (False, ABANDONED) when the job is cancelled meanwhile."""
@@ -9568,7 +10255,8 @@ def runner_scope(runner_dir: Path) -> RunnerScope:
                        fast, session, fresh, dedicated, nightly, gateway,
                        re.search(r"\s--trusted-next-signing(?:\s|$)", text) is not None,
                        dedicated and re.search(r"\s--yield-to-exclusive(?:\s|$)", text) is not None, sim, small,
-                       dedicated and re.search(r"\s--yield-to-waiters(?:\s|$)", text) is not None)
+                       dedicated and re.search(r"\s--yield-to-waiters(?:\s|$)", text) is not None,
+                       re.search(r"\s--trusted-next-nightly(?:\s|$)", text) is not None)
 
 
 def eligibility_scope(runner_dir: Path) -> tuple[str, str | None] | None:
@@ -9731,7 +10419,7 @@ def mini_full(capacity_dir: Path | None, total: int, scope: RunnerScope | None =
     if capacity_dir is None or total <= 0:
         return None
     try:
-        admission = os.open(capacity_dir / "admission.lock", os.O_RDONLY | os.O_NOFOLLOW)
+        admission = open_ledger(capacity_dir / "admission.lock", os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
         return None  # no admission has run on this mini yet, so no unit is taken
     try:
@@ -10896,6 +11584,19 @@ MEMORY_CAP_MAX_WAIT_LIMIT_MIN = 60.0  # a longer maxWaitMin is not a setting: no
 MEMORY_CAP_STAGGER_S = float(os.environ.get("GLAEDA_RUNNER_MEMORY_CAP_STAGGER_S") or 90.0)
 MEMORY_CAP_START_FILE = "mem-cap-start"
 MEMORY_CAPPED = "a new job will not fit in this mini's memory"
+# SWAP_HOLD (2026-11-21, Leo 11-17: "don't pull back just add more"; 11-19: "stretch everything till it's at like...
+# 90% cpu/ram"): a 48 GiB mini (14 listeners) hit load 527 with 20.5 of 23.5 GB of swap used, then 21.8 of
+# 23.5 GB, and macOS's out-of-application-memory alert wedged the GUI. Pressure level and reclaimable pages did not
+# say so in time. So the memory cap also holds a new job while swap USED is SWAP_USED_PCT of the swap total or more
+# (and at least SWAP_MIN_GIB, so a small swap file at idle never holds), and listens again below SWAP_RESUME_PCT.
+# It changes no capacity (listeners, the 90%/95% targets); it only defers new starts, exactly as the memory cap does
+# (same exemptions, same maxWaitMin). Unreadable swap holds nothing. memoryCap swapUsedPct (0 is off),
+# resumeSwapUsedPct and swapMinGiB set it; GLAEDA_RUNNER_SWAP_USED_PCT (a percent, or off) in the runner's
+# environment wins.
+SWAP_HOLD_ENV = "GLAEDA_RUNNER_SWAP_USED_PCT"
+SWAP_USED_PCT = 50.0
+SWAP_RESUME_PCT = 35.0
+SWAP_MIN_GIB = 2.0
 # Speculative pages are file-backed pages already in vm.page_pageable_external_count, so they are not added again.
 # The file-backed count also holds running compiles' mapped executables, so this is an upper bound: it leans toward
 # admitting, and the memory-pressure level backs it.
@@ -10906,6 +11607,24 @@ class MemoryCap(NamedTuple):
     need_mib: int
     resume_mib: int
     max_wait_s: float
+    swap_pct: float = SWAP_USED_PCT  # 0: the swap hold is off
+    swap_resume_pct: float = SWAP_RESUME_PCT
+    swap_min_mib: int = int(SWAP_MIN_GIB * 1024)
+
+
+def _swap_marks(value: dict[str, Any] | None) -> tuple[float, float, int] | None:
+    """(swapUsedPct, resumeSwapUsedPct, swapMinGiB in MiB) of a memoryCap dict, each defaulting to the code mark; None
+    when one is not a number or the marks are out of order (resume above the hold mark, a pct over 100, a negative)."""
+    value = value or {}
+    try:
+        pct = float(value.get("swapUsedPct", SWAP_USED_PCT))
+        resume = float(value.get("resumeSwapUsedPct", min(SWAP_RESUME_PCT, pct)))
+        floor = float(value.get("swapMinGiB", SWAP_MIN_GIB))
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= pct <= 100 and 0 <= resume <= pct and 0 <= floor < 1e6):
+        return None
+    return pct, resume, int(floor * 1024)
 
 
 def _memory_cap(value: Any, ram_mib: int | None = None) -> MemoryCap | None | bool:
@@ -10940,7 +11659,10 @@ def _memory_cap(value: Any, ram_mib: int | None = None) -> MemoryCap | None | bo
             return False
     else:
         return False
-    return MemoryCap(int(need), int(resume), wait * 60.0)
+    marks = _swap_marks(value if isinstance(value, dict) else None)
+    if marks is None:
+        return False
+    return MemoryCap(int(need), int(resume), wait * 60.0, *marks)
 
 
 def gate_memory_cap(doc: dict[str, Any] | None, host: str, now: float, raw: str | None = None,
@@ -10962,6 +11684,14 @@ def gate_memory_cap(doc: dict[str, Any] | None, host: str, now: float, raw: str 
     if isinstance(entry, dict) and "memoryCap" in entry and _live_entry(entry, now) \
             and (got := _memory_cap(entry["memoryCap"], ram)) is not False:
         cap = got  # type: ignore[assignment]
+    swap_env = os.environ.get(SWAP_HOLD_ENV, "").strip().lower()
+    if cap is not None and swap_env:
+        try:
+            pct = 0.0 if swap_env in ("off", "false", "no", "disabled") else float(swap_env)
+        except ValueError:
+            pct = None
+        if pct is not None and 0 <= pct <= 100:
+            cap = cap._replace(swap_pct=pct, swap_resume_pct=min(cap.swap_resume_pct, pct))
     return cap
 
 
@@ -10989,10 +11719,25 @@ def reclaimable_mib() -> int | None:
     return parse_reclaimable(out.stdout) if out.returncode == 0 else None
 
 
-def memory_short(cap: MemoryCap | None, held: bool, reclaimable: int | None, pressure: int | None) -> str | None:
+def swap_short(cap: MemoryCap, held: bool, swap: tuple[int, int] | None) -> str | None:
+    """Why swap is too full for a new job, or None: swap used (bytes, of the total) at the cap's swap_pct of the total
+    or more and at least its floor, or, once `held`, still at its resume mark or more (hysteresis). Off at 0;
+    unreadable or empty swap holds nothing."""
+    if cap.swap_pct <= 0 or swap is None or swap[1] <= 0:
+        return None
+    used, total = swap
+    mark = cap.swap_resume_pct if held else cap.swap_pct
+    if used >= cap.swap_min_mib * (1 << 20) and used * 100.0 >= total * mark:
+        return f"swap {used / (1 << 30):.1f} of {total / (1 << 30):.1f} GiB used ({used * 100.0 / total:.0f}%, " \
+               f"{'listens again under' if held else 'holds at'} {mark:g}%)"
+    return None
+
+
+def memory_short(cap: MemoryCap | None, held: bool, reclaimable: int | None, pressure: int | None,
+                 swap: tuple[int, int] | None = None) -> str | None:
     """Why a new job will not fit in memory now, or None: memory pressure at GATE_MEMORY_PRESSURE_HOLD or more, or
-    reclaimable memory under the cap's need (its resume mark once `held`, so it does not flap). Unreadable
-    readings hold nothing."""
+    reclaimable memory under the cap's need (its resume mark once `held`, so it does not flap), or swap used high
+    (swap_short). Unreadable readings hold nothing."""
     if cap is None:
         return None
     if pressure is not None and pressure >= GATE_MEMORY_PRESSURE_HOLD:
@@ -11001,7 +11746,7 @@ def memory_short(cap: MemoryCap | None, held: bool, reclaimable: int | None, pre
     mark = cap.resume_mib if held else cap.need_mib
     if reclaimable is not None and reclaimable < mark:
         return f"{reclaimable / 1024:.1f} GiB reclaimable, under {mark / 1024:g} GiB"
-    return None
+    return swap_short(cap, held, swap)
 
 
 def mean_load_per_core(samples: list[tuple[float, float]], cores: int | None, now: float) -> float | None:
@@ -11057,11 +11802,12 @@ def host_held(host_lock: str, reservation: str, now: float, state_dir: Path | No
     """Why the fleet, not a PR job, holds this host right now, or None. Our own jobs hold the host lock
     shared, so only an exclusive holder or a reservation counts. Microseconds: one non-blocking flock.
     nightly_slot: the mini's nightly slot, which a NIGHTLY_SIGNING reservation does not hold off (reservation_refusal)."""
-    why = reservation_refusal(reservation, now, nightly_slot=nightly_slot)
+    # no reservation path (a gate built without one) is no reservation, as still_reserved reads it, not a directory
+    why = reservation_refusal(reservation, now, nightly_slot=nightly_slot) if reservation else None
     if why or not os.path.exists(host_lock):
         return why
     try:
-        fd = os.open(host_lock, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = open_ledger(host_lock, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
         return None  # job-started decides what an unreadable lock means
     try:
@@ -11085,6 +11831,7 @@ def host_waiters(host_lock: str, state_dir: Path) -> set[int]:
         return set()
     return set(bounded_waiters(state_dir, lock_waiters(host_lock, holder_pids(state_dir) | yielding_family(host_lock)),
                                log=gate_log, drains=drain_lock_waiters(host_lock),
+                               onboards=onboard_lock_waiters(host_lock),
                                host_busy=lambda: host_taken(host_lock)))
 
 
@@ -11175,6 +11922,26 @@ def drain_lock_waiters(path: str) -> set[int]:
     return found
 
 
+def onboard_lock_waiters(path: str) -> set[int]:
+    """The pids whose host.lock.waiters entry is an onboard waiter's (ONBOARD_WAITER_MARKER), a regular file whose
+    pid lives. Read only."""
+    found: set[int] = set()
+    directory = Path(path + ".waiters")
+    try:
+        if directory.is_symlink():
+            return found
+        with os.scandir(directory) as entries:
+            for i, entry in enumerate(entries):
+                if i >= 1024:
+                    break
+                match = ONBOARD_WAITER_MARKER.fullmatch(entry.name)
+                if match and entry.is_file(follow_symlinks=False) and pid_alive(int(match.group(1))):
+                    found.add(int(match.group(1)))
+    except OSError:
+        pass
+    return found
+
+
 def capture_lease_waiters(path: str) -> set[int]:
     """The pids whose capture_lease_drain marker (CAPTURE_LEASE_MARKER) on path's host.lock.waiters was refreshed
     within 30 s, read only."""
@@ -11236,7 +12003,7 @@ def capture_lease_holding(host_lock: str) -> bool:
     if not fresh:
         return False
     try:
-        fd = os.open(host_lock, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = open_ledger(host_lock, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
         return True
     try:
@@ -11750,6 +12517,7 @@ def bounded_waiters(state_dir: Path, waiting: list[int] | set[int], now: float |
                     log: Callable[[str], None] | None = None,
                     identity: Callable[[int], str | None] | None = None,
                     drains: set[int] | frozenset[int] = frozenset(),
+                    onboards: set[int] | frozenset[int] = frozenset(),
                     host_busy: Callable[[], bool] | None = None) -> list[int]:
     """The waiters still owed a yield. Each waiter's wait span is kept in WAITER_SPANS_FILE, updated under its
     flock so every runner's gate and job-started agree on it. A span is keyed by pid and process start
@@ -11765,7 +12533,7 @@ def bounded_waiters(state_dir: Path, waiting: list[int] | set[int], now: float |
     on which host_busy() says no runner job runs (each counts the time since the span's last sighting, at most
     2 x GATE_WAITER_EVERY_S), or GATE_DRAIN_WAITER_MAX_HOLD_S on the wall clock, whichever ends first, then waived
     for GATE_WAITER_WAIVE_S. host_busy is asked at most once per call; without one (job-started, which is itself a
-    runner job) the host counts as busy."""
+    runner job) the host counts as busy. A pid in onboards (onboard_lock_waiters) is always owed, never waived."""
     waiting = sorted(set(waiting))
     if not waiting:
         return []
@@ -11806,6 +12574,9 @@ def bounded_waiters(state_dir: Path, waiting: list[int] | set[int], now: float |
         for pid in waiting:
             who = identity(pid)
             if who is None:  # gone, or unreadable: honour it, and keep no span a reused pid could inherit
+                owed.append(pid)
+                continue
+            if pid in onboards:  # ONBOARD_WAITER: bounded by its own --wait, never waived
                 owed.append(pid)
                 continue
             key = f"{pid}:{who}"
@@ -11950,6 +12721,22 @@ LISTENER_DONE = ("Skipping message Job.", "Caught exception from acquiring job m
                  # every other dispatcher exit (cancelled before or while the Worker starts, a lost first renew)
                  "JobDispatcher] Stop renew job request for job", "JobDispatcher] Unable to renew job request for job",
                  "Runner execution has finished")
+# ACK_BEFORE_DONE: GitHub hands a queued job to a runner the moment its last job completes, before that job's Worker
+# exits, so the listener acknowledges the next request before it logs the last job's end. cmux27 glaeda-1,
+# 2026-11-28 22:05:56Z (cmux job 141133057128, label cmux-mac): "Acknowledging runner request '3e3531b2-...'", then
+# "Finished process ... exit code 100", "Worker finished for job b2476520-...". A done line naming another job closed
+# the new request, the gate read the listener as idle and stopped it ("Best-effort acknowledge failed"), and every
+# attempt GitHub made met another job end's stop the same way (cmux30 22:07:11Z, cmux25 22:07:41Z): "not acquired by
+# Runner of type self-hosted even after multiple attempts". A done line that names a job ends only that job's span.
+LISTENER_DONE_JOB = re.compile(r"JobDispatcher\] (?:Worker finished for job|finish job request for job|"
+                               r"Stop renew job request for job|Unable to renew job request for job) ([0-9A-Fa-f-]+)")
+# LOST_ACK: the listener's own trace of a request it acknowledged as it was stopped. Logged by the gate once per
+# request, so a stop that still loses a job is named in the gate log, not found minutes later as a cancelled job.
+LISTENER_ACK_FAILED = re.compile(r"Best-effort acknowledge failed for request '([^']+)'")
+# JOB_END_SETTLE: a stop at a job's end waits until the listener has logged that job's end (LISTENER_DONE_JOB), since a
+# request handed at the job's completion is acknowledged before that line (ACK_BEFORE_DONE); a listener that logs no
+# end within this many seconds of the first look is stopped as before.
+GATE_JOB_END_SETTLE_S = float(os.environ.get("GLAEDA_RUNNER_GATE_JOB_END_SETTLE_S") or 10.0)
 
 
 def runner_worker(runner_dir: Path, command: str, program: str = "Worker") -> bool:
@@ -12067,8 +12854,38 @@ def listener_request_at(runner_dir: Path) -> tuple[str | None, float | None]:
                             tzinfo=datetime.timezone.utc).timestamp()
             request = taken.group(1) or taken.group(2)
         elif request is not None and any(done in line for done in LISTENER_DONE):
+            named = LISTENER_DONE_JOB.search(line)
+            if named is not None and named.group(1) != request:
+                continue  # ACK_BEFORE_DONE: the last job's end, logged after the next request's acknowledge
             request, at = None, None
     return request, at
+
+
+def listener_job_ended(runner_dir: Path, request: str) -> bool:
+    """JOB_END_SETTLE: the listener's trace has logged the end of REQUEST's job (a done line naming it, or the
+    listener's own exit). An unreadable or missing diag is True: nothing is left to wait for."""
+    try:
+        text = runner_diag_tail(runner_dir)
+    except OSError:
+        return True
+    if text is None:
+        return True
+    for line in text.splitlines():
+        if "Runner execution has finished" in line:
+            return True
+        named = LISTENER_DONE_JOB.search(line)
+        if named is not None and named.group(1) == request:
+            return True
+    return False
+
+
+def listener_lost_acks(runner_dir: Path) -> list[str]:
+    """LOST_ACK: the requests the newest listener trace acknowledged and then failed to (it was stopped)."""
+    try:
+        text = runner_diag_tail(runner_dir)
+    except OSError:
+        return []
+    return LISTENER_ACK_FAILED.findall(text or "")
 
 
 # POST_JOB_POLL: a listener's job status events (BrokerMessageListener). Busy while its job runs; Online once the job
@@ -12284,6 +13101,8 @@ class Gate:
         self.waiter_seen = waiter_seen_stamp(state_dir)  # the last job-started waiter refusal this gate acted on
         self.worker_noted = False
         self.defer_noted = False  # stop() said once that it kept a listener taking a job
+        self.settle_since: float | None = None  # JOB_END_SETTLE: first look at a job end not yet in the trace
+        self.lost_noted: set[str] = set()  # LOST_ACK requests already logged
         # stuck_acquire(): a request the listener acknowledged and never ran (GATE_ACQUIRE_STUCK_S) is given up, so
         # busy() and stop() no longer keep the listener for it; first_taken is when this gate first saw the request
         # without a Worker (time.monotonic), the bound when its _diag line has no stamp
@@ -12324,9 +13143,15 @@ class Gate:
         self.refused_why: str | None = None
         self.refused_stamp = 0
         self.refused_seen_at = 0.0
+        # RECEIPT_CHANGE_LOOKS: the receipt and enrollment mtimes last seen, and when they last changed (monotonic)
+        self.receipt_seen: tuple[int, int] | None = None
+        self.receipt_changed_at: float | None = None
         self.missing_why: str | None = None  # the last toolchain_missing answer, read every poll
         self.eligible_at = -GATE_ELIGIBLE_EVERY_S
         self.eligible_look: threading.Thread | None = None
+        self.eligible_looked = self.eligible_why is not None  # a look has answered (a reload carries a held answer)
+        self.eligible_gen = 0  # the look whose answer counts (ELIGIBLE_LOOK_BOUND)
+        self.eligible_first_at: float | None = None  # when the first look started (FIRST_LOOK_FIRST)
         self.tailnet_why: str | None = None  # the held off-the-tailnet answer (off_tailnet)
         self.tailnet_seen = 0  # looks in a row that found this mini off the tailnet
         self.tailnet_at = -GATE_TAILNET_EVERY_S
@@ -12370,7 +13195,7 @@ class Gate:
         # holds and since when (monotonic)
         self.mem_cap: MemoryCap | None = gate_memory_cap(None, "", 0.0)
         self.mem_at = -GATE_CPU_EVERY_S
-        self.mem_reading: tuple[int | None, int | None] = (None, None)
+        self.mem_reading: tuple[int | None, int | None, tuple[int, int] | None] = (None, None, None)
         self.mem_why: str | None = None
         self.mem_since: float | None = None
         self.mem_waived = False  # a hold ran past maxWaitMin; ignored until a new job fits again
@@ -12515,9 +13340,11 @@ class Gate:
             # (YIELD_TO_WAITERS)
             return (self.low_disk() or self.dedicated_toolchain() or self.exclusive_yield()
                     or self.fleet_build_yield() or self.waiter_yield())
+        if alone := self.nightly_alone():
+            return alone
         self.cap_sample(time.monotonic())  # HOST_LOAD_CAP reads load whatever holds the gate now
         why = self.host_claim()
-        if why is None and self.waiters and self.waiters_due():
+        if why is None and self.yields_to_waiters() and self.waiters_due():
             self.waiting, self.waiting_at = self.blocking_waiters(), time.monotonic()
         if why is None and self.waiting:
             why = waiter_why(self.host_lock, min(self.waiting))
@@ -12532,7 +13359,16 @@ class Gate:
         lock until it has lasted SIGNER_LOCK_SETTLE_S: a probe's seconds do not take the signer offline."""
         scope = runner_scope(self.runner_dir)
         why = host_held(self.host_lock, self.reservation, time.time(), self.state_dir, nightly_slot=scope.nightly)
-        if why != FLEET_BUILD_HOLDS_HOST or not scope.trusted_signing:
+        if why == FLEET_BUILD_HOLDS_HOST and scope.gateway:
+            return None  # GATEWAY_NO_MEASURE_DRAIN: its client takes no host.lock and about no CPU
+        # SETTLE_DEDICATED: a dedicated runner (cmux15's trusted-main, the only glaeda-trusted-std-xcode-26.6 runner)
+        # settles too. 2026-11-28 03:49-03:55Z its idle listener stopped three times for host.lock holds of 6-80 s
+        # and each stop cost the 60 s restart, so the census read seed signing at 0 online runners.
+        if why == FLEET_BUILD_HOLDS_HOST and scope.trusted_signing \
+                and gate_yields(self.host_lock, holder_pids(self.state_dir), SIGNING_YIELD_SUFFIX):
+            self.lock_held_since = None
+            return None  # SIGNING_PREEMPTS_THE_SLOT: its job preempts the slot at admission
+        if why != FLEET_BUILD_HOLDS_HOST or not (scope.trusted_signing or scope.dedicated):
             self.lock_held_since = None
             return why
         now = time.monotonic()
@@ -12568,6 +13404,8 @@ class Gate:
         runner only with yieldToWaiters (YIELD_TO_WAITERS), read from its job-started hook on every look so a hook
         refresh counts without restarting the gate's listen.sh argv."""
         scope = runner_scope(self.runner_dir)
+        if scope.gateway:
+            return False  # GATEWAY_NO_MEASURE_DRAIN: a waiting build waits for no gateway client (GATEWAY_NO_HOST_LOCK)
         return scope.waiter_yields if scope.dedicated else self.waiters
 
     def waiter_yield(self) -> str | None:
@@ -12618,11 +13456,32 @@ class Gate:
             return None
         return f"{why}; the next signing job goes to the other signing Mac" if why else None
 
+    def nightly_alone(self, fresh: bool = False) -> str | None:
+        """NIGHTLY_ALONE at the listener: why this runner takes no job now (a dedicated builder on this Mac has one),
+        or None. The nightly's own runners (a dedicated runner, the nightly slot, the trusted nightly and signing
+        runners) are never held. A process table that cannot be read holds nothing: job-started still waits.
+        A reading is kept NIGHTLY_ALONE_READ_S (one ps per runner per that, not per poll) unless fresh."""
+        scope = runner_scope(self.runner_dir)
+        if scope.dedicated or scope.nightly or scope.trusted_signing or scope.trusted_nightly:
+            return None
+        now = time.monotonic()
+        cached = getattr(self, "_nightly_alone", None)
+        if not fresh and cached is not None and now - cached[0] < NIGHTLY_ALONE_READ_S:
+            return cached[1]
+        try:
+            why = nightly_running(self.runner_dir.parent, self.runner_dir)
+        except Exception:  # noqa: BLE001
+            why = None
+        self._nightly_alone = (now, why)
+        return why
+
     def blocking_waiters(self) -> set[int]:
         """The fleet builds waiting for the host that this gate yields to. On the nightly slot, a waiter its jobs may
         still pass (nightly_pass_left) does not hold the gate; one whose NIGHTLY_WAITER_PASSES are spent, or whose
         pass record cannot be read, does, so a stream of nightly jobs cannot keep the build out."""
         waiting = host_waiters(self.host_lock, self.state_dir)
+        if waiting and runner_scope(self.runner_dir).trusted_signing:
+            waiting -= yielding_family(self.host_lock, SIGNING_YIELD_SUFFIX)  # SIGNING_PREEMPTS_THE_SLOT
         if self.nightly_slot:
             waiting = {pid for pid in waiting if not nightly_pass_left(self.state_dir, pid)}
         drains = waiting & drain_lock_waiters(self.host_lock) if waiting else set()
@@ -12812,7 +13671,8 @@ class Gate:
         if now - self.mem_at >= GATE_CPU_EVERY_S:
             fresh = now - self.memory_at < GATE_CPU_EVERY_S  # saturated() just read the level
             level = self.memory_pressure if fresh else memory_pressure_level()
-            self.mem_reading, self.mem_at = (reclaimable_mib(), level), now
+            swap = swap_usage() if self.mem_cap.swap_pct > 0 else None
+            self.mem_reading, self.mem_at = (reclaimable_mib(), level, swap), now
             if self.mem_reading[0] is None and sys.platform == "darwin" and not self.mem_unread_noted:
                 gate_log("the memory cap cannot read reclaimable memory (sysctl); only memory pressure applies")
                 self.mem_unread_noted = True
@@ -13200,6 +14060,8 @@ class Gate:
             return drain
         if runner_scope(self.runner_dir).dedicated:
             return self.claimed()
+        if alone := self.nightly_alone(fresh=True):
+            return alone
         self.cap_sample(time.monotonic())  # HOST_LOAD_CAP reads load whatever holds the gate now
         why = self.host_claim()
         if why is None and self.waiting:
@@ -13264,6 +14126,21 @@ class Gate:
         if scope.dedicated:
             return None
         return reservation_refusal(self.reservation, time.time(), nightly_slot=scope.nightly) if self.reservation else None
+
+    def still_held(self) -> str | None:
+        """JOB_END_HOST_HELD: the host lock (or a reservation), read afresh at a job's end, as claimed() reads it every
+        poll: why it holds this pool runner, or None. A dedicated runner never yields to it (claimed).
+
+        cmux-austin-mini-0-glaeda-8, 2026-11-29: a measurement took host.lock during a dogfood job and marked no
+        yield. The job's end froze the listener (02:05:41Z "the job's end froze the listener (pid 99933) before its
+        Worker exited: looking now"), this look found no reason (it read drains, waiters and reservations, not the
+        lock), so it thawed the listener, whose poll took screen-share-linux-chevron-nightly at 02:05:42Z; job-started
+        waited its 600 s capacity bound and refused it ("a fleet build holds the host lock", run 46208895421). The
+        listener is still frozen and not Online here, so the stop cancels no open message poll and strands no job
+        (POST_JOB_POLL's hq#12960 concern only applies once it went Online)."""
+        if runner_scope(self.runner_dir).dedicated:
+            return None
+        return self.host_claim()
 
     def runner_jobs_hold_edge(self, path: str, hold: bool, crowded: tuple[str, float] | None) -> None:
         """RUNNER_JOBS_HOLD's countable log: one "RUNNER_JOBS_HOLD start" line when a hold begins and one
@@ -13353,7 +14230,7 @@ class Gate:
                 self.evict_in_background(path, max(floor, peak, aim))
                 # the same words every poll: the gate logs a hold again only when its reason changes
                 return (f"disk full: under {full_gib:g} GiB, where no job of this runner fits; "
-                        "reclaiming (DISK_FULL_NO_LISTEN)")
+                        f"reclaiming (DISK_FULL_NO_LISTEN){disk_holders()}")
             # RUNNER_JOBS_HOLD: the jobs in flight here still have their measured disk to write, so a listener that
             # takes one more job where their writes and its own do not fit sends every job on the mini into ENOSPC
             # (cmux22, 2026-11-22 19:16Z: 1.3 GiB free with 7 runner jobs; daemon tests failed out of disk on cmux17
@@ -13657,16 +14534,35 @@ class Gate:
             self.missing_why = missing
         if missing:
             return f"ineligible: {missing}"
+        now = time.monotonic()
         running = self.eligible_look is not None and self.eligible_look.is_alive()
+        if running and now - self.eligible_at >= GATE_ELIGIBLE_LOOK_MAX_S:
+            # ELIGIBLE_LOOK_BOUND: a look past its bound (its probes hung past ELIGIBILITY_BUDGET_S) no longer keeps
+            # the held answer: the next look replaces it, and the hung one's answer, if it ever comes, is dropped
+            gate_log(f"the eligibility look has not answered in {now - self.eligible_at:.0f} s; starting a new one")
+            self.eligible_gen += 1
+            running = False
         note = eligibility_refused(self.state_dir)  # INELIGIBLE_AT_ONCE: one stat and a small read per poll
         if note is not None and note[1] != self.refused_stamp:
-            self.refused_why, self.refused_stamp, self.refused_seen_at = note[0], note[1], time.monotonic()
+            self.refused_why, self.refused_stamp, self.refused_seen_at = note[0], note[1], now
             gate_log(f"job-started refused a job here: {note[0]}; held off at once so another runner takes the "
                      "next job, until a fresh look finds the node eligible (INELIGIBLE_AT_ONCE)")
             if not running:
                 self.eligible_at = -GATE_ELIGIBLE_EVERY_S  # the look that may release it starts now
-        if not running and time.monotonic() - self.eligible_at >= GATE_ELIGIBLE_EVERY_S:
-            self.eligible_at = started = time.monotonic()
+        stamp = receipt_stamp(scope[0])  # RECEIPT_CHANGE_LOOKS
+        if stamp != self.receipt_seen:
+            if self.receipt_seen is not None:
+                gate_log("the class receipt or enrollment changed; looking at eligibility now (RECEIPT_CHANGE_LOOKS)")
+                self.receipt_changed_at = now
+                if not running:
+                    self.eligible_at = -GATE_ELIGIBLE_EVERY_S
+            self.receipt_seen = stamp
+        if not running and now - self.eligible_at >= GATE_ELIGIBLE_EVERY_S:
+            self.eligible_at = started = now
+            self.eligible_gen += 1
+            gen = self.eligible_gen
+            if self.eligible_first_at is None:
+                self.eligible_first_at = now
 
             def look() -> None:
                 try:
@@ -13674,6 +14570,9 @@ class Gate:
                 except Exception as error:  # noqa: BLE001 - a broken look must never stop the gate
                     why = None
                     gate_log(f"the eligibility look failed ({type(error).__name__}); not holding for it")
+                if gen != self.eligible_gen:
+                    return  # replaced (ELIGIBLE_LOOK_BOUND): a newer look owns the answer, and a refusal's release
+                self.eligible_looked = True
                 if self.refused_why is not None:
                     if why is None and started >= self.refused_seen_at:
                         gate_log(f"a look after job-started's refusal finds the node eligible; listening again "
@@ -13682,10 +14581,16 @@ class Gate:
                         self.refused_why = None
                     elif why is None:  # a look that began before the refusal says nothing about it: look again
                         self.eligible_at = time.monotonic() - GATE_ELIGIBLE_EVERY_S + GATE_ELIGIBLE_RECHECK_S
+                changed = self.receipt_changed_at
+                if changed is not None and started < changed:  # began before the change: look again at once
+                    self.eligible_at = time.monotonic() - GATE_ELIGIBLE_EVERY_S
+                    changed = None
+                elif changed is not None:
+                    self.receipt_changed_at = None  # this is the first look after the change
                 if why and TOOLCHAIN_MISSING in why:
                     return  # the per-poll toolchain_missing owns that answer; the held one, if any, stands
-                if why and self.refused_why is not None:
-                    self.eligible_new = None  # job-started already refused: no recheck needed to hold
+                if why and (self.refused_why is not None or (changed is not None and "timed out" not in why)):
+                    self.eligible_new = None  # job-started already refused, or a new pin: no recheck needed
                     if why != self.eligible_why:
                         gate_log(f"eligibility: {why}; held off so another runner takes the job")
                     self.eligible_why = why
@@ -13702,6 +14607,14 @@ class Gate:
 
             self.eligible_look = threading.Thread(target=look, name="eligibility", daemon=True)
             self.eligible_look.start()
+        if self.child is None and not self.eligible_why and not self.refused_why:
+            # FIRST_LOOK_FIRST: with no listener up, nothing is lost by waiting for the look, and a listener started
+            # first took jobs that job-started then refused for the very eligibility the look was reading
+            if self.eligible_new:
+                return f"ineligible: {self.eligible_new} (rechecking before the listener starts)"
+            if not self.eligible_looked and self.eligible_first_at is not None \
+                    and now - self.eligible_first_at < GATE_FIRST_LOOK_MAX_S:
+                return "ineligible: waiting for the first eligibility look before the listener starts"
         held = self.eligible_why or self.refused_why
         return f"ineligible: {held}" if held else None
 
@@ -13778,7 +14691,7 @@ class Gate:
         assert self.capacity_dir is not None
         need = listen_need(scope, fit)
         try:
-            lock = os.open(self.capacity_dir / LISTEN_LOCK, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+            lock = open_ledger(self.capacity_dir / LISTEN_LOCK, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
         except OSError:
             return mini_full(self.capacity_dir, scope.units, scope, fit)
         try:
@@ -14168,6 +15081,8 @@ class Gate:
         first poll after the job, POST_JOB_POLL) may already carry a job, so a hold waits (keeping its streak)
         instead of stopping it. The poll after a job counts only once the listener's diag shows it went Online
         (listener_went_online): before that it has no poll open, and stop() freezes it for the last look."""
+        if eligibility_hold(why):
+            return False  # INELIGIBLE_STOPS_NOW: the job that poll may carry would be refused anyway
         now = time.monotonic()
         started = self.listening_since is not None and now - self.listening_since < GATE_FIRST_POLL_S
         after_job = (not started and self.job_done_at is not None and now - self.job_done_at < GATE_FIRST_POLL_S
@@ -14233,8 +15148,18 @@ class Gate:
                     frozen.append(pid)
             if listeners:
                 request, worker = self.taking(), self.worker()
+                if request is not None and request == finished and not worker and not self.terminating \
+                        and not listener_job_ended(self.runner_dir, request):
+                    # JOB_END_SETTLE: the listener has not logged this job's end, and a request handed at the job's
+                    # completion is acknowledged before that line (ACK_BEFORE_DONE): look again once it has
+                    now = time.monotonic()
+                    self.settle_since = self.settle_since if self.settle_since is not None else now
+                    if now - self.settle_since < GATE_JOB_END_SETTLE_S:
+                        self.streak = 0
+                        return False
                 if request is not None and request in (finished, self.lost_request) and not worker:
                     request = None
+                self.settle_since = None
                 if (worker and not self.terminating) or (request is not None and not worker):
                     if not self.defer_noted:
                         gate_log(f"not stopping the listener ({why}): it is taking job request {request}"
@@ -14373,6 +15298,12 @@ class Gate:
                 if self.stop_deadline is None or self.terminating:
                     return code  # the runner exited on its own: launchd's KeepAlive decides, as before
                 self.stop_deadline, self.stopped_one = None, True
+                for lost in listener_lost_acks(self.runner_dir):
+                    if lost not in self.lost_noted:
+                        self.lost_noted.add(lost)
+                        gate_log(f"LOST_ACK: the stop ({self.held}) cancelled job request {lost} as the listener "
+                                 "acknowledged it; GitHub offers it again, and fails it 'not acquired' if every "
+                                 "attempt meets a stop")
                 gate_log(f"holding the listener off: {self.held}")
                 return None
             self.registration_ok()
@@ -14396,8 +15327,8 @@ class Gate:
                 self.watching, self.job_waited, self.freeze_at_exit, self.job_request = (), False, False, None
                 ending = self.job_end() if self.job_ending else None
                 if (why := self.draining() or self.low_disk() or self.suite_first() or self.still_waiting() or self.still_reserved()
-                        or self.exclusive_yield() or self.fleet_build_yield() or ending):
-                    if not listener_went_online(self.runner_dir):
+                        or self.still_held() or self.exclusive_yield() or self.fleet_build_yield() or self.nightly_alone(fresh=True) or ending):
+                    if not listener_went_online(self.runner_dir) or eligibility_hold(ending):  # INELIGIBLE_STOPS_NOW
                         self.unclaim()
                         self.stop(why, finished)
                         return None
@@ -14423,7 +15354,8 @@ class Gate:
                     self.waiting, self.waiting_at = self.blocking_waiters(), time.monotonic()
                 # RUNNER_DRAIN stops it at the job's end too, and so does a signing job's claim (exclusive_yield):
                 # a job that ends while the signing job waits for the drain is the one a queued job replaces at once
-                reserved = self.still_reserved() or self.draining() or self.exclusive_yield() or self.fleet_build_yield()
+                reserved = (self.still_reserved() or self.draining() or self.exclusive_yield() or self.fleet_build_yield()
+                            or self.nightly_alone())
                 # A disk floor is advisory cleanup only: never watch or freeze a Worker for it. A full disk
                 # (DISK_FULL_NO_LISTEN) is not a floor: the next job would fail there, so the listener stops at this
                 # job's end as for a reservation, and starts again once reclaim or the other jobs' ends free room.
@@ -14466,7 +15398,8 @@ class Gate:
                 # listener not frozen at its Worker's exit has usually opened its Online message poll by now, which
                 # may already carry the next job (POST_JOB_POLL, hq#12960): then the hold below waits that poll out
                 # (first_poll, from job_end's job_done_at) instead of cancelling it now
-                if (ending := self.job_end()) and not listener_went_online(self.runner_dir):
+                if (ending := self.job_end()) and (not listener_went_online(self.runner_dir)
+                                                   or eligibility_hold(ending)):  # INELIGIBLE_STOPS_NOW
                     self.unclaim()
                     self.stop(ending)
                     return None
@@ -14676,6 +15609,23 @@ def note_eligibility_refusal(state_dir: Path, why: str) -> None:
         tmp = state_dir / f".{ELIGIBILITY_REFUSED_FILE}.{os.getpid()}"
         tmp.write_text(json.dumps({"why": why, "at": time.time()}) + "\n")
         os.replace(tmp, state_dir / ELIGIBILITY_REFUSED_FILE)
+
+
+def eligibility_hold(why: str | None) -> bool:
+    """INELIGIBLE_STOPS_NOW: WHY is the gate's eligibility hold (Gate.ineligible's "ineligible: ..." answer)."""
+    return bool(why) and why.startswith("ineligible: ")
+
+
+def receipt_stamp(fleet_class: str) -> tuple[int, int]:
+    """RECEIPT_CHANGE_LOOKS: the mtimes (ns, 0 when absent) of this node's class receipt and enrollment. Two stats."""
+    config, _ = node_paths(Path.home())
+    stamps = []
+    for path in (config / "class-acceptance" / f"{fleet_class}.json", config / "enrollment.json"):
+        try:
+            stamps.append(path.stat().st_mtime_ns)
+        except OSError:
+            stamps.append(0)
+    return stamps[0], stamps[1]
 
 
 def eligibility_refused(state_dir: Path) -> tuple[str, int] | None:
@@ -15010,6 +15960,269 @@ def tree_cpu_seconds(pids: list[int]) -> dict[int, tuple[float, float]]:
         except (OSError, ctypes.ArgumentError, OverflowError):
             continue
     return out
+
+
+# Per-job disk and network (Leo, 2026-11-27: "shiet we might even wanna measure disk per job maybe bandwidth per job
+# to keep track?"), with runner_job_meter.py's field names (leo-workspace, lw#13440) so ci-dash's job_io reads the
+# Macs' lines like the Linux ones. rusage_info_v2 is v0, then v1's six child counters, then ri_diskio_bytesread and
+# ri_diskio_byteswritten (words 18 and 19 after the uuid's two). macOS has no reaped-child I/O counter, so like the
+# meter the sampler keeps each tree pid's last reading: a floor (disk_src "tree-sampled").
+RUSAGE_INFO_V2 = 2
+RUSAGE_V2_WORDS = 20
+RUSAGE_V2_READ, RUSAGE_V2_WRITTEN = 18, 19
+WORKER_NAME = "Runner.Worker"
+
+
+def tree_disk_bytes(pids: list[int]) -> dict[int, tuple[int, int]]:
+    """Each pid's (written, read) disk bytes so far (Darwin proc_pid_rusage v2), for the pids this user may read.
+    Empty off Darwin."""
+    fn = _proc_pid_rusage()
+    if fn is None:
+        return {}
+    import ctypes
+    out: dict[int, tuple[int, int]] = {}
+    buf = (ctypes.c_uint64 * RUSAGE_V2_WORDS)()
+    for pid in pids:
+        try:
+            if fn(pid, RUSAGE_INFO_V2, ctypes.byref(buf)) == 0:
+                out[pid] = (int(buf[RUSAGE_V2_WRITTEN]), int(buf[RUSAGE_V2_READ]))
+        except (OSError, ctypes.ArgumentError, OverflowError):
+            continue
+    return out
+
+
+# Workspace and cache space per job (the same ask): runner_job_meter.py's workspace_peak_mb (the largest du of
+# GITHUB_WORKSPACE + RUNNER_TEMP seen) and cache_grow_mb / cache_grow_peak_mb (the shared caches at the last du and at
+# their largest, minus at job start). ci-io-weekly read both on 0 of 9,498 rows on 2026-11-29: every row there is a
+# Mac's, and this sampler, which writes the Macs' lines, never measured them. Each du runs as its own niced child
+# polled from the sample loop, so a slow DerivedData never stalls a CPU sample; one past JOB_SPACE_DU_TIMEOUT_S is
+# killed and reads as none (the field stays absent, never 0). du -sk counts an APFS clone whole, like work_gib; the
+# caches are the runner user's, so a neighbour job's growth on the same user counts too (net_workers says how many).
+JOB_SPACE_WS_EVERY_S = 60.0
+JOB_SPACE_CACHE_EVERY_S = 3 * JOB_WRITTEN_EVERY_S
+JOB_SPACE_DU_TIMEOUT_S = 120.0
+JOB_SPACE_FINAL_WAIT_S = 3.0  # inside finish_sampler's 5 s wait: job-completed reads the record right after
+
+
+def job_space_dirs(env: Mapping[str, str] | None = None) -> list[str]:
+    env = os.environ if env is None else env
+    return [d for d in dict.fromkeys((env.get("GITHUB_WORKSPACE"), env.get("RUNNER_TEMP"))) if d and os.path.isdir(d)]
+
+
+def job_cache_dirs(env: Mapping[str, str] | None = None, home: str | None = None) -> list[str]:
+    env = os.environ if env is None else env
+    home = home or os.path.expanduser("~")
+    dirs = [env.get("RUNNER_TOOL_CACHE"), os.path.join(home, ".cache"),
+            os.path.join(home, "Library/Developer/Xcode/DerivedData"), os.path.join(home, "Library/Caches")]
+    return [d for d in dict.fromkeys(dirs) if d and os.path.isdir(d)]
+
+
+def du_kib_total(text: str) -> int | None:
+    total, seen = 0, False
+    for line in text.splitlines():
+        first = (line.split() or [""])[0]
+        if first.isdigit():
+            total, seen = total + int(first), True
+    return total * 1024 if seen else None
+
+
+class SpaceDu:
+    """One background `du -skx` over dirs at a time: start() when due, poll() each sample for its bytes."""
+
+    def __init__(self, timeout: float = JOB_SPACE_DU_TIMEOUT_S, du: str = "/usr/bin/du") -> None:
+        self.timeout, self.du = timeout, du if os.path.exists(du) else "du"
+        self.proc: subprocess.Popen | None = None
+        self.started = 0.0
+        self.took: float | None = None
+
+    def start(self, dirs: list[str]) -> bool:
+        if self.proc is not None or not dirs:
+            return False
+        try:
+            self.proc = subprocess.Popen(["nice", "-n", "19", self.du, "-skx", *dirs], stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True)
+        except OSError:
+            return False
+        self.started = time.monotonic()
+        return True
+
+    def poll(self, wait: float = 0.0) -> int | None:
+        """The finished du's bytes (once), else None; past timeout the du is killed."""
+        if self.proc is None:
+            return None
+        try:
+            out, _ = self.proc.communicate(timeout=max(0.001, min(wait, self.timeout - (time.monotonic() - self.started))))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() - self.started >= self.timeout:
+                self.stop()
+            return None
+        self.took, self.proc = round(time.monotonic() - self.started, 2), None
+        return du_kib_total(out or "")
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            with contextlib.suppress(OSError):
+                self.proc.kill()
+            with contextlib.suppress(Exception):
+                self.proc.communicate(timeout=5)
+            self.proc = None
+
+
+# Network per job where several runners share the host's interfaces (net_workers > 1 left 8,354 of 9,548 rows out of
+# ci-io-weekly on 2026-11-29): nettop's per-process byte totals summed over the job's process tree, a pid's last
+# reading kept after it exits, as disk_by_pid does. A floor: a process born and gone between two reads, and
+# launchd's nsurlsessiond fetching for the job, are missed. The host counters (net_rx_mb) stay as they are.
+JOB_NET_TREE_EVERY_S = 30.0
+NETTOP_PROC = re.compile(r"^(.*[^\d:.].*)\.(\d+)$")  # name.pid; the time column (22:01:02.123456) is not one
+
+
+def parse_nettop_bytes(text: str) -> dict[int, tuple[int, int]]:
+    """pid -> (bytes_in, bytes_out) from `nettop -P -L 1 -x -J bytes_in,bytes_out` CSV; the header names the columns."""
+    out: dict[int, tuple[int, int]] = {}
+    cols: tuple[int, int] | None = None
+    for line in text.splitlines():
+        fields = [f.strip() for f in line.split(",")]
+        if "bytes_in" in fields and "bytes_out" in fields:
+            cols = (fields.index("bytes_in"), fields.index("bytes_out"))
+            continue
+        if cols is None or len(fields) <= max(cols):
+            continue
+        proc = next((m for m in map(NETTOP_PROC.match, fields) if m), None)
+        rx, tx = fields[cols[0]], fields[cols[1]]
+        if proc and rx.isdigit() and tx.isdigit():
+            pid = int(proc.group(2))
+            old = out.get(pid, (0, 0))
+            out[pid] = (old[0] + int(rx), old[1] + int(tx))
+    return out
+
+
+class NetTop(SpaceDu):
+    """One background nettop read at a time, polled like SpaceDu; poll() gives pid -> (in, out) bytes."""
+
+    def __init__(self, timeout: float = 20.0, nettop: str = "/usr/bin/nettop") -> None:
+        super().__init__(timeout)
+        self.nettop = nettop
+
+    def start(self, dirs: list[str] | None = None) -> bool:
+        if self.proc is not None or not os.path.exists(self.nettop):
+            return False
+        try:
+            self.proc = subprocess.Popen([self.nettop, "-P", "-L", "1", "-x", "-n", "-J", "bytes_in,bytes_out"],
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                         text=True)
+        except OSError:
+            return False
+        self.started = time.monotonic()
+        return True
+
+    def poll_bytes(self, wait: float = 0.0) -> dict[int, tuple[int, int]] | None:
+        if self.proc is None:
+            return None
+        try:
+            out, _ = self.proc.communicate(timeout=max(0.001, min(wait, self.timeout - (time.monotonic() - self.started))))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() - self.started >= self.timeout:
+                self.stop()
+            return None
+        self.proc = None
+        return parse_nettop_bytes(out or "")
+
+
+class JobSpace:
+    """The job's workspace peak and its caches' growth, from SpaceDu readings on their own schedules."""
+
+    def __init__(self, ws_every: float = JOB_SPACE_WS_EVERY_S, cache_every: float = JOB_SPACE_CACHE_EVERY_S,
+                 timeout: float = JOB_SPACE_DU_TIMEOUT_S, clock: Callable[[], float] = time.monotonic) -> None:
+        self.ws, self.cache = SpaceDu(timeout), SpaceDu(timeout)
+        self.ws_every, self.cache_every, self.clock = ws_every, cache_every, clock
+        self.next_ws = self.next_cache = 0.0
+        self.ws_peak: int | None = None
+        self.cache0: int | None = None
+        self.cache_last: int | None = None
+        self.cache_peak: int | None = None
+
+    def add_ws(self, size: int | None) -> None:
+        if size is not None:
+            self.ws_peak = size if self.ws_peak is None else max(self.ws_peak, size)
+
+    def add_cache(self, size: int | None) -> None:
+        if size is not None:
+            if self.cache0 is None:
+                self.cache0 = size
+            self.cache_last = size
+            self.cache_peak = size if self.cache_peak is None else max(self.cache_peak, size)
+
+    def tick(self, final: bool = False) -> None:
+        """Collect finished dus and start the due ones. final: the running dus and one fresh cache reading, all
+        inside JOB_SPACE_FINAL_WAIT_S, since job-completed reads the record within finish_sampler's 5 s."""
+        if final:
+            deadline = time.monotonic() + JOB_SPACE_FINAL_WAIT_S
+            left = lambda: max(0.0, deadline - time.monotonic())  # noqa: E731
+            self.add_ws(self.ws.poll(left()))
+            self.add_cache(self.cache.poll(left()))
+            if self.cache0 is not None and left() > 0 and self.cache.start(job_cache_dirs()):
+                self.add_cache(self.cache.poll(left()))  # a slow one is killed below: the last periodic reading stands
+            self.ws.stop()
+            self.cache.stop()
+            return
+        self.add_ws(self.ws.poll())
+        self.add_cache(self.cache.poll())
+        now = self.clock()
+        # the dirs are read again each time: RUNNER_TEMP or the checkout may appear after the job's first sample
+        if now >= self.next_ws and self.ws.start(job_space_dirs()):
+            self.next_ws = now + self.ws_every
+        if now >= self.next_cache and self.cache.start(job_cache_dirs()):
+            self.next_cache = now + self.cache_every
+
+    def fields(self) -> dict[str, Any]:
+        mib = 1024 * 1024
+        out: dict[str, Any] = {}
+        if self.ws_peak is not None:
+            out["workspace_peak_mb"] = self.ws_peak // mib
+        if self.cache0 is not None and self.cache_last is not None and self.cache_peak is not None:
+            out["cache_grow_mb"] = (self.cache_last - self.cache0) // mib
+            out["cache_grow_peak_mb"] = (self.cache_peak - self.cache0) // mib
+        for key, du in (("du_ws_s", self.ws), ("du_cache_s", self.cache)):
+            if du.took is not None:
+                out[key] = du.took
+        return out
+
+
+def parse_netstat_ibn(text: str) -> dict[str, int] | None:
+    """{rx, tx} bytes over every non-loopback interface in `netstat -ibn` output (one <Link#N> row per interface
+    carries its totals; address rows repeat them); None when the header has no byte columns."""
+    lines = text.splitlines()
+    if not lines:
+        return None
+    head = lines[0].split()
+    try:
+        # counted from the row's end: an interface with no address (utun, bridge) has one column fewer before them
+        ib, ob = head.index("Ibytes") - len(head), head.index("Obytes") - len(head)
+    except ValueError:
+        return None
+    rx = tx = 0
+    seen: set[str] = set()
+    for line in lines[1:]:
+        f = line.split()
+        if len(f) < max(3, -min(ib, ob)) or not f[2].startswith("<Link") or f[0].startswith("lo") or f[0] in seen:
+            continue
+        seen.add(f[0])
+        try:
+            rx, tx = rx + int(f[ib]), tx + int(f[ob])
+        except ValueError:
+            continue
+    return {"rx": rx, "tx": tx}
+
+
+def host_net_bytes() -> dict[str, int] | None:
+    """The host's interface byte counters (macOS netstat -ibn); None off Darwin or when netstat fails."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.run(["netstat", "-ibn"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_netstat_ibn(out)
 
 
 def xcode_version_of(developer_dir: str | None) -> str | None:
@@ -15408,6 +16621,58 @@ class JobSamples:
         # two samples is missed, so this is a floor of the tree's CPU (cpu_src says so).
         self.cpu_by_pid: dict[int, tuple[float, float]] = {}
         self.cpu_gone: tuple[float, float] = (0.0, 0.0)  # pids whose counters restarted (pid reuse): their earlier total
+        # per-job disk and network (added fields, minor 1 still): each tree pid's last (written, read) bytes, kept the same way;
+        # the host's interface bytes at the start and end (every job on the host shares them: net_workers is the
+        # most Runner.Worker processes seen at once, so a reader trusts net_* alone when it is 1)
+        self.disk_by_pid: dict[int, tuple[int, int]] = {}
+        self.disk_gone: tuple[int, int] = (0, 0)
+        self.net_start: dict[str, int] | None = None
+        self.net_end: dict[str, int] | None = None
+        self.workers_max: int | None = None
+        self.space: JobSpace | None = None  # start_sampler sets it: workspace peak and cache growth
+        self.net_by_pid: dict[int, tuple[int, int]] = {}  # the job tree's nettop bytes, pid -> (in, out)
+        self.net_gone = (0, 0)
+
+    def add_disk(self, readings: dict[int, tuple[int, int]]) -> None:
+        for pid, (written, read) in readings.items():
+            old = self.disk_by_pid.get(pid)
+            if old is not None and written + read < old[0] + old[1]:  # a new process under a reused pid
+                self.disk_gone = (self.disk_gone[0] + old[0], self.disk_gone[1] + old[1])
+            self.disk_by_pid[pid] = (written, read)
+
+    def add_net(self, readings: dict[int, tuple[int, int]], tree: set[int] | list[int]) -> None:
+        """The tree's pids from one nettop read; a reused pid that restarts lower banks the old process's bytes."""
+        for pid in tree:
+            if pid not in readings:
+                continue
+            rx, tx = readings[pid]
+            old = self.net_by_pid.get(pid)
+            if old and (rx < old[0] or tx < old[1]):
+                self.net_gone = (self.net_gone[0] + old[0], self.net_gone[1] + old[1])
+            self.net_by_pid[pid] = (rx, tx)
+
+    def add_workers(self, n: int) -> None:
+        self.workers_max = n if self.workers_max is None else max(self.workers_max, n)
+
+    def io_fields(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.disk_by_pid:
+            mib = 1024 * 1024
+            out["disk_write_mb"] = (self.disk_gone[0] + sum(w for w, _ in self.disk_by_pid.values())) // mib
+            out["disk_read_mb"] = (self.disk_gone[1] + sum(r for _, r in self.disk_by_pid.values())) // mib
+            out["disk_src"] = "tree-sampled"
+        a, b = self.net_start, self.net_end
+        if a and b and b["rx"] >= a["rx"] and b["tx"] >= a["tx"]:  # a counter reset (an interface gone) reads as none
+            out["net_rx_mb"], out["net_tx_mb"] = (b["rx"] - a["rx"]) // (1024 * 1024), (b["tx"] - a["tx"]) // (1024 * 1024)
+            out["net_workers"] = self.workers_max
+        if self.net_by_pid or self.net_gone != (0, 0):
+            mib = 1024 * 1024
+            out["net_tree_rx_mb"] = (self.net_gone[0] + sum(r for r, _ in self.net_by_pid.values())) // mib
+            out["net_tree_tx_mb"] = (self.net_gone[1] + sum(t for _, t in self.net_by_pid.values())) // mib
+            out["net_tree_src"] = "nettop-tree-floor"
+        if self.space is not None:
+            out.update(self.space.fields())
+        return out
 
     def add_cpu(self, readings: dict[int, tuple[float, float]]) -> None:
         for pid, (user, system) in readings.items():
@@ -15515,6 +16780,7 @@ class JobSamples:
             # seconds (same as seconds), the provider; start_sampler adds runner_labels and xcode_version
             "schema_minor": 1, "wall_s": round(ended - self.started, 1), "provider": "mac-mini",
             **self.cpu_fields(),
+            **self.io_fields(),
         }
 
 
@@ -15738,6 +17004,9 @@ def start_sampler(watch_pid: int, state_dir: Path, meta: dict[str, Any], log: Pa
         started = time.time()
         started_mono = time.monotonic()
         samples = JobSamples(meta, os.cpu_count() or 1, started, interval)
+        samples.net_start = host_net_bytes()
+        samples.space = JobSpace()
+        nettop, nettop_tree, nettop_next = NetTop(), set(), 0.0  # the tree when the running read began
         if disk_path:
             samples.disk_free_start = free_or_none(disk_path)
         written = None  # RUNNER_JOB_WRITTEN: (the runner's name, the job's JobWritten, its nonce)
@@ -15770,6 +17039,15 @@ def start_sampler(watch_pid: int, state_dir: Path, meta: dict[str, Any], log: Pa
                 split = classify(rows, watch_pid, skip, test_apps)
                 tree = job_tree_pids(rows, watch_pid, skip, test_apps)
                 samples.add_cpu(tree_cpu_seconds(tree))
+                samples.add_disk(tree_disk_bytes(tree))
+                samples.add_workers(sum(1 for row in rows if os.path.basename(row[4]) == WORKER_NAME))
+                with contextlib.suppress(Exception):
+                    samples.space.tick()
+                with contextlib.suppress(Exception):
+                    if (got := nettop.poll_bytes()) is not None:
+                        samples.add_net(got, nettop_tree | set(tree))
+                    if time.monotonic() >= nettop_next and nettop.start():
+                        nettop_tree, nettop_next = set(tree), time.monotonic() + JOB_NET_TREE_EVERY_S
                 samples.add(load_average(), split, interval, queue, *disk_busy,
                             free=free_or_none(disk_path) if disk_path else None,
                             rss_kib=tree_kib(tree, rss), footprint_kib=tree_kib(tree, phys_footprints_kib(tree)))
@@ -15840,7 +17118,15 @@ def start_sampler(watch_pid: int, state_dir: Path, meta: dict[str, Any], log: Pa
                 clear_job_written(state_dir, written[0], written[2], job_ended=True)
         if disk_path:
             samples.disk_free_end = free_or_none(disk_path)
-        record = samples.summary(time.time())
+        samples.net_end = host_net_bytes()
+        ended = time.time()  # the job's end, before the last du readings below
+        with contextlib.suppress(Exception):
+            samples.space.tick(final=True)
+        with contextlib.suppress(Exception):
+            if (got := nettop.poll_bytes(1.0)) is not None:
+                samples.add_net(got, nettop_tree)
+            nettop.stop()
+        record = samples.summary(ended)
         with contextlib.suppress(Exception):
             labels = runner_labels(state_dir, meta.get("runner"))
             record["runner_labels"] = sorted(labels) if labels else None
@@ -16008,7 +17294,7 @@ def cleanup_leaked_media_apps(ignored_workers: set[int] | None = None, host_lock
         return []  # job-owned cleanup runs as the build user, never as root
     host_lock = host_lock or HOST_LOCK
     try:
-        fd = os.open(host_lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = open_ledger(host_lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return []
     try:
@@ -16781,6 +18067,36 @@ def disk_run_log() -> Path:
                           else ".local/state/glaeda/disk-runs.jsonl")
 
 
+def disk_holders(log: Path | None = None) -> str:
+    """DISK_FULL_HOLDERS: who holds a full disk, for DISK_FULL_NO_LISTEN's reason: the biggest families glaeda-disk's
+    newest pressure pass that ran (its RUN_LOG line) found and could not reclaim, with their GiB
+    ("; held by: hot-verify-cache 2.8 GiB, ..."), or "" with no such line. A bare DISK_FULL_NO_LISTEN named no owner,
+    so a gui runner held off for hours (a display Mac, 2026-11-28 22:41Z to 2026-11-29 02:0xZ) sent each reader to du the
+    disk by hand. The words change only when a pass's findings do, so the gate still logs the hold once per change."""
+    try:
+        with (log or disk_run_log()).open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            start = max(0, f.tell() - 262144)
+            f.seek(start)
+            lines = f.read().decode("utf-8", "replace").splitlines()[1 if start else 0:]
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("mode") != "pressure" or row.get("skipped"):
+            continue
+        blocked = row.get("blocked")
+        if not isinstance(blocked, dict):
+            return ""
+        held = [(str(k), float(v)) for k, v in blocked.items() if isinstance(v, (int, float)) and v > 0]
+        held.sort(key=lambda kv: -kv[1])
+        return ("; held by: " + ", ".join(f"{k} {v:g} GiB" for k, v in held[:3])) if held else ""
+    return ""
+
+
 def disk_config_sha256(disk: str | None) -> str | None:
     """glaeda-disk's config_sha256 for the glaeda-disk this hook runs: its bytes and disk-policy.json's."""
     if disk is None:
@@ -17455,7 +18771,22 @@ def main(argv: list[str] | None = None) -> int:
         admit_class = None
         if args.gateway_runner:  # its thin client takes a gateway token, never a shared unit (GATEWAY)
             admit_class = GATEWAY_CLASS
-        if not args.dedicated_admit and not args.gateway_runner and (
+        elif (not args.dedicated_admit and not args.fast_runner and not args.sim_runner and not args.nightly_runner
+              and not is_guest(repo, args.home_repo) and gateway_job(job_workflow(), os.environ.get("GITHUB_JOB", ""))):
+            # THIN_CLIENT_ANY_RUNNER: a thin cmux-ci client (GATEWAY_JOBS, an id ending in -fleet) is booked as the
+            # gateway class on whatever runner it lands on: one gateway token, no shared unit, no persistent-dd or
+            # root token, no host.lock. It only waits on the fleet, so its class must not depend on the runner.
+            # Measured (cmuxterm-hq docs/findings/2026-11-29-mac-runner-job-inventory.md): 12,547 thin-client runs
+            # 11-22..28, none on a gateway runner, booked compile 6,710 / light 5,789 / isolated 48 for 2,629 Mac
+            # job-hours and 50 core-hours; on 11-27..28, 3,838 runs held 1,095 job-hours at 99% compile, so no real
+            # compile could take those minis' root and persistent-dd tokens while the client waited on another Mac.
+            # The fast, sim-first and nightly runners keep their own admission (each takes only its own jobs).
+            # Leo, 2026-11-29: "WHY THE FUCK ARE SINGLE FUCKING LABEL SINGLE FUCKING RUNNERS TAKING OVER ENTIRE
+            # FUCKING MACHINES FOR NO FUCKING REASON".
+            admit_class = GATEWAY_CLASS
+            print(f"{PREFIX}: a thin cmux-ci client on a standard runner: booked as the gateway class "
+                  "(THIN_CLIENT_ANY_RUNNER), no shared unit and no host.lock", flush=True)
+        if not args.dedicated_admit and admit_class != GATEWAY_CLASS and (
                 args.gui_runner or args.session_runner or job_class(
                 os.environ.get("GITHUB_JOB", ""), repo, args.home_repo, job_workflow())[0] in CONSOLE_CLASSES):
             why = console_refusal()
@@ -17535,6 +18866,10 @@ def main(argv: list[str] | None = None) -> int:
                 cap = bounded_wait(cap, GATEWAY_CAPACITY_WAIT_S)
             claim_class = admit_class or job_class(os.environ.get("GITHUB_JOB", ""), repo, args.home_repo,
                                                    job_workflow())[0]
+            isolated_bound = isolated_capacity_wait(repo, args.home_repo, claim_class, tier)
+            if isolated_bound is not None and cap is not None and cap <= isolated_bound:
+                isolated_bound = None  # a shorter bound already holds
+            isolated_noted = False
             if claim_class == EXCLUSIVE_CLASS and not is_guest(repo, args.home_repo):
                 hook = hook_sha256()
                 if signing_hook_listed(repo, os.environ.get("GITHUB_SHA"), hook) is False:
@@ -17551,6 +18886,29 @@ def main(argv: list[str] | None = None) -> int:
                       + ("holding every other admission here meanwhile, then is refused so the run's Blacksmith job "
                          "signs" if drain_bound == SIGNING_DRAIN_WAIT_S else
                          "then is refused so its re-run takes Blacksmith"), flush=True)
+            if claim_class == PREBUILD_CLASS and not prebuild_reserve_units():
+                # PREBUILD_RESERVE off (R unset or 0): no signer leaves a reserve, so a guest here would hold the mini
+                # while the next nightly-next-one waits out its whole compile
+                return refused("no prebuild reserve is configured on this mini (GLAEDA_PREBUILD_UNITS or the fleet "
+                               "prebuild-units file is unset or 0), so the run's signer compiles for itself")
+            if claim_class == PREBUILD_CLASS:
+                cap = bounded_wait(cap, PREBUILD_CAPACITY_WAIT_S)
+                print(f"{PREFIX}: a prebuild guest: it takes {prebuild_reserve_units() or PREBUILD_UNITS_DEFAULT} units "
+                      f"and the prebuild token, waits {PREBUILD_CAPACITY_WAIT_S:g} s at most, then is refused so its "
+                      "run's signer compiles for itself (PATCH; root fix: a per-run lease)", flush=True)
+            if (tier != TIER_NIGHTLY and claim_class != EXCLUSIVE_CLASS and not args.nightly_runner
+                    and not args.trusted_next_signing and not args.trusted_next_nightly and not args.dedicated_admit):
+                # NIGHTLY_ALONE's backstop: the gate held this runner off while the nightly builder ran, but a job
+                # can be handed over in the gap between its look and the builder's start
+                alone_started = time.monotonic()
+                own = Path(os.path.abspath(__file__)).parent.parent  # <runner>/glaeda-hooks/<this hook>
+                alone = yield_to_nightly(own.parent, owner, skip=own)
+                if alone == ABANDONED:
+                    return abandoned()
+                if alone:
+                    print(f"{PREFIX}: {alone}", flush=True)
+                if cap is not None:  # one setup budget: the nightly's wait counts against it too
+                    cap = max(0.0, cap - (time.monotonic() - alone_started))
             if cap is not None and disk_low_waited[0] > 0:
                 cap = max(0.0, cap - disk_low_waited[0])  # one setup budget: the disk turn's wait counts against it
             if tier == TIER_NIGHTLY:
@@ -17590,14 +18948,15 @@ def main(argv: list[str] | None = None) -> int:
                                                nightly_runner=args.nightly_runner,
                                                signs_first=args.trusted_next_signing)
                     if held and claim_class == EXCLUSIVE_CLASS:
-                        stray = stray_job_processes(Path.home(), owner.pid if owner else 0)
+                        where: dict[int, str] = {}
+                        stray = stray_job_processes(Path.home(), owner.pid if owner else 0, where)
                         if stray is None or stray:
                             release_host_lock(args.state_dir)
                             held = False
                             note = ("capacity: cannot list the processes in the runners' _work, so the mini is not "
                                     "known to be drained" if stray is None else
                                     f"capacity: {len(stray)} process(es) of an earlier job still run in a runner's "
-                                    f"_work (pids {', '.join(map(str, stray[:8]))}), so the mini is not drained")
+                                    f"_work ({stray_note(stray, where)}), so the mini is not drained")
                     if held or not note.startswith("capacity:"):
                         break
                     waited = time.monotonic() - start
@@ -17623,6 +18982,15 @@ def main(argv: list[str] | None = None) -> int:
                         break
                     if left <= 0:
                         break
+                    if isolated_bound is not None and isolated_need_fills(taken.get("need"), args.capacity_units):
+                        if not isolated_noted:
+                            isolated_noted = True
+                            print(f"{PREFIX}: an isolated job whose need fills this mini ({taken.get('need')} of "
+                                  f"{args.capacity_units} units) waits {isolated_bound:g} s at most for it to empty "
+                                  f"(ISOLATED_WAIT; {ISOLATED_WAIT_ENV}=off lifts it), then is refused so cmux's "
+                                  "owned-pool rescue places it again", flush=True)
+                        if waited >= isolated_bound:
+                            break
                     wants = list(taken.get("wants") or [])
                     if admit_class != GATEWAY_CLASS:  # a gateway client's wait holds no other runner (GATEWAY)
                         write_want(marker, since, wants, tier,
@@ -17721,6 +19089,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{PREFIX}: {guarded}", flush=True)
         if shim := install_git_shim(repo):
             print(f"{PREFIX}: {shim}", flush=True)
+            if kick := mirror_miss_kick(repo):
+                print(f"{PREFIX}: {kick}", flush=True)
         unsparsed = ""
         with contextlib.suppress(Exception):  # must not fail an admitted job
             unsparsed = unsparse_workspace(os.environ.get("GITHUB_WORKSPACE"))

@@ -33,6 +33,12 @@ RUNNER_CLASSES = ("xl", "std", "light")
 MEMBER_CLASSES = RUNNER_CLASSES + ("dev", "borrowed")
 AVAILABILITY = ("dedicated", "opportunistic")
 RUNNER_ROLE = "ci-runner"
+# TRY_HOST: a host agents try live builds on (cmux app try, GUI checks, computer use, Cloud starts) never runs a GitHub
+# runner, whatever else its roles say: CI jobs on it would move every measurement and GUI check made there. Leo,
+# 2026-11-29: "WE EITHER DEFER 16 TO CI OR WE PICK ONE OF THE NEW M5 PROS FROM 25-34 ANY TO USE AS A DE FACTO REMOTE
+# MACHINE THAT WE HAVE ACCESS TO AND YOU GUYS JUST TRY STUFF ON OR WE HAVE BOTH". glaeda-cmux-runner-fleet retires
+# every pool instance a try host still has (TRY_HOST_RETIRE).
+TRY_HOST_ROLE = "try-host"
 VERSION_RE = r"[0-9][0-9.]*"
 # Runners per member and the weighted capacity units they share (glaeda-cmux-runner-hook): units are cores, so
 # capacityUnits is the member's core count and a job costs the cores it is estimated to use (a compile 5, an
@@ -545,6 +551,8 @@ def member_labels(manifest: Any, member: str, xcode_ok: Callable[[dict[str, Any]
         return None, f"{member} is class {klass}, which never runs a GitHub runner on the host"
     if availability not in AVAILABILITY:
         return None, f"{member} availability {availability!r} is not one of {', '.join(AVAILABILITY)}"
+    if TRY_HOST_ROLE in roles:
+        return None, f"{member} is a {TRY_HOST_ROLE} (agents try live builds there), which never runs a GitHub runner"
     if RUNNER_ROLE not in roles:
         return None, f"{member} roles do not include {RUNNER_ROLE}"
     hardware = host.get("hardware")
@@ -630,13 +638,19 @@ def member_labels(manifest: Any, member: str, xcode_ok: Callable[[dict[str, Any]
         return None, f"{member} runner.poolUser has no pool runner to run: runner.dedicatedOnly installs none"
     ready = [a for a in apps if re.fullmatch(VERSION_RE, str(a.get("version") or "")) and xcode_ok(a)]
     versions = [str(a["version"]) for a in ready]
+    # POOL_LABEL_FOLLOWS_XCODE: a pool label promises the job builds with that Xcode, but every job on the runner gets
+    # the pool Xcode (export_developer_dir, the class receipt's build), so pool labels name only its version; the
+    # xcode-<v> labels still list every ready app. 2026-11-28: runners on a class receipt for 26.6 advertised
+    # glaeda-*-xcode-27.2 beside it, so jobs routed by the 27.2 pin built with 26.6.
+    pool_apps = pool_xcode_first(ready, accepted_build or accepted_xcode_build(manifest, hardware))
+    pool_versions = [str(a["version"]) for a in ready if pool_apps and str(a.get("path")) == pool_apps[0]][:1]
     # Opportunistic members never carry a pool label, so they never receive a required job.
     # A dedicatedOnly member has no pool instance, so it is in no pool (declared_pools, capacity totals)
-    pools = ([pool_label(klass, v, bool(trusted_ref), normal_pool_prefix) for v in versions]
+    pools = ([pool_label(klass, v, bool(trusted_ref), normal_pool_prefix) for v in pool_versions]
              if availability == "dedicated" and not dedicated_only else [])
-    dev_pools = ([pool_label(k, v, False, DEV_COMPILE_POOL_PREFIX) for v in versions for k in dev_classes(klass)]
+    dev_pools = ([pool_label(k, v, False, DEV_COMPILE_POOL_PREFIX) for v in pool_versions for k in dev_classes(klass)]
                  if dev_compile and availability == "dedicated" else [])
-    nightly_pools = ([pool_label(k, v, False, NIGHTLY_POOL_PREFIX) for v in versions for k in nightly_classes(klass)]
+    nightly_pools = ([pool_label(k, v, False, NIGHTLY_POOL_PREFIX) for v in pool_versions for k in nightly_classes(klass)]
                      if nightly_slot and availability == "dedicated" else [])
     # Declared (the ios-simulators role) and, when the caller can look (the installer on the mini), a simulator
     # runtime actually present: an iOS job routed here must be able to boot one. Without a check (the fleet
@@ -709,10 +723,12 @@ def member_labels(manifest: Any, member: str, xcode_ok: Callable[[dict[str, Any]
     # placement check: simRunners is a class default, so every member of the class reads it, and a member with no
     # simulator (a trustedRef nightly host) is not misconfigured by it. On 2026-11-14 the check ran first and held
     # cmux15, the nightly host, out of every runner-heal pass ("simRunners needs a dedicated runner").
+    # A sim-first runner takes pull request jobs, so a trustedRef, non-dedicated or poolPrefix member gets none
+    # rather than a refusal, as smallRunners below. 2026-11-28: the refusal held cmux22 (a trusted-only promote
+    # host whose class default carries simRunners) out of every relabel, and its 19 runners stayed offline.
     sim = sim if ios_sim else 0
-    if sim and (trusted_ref is not None or availability != "dedicated" or normal_pool_prefix):
-        return None, (f"{member} runner.classes.{klass}.simRunners needs a dedicated runner without trustedRef "
-                      "(a sim-first runner takes pull request jobs) in the default pool namespace (no poolPrefix)")
+    if trusted_ref is not None or availability != "dedicated" or normal_pool_prefix:
+        sim = 0
     if not (isinstance(small, int) and not isinstance(small, bool) and 0 <= small <= MAX_SMALL_RUNNERS):
         return None, f"runner.classes.{klass}.smallRunners must be 0 to {MAX_SMALL_RUNNERS}"
     # A small runner takes pull request jobs, so only a dedicated member without trustedRef, in the default pool
@@ -738,8 +754,7 @@ def member_labels(manifest: Any, member: str, xcode_ok: Callable[[dict[str, Any]
             "dedicatedOnly": dedicated_only, "poolUser": pool_user,
             "nightlySlot": nightly_slot, "nightlyInstance": roots + int(dev_compile) if nightly_slot else None,
             "minFreeGib": floor if isinstance(floor, (int, float)) and floor > 0 else None,
-            "hardware": hardware, "xcodeApps": pool_xcode_first(ready, accepted_build or accepted_xcode_build(
-                manifest, hardware)), "iosSim": ios_sim,
+            "hardware": hardware, "xcodeApps": pool_apps, "iosSim": ios_sim,
             "runners": runners, "capacityUnits": units, "reserveCores": reserve, "compileSlots": compile_slots,
             "listeners": member_listeners(manifest, hardware, units, reserve),
             "trustedRef": trusted_ref, "trustedRepo": trusted_repo, "trustedNextNightly": next_nightly,

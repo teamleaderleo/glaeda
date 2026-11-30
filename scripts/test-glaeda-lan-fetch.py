@@ -245,6 +245,16 @@ os.execv(sys.executable, [sys.executable, os.environ["FAKE_SERVE"], "--role", "c
 """
 
 
+# Stands in for /usr/bin/ssh to a cache host that answers at a scripted pace: FAKE_PACE is a JSON list of
+# [seconds, "line"] (a header line) or [seconds, bytes] (that many payload bytes), each after its pause.
+FAKE_PACED_SSH = """import json, os, sys, time
+for pause, item in json.loads(os.environ["FAKE_PACE"]):
+    time.sleep(pause)
+    os.write(1, ("glaeda-seed-serve 1 " + item + "\\n").encode() if isinstance(item, str) else b"x" * item)
+time.sleep(30)
+"""
+
+
 class LanCacheTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -275,8 +285,12 @@ class LanCacheTest(unittest.TestCase):
                            "FAKE_BUCKETS": os.fspath(self.buckets), "FAKE_CURL_LOG": os.fspath(self.curl_log)})
         self.out = base / "job"
         self.out.mkdir()
+        self.copies = base / "copies"
+        self.saved_copies = (lf.LOCAL_COPIES, lf.LOCAL_COPY_BYTES, lf.LOCAL_COPY_FREE_FLOOR)
+        lf.LOCAL_COPIES, lf.LOCAL_COPY_FREE_FLOOR = self.copies, 0
 
     def tearDown(self) -> None:
+        lf.LOCAL_COPIES, lf.LOCAL_COPY_BYTES, lf.LOCAL_COPY_FREE_FLOOR = self.saved_copies
         lf.SSH, env = self.saved
         os.environ.clear()
         os.environ.update(env)
@@ -306,6 +320,63 @@ class LanCacheTest(unittest.TestCase):
         self.assertEqual(self.downloads(), ["https://ci-cache.cmux.com/v1/macOS-ARM64/objects/spm-abc.tar.zst"])
         self.assertEqual(sorted(p.name for p in self.out.iterdir() if p.name.startswith(".")), [])
 
+    def copies_on_disk(self) -> list[str]:
+        return sorted(p.name for p in self.copies.iterdir()) if self.copies.is_dir() else []
+
+    def test_a_fetched_object_is_answered_from_the_local_copy_after(self):
+        # cmux8s fetched one 2.18 GB ios-spm archive 13 times in two days: the second ask is local
+        data = os.urandom(200000)
+        name = self.put(data)
+        code, record, _ = self.fetch(name)
+        self.assertEqual((code, record["source"]), (0, "lan-cache"), record)
+        self.assertNotIn("local_copy", record)
+        self.assertEqual(self.copies_on_disk(), [f"{lf.local_key(name)}-{len(data)}.obj"])
+        self.assertEqual(stat.S_IMODE(self.copies.stat().st_mode), 0o700)
+        os.environ["FAKE_CACHE_HOST"] = "10.0.0.1"  # the cache host is gone: the copy still answers
+        code, record, dest = self.fetch(name, "again")
+        self.assertEqual((code, record["source"], record["bytes"]), (0, "local-copy", len(data)), record)
+        self.assertEqual(dest.read_bytes(), data)
+        dest.write_bytes(b"the job may rewrite its own file")  # a clone, not the copy itself
+        code, _ = lf.fetch_cache(name, self.out / "third", None)  # no config needed for a copy
+        self.assertEqual((code, (self.out / "third").read_bytes()), (0, data))
+        self.assertEqual(len(self.downloads()), 1)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir() if p.name.startswith(".")), [])
+
+    def test_a_copy_that_is_not_its_recorded_size_is_dropped_and_fetched_again(self):
+        data = os.urandom(50000)
+        name = self.put(data)
+        self.assertEqual(self.fetch(name)[0], 0)
+        (copy,) = self.copies.iterdir()
+        copy.write_bytes(data[:100])
+        (self.copies / f"{lf.local_key(name)}-7.obj").symlink_to(copy)
+        code, record, dest = self.fetch(name, "again")
+        self.assertEqual((code, record["source"], dest.read_bytes()), (0, "lan-cache", data), record)
+        self.assertEqual(self.copies_on_disk(), [copy.name])
+        self.assertEqual(copy.read_bytes(), data)
+
+    def test_copies_are_held_to_their_budget_newest_first_and_never_past_the_floor(self):
+        lf.LOCAL_COPY_BYTES = 250000
+        names = [self.put(os.urandom(100000), file=f"spm-{i}.tar.zst") for i in range(3)]
+        for i, name in enumerate(names):
+            self.assertEqual(self.fetch(name, f"d{i}")[0], 0)
+            time.sleep(0.02)
+        self.assertEqual(self.copies_on_disk(), sorted(f"{lf.local_key(n)}-100000.obj" for n in names[1:]))
+        self.assertEqual(self.fetch(names[1], "reuse")[1]["source"], "local-copy")
+        lf.LOCAL_COPY_FREE_FLOOR = 1 << 62
+        code, record, _ = self.fetch(self.put(b"y" * 1000, file="spm-big.tar.zst"), "floor")
+        self.assertEqual((code, record["local_copy"]), (0, "the volume is near its floor"))
+        lf.LOCAL_COPY_FREE_FLOOR, lf.LOCAL_COPY_BYTES = 0, 10
+        code, record, _ = self.fetch(self.put(b"z" * 1000, file="spm-huge.tar.zst"), "huge")
+        self.assertEqual((code, record["local_copy"]), (0, "larger than the local copy budget"))
+
+    def test_a_copies_directory_that_is_not_private_is_not_used(self):
+        self.copies.mkdir(mode=0o755)
+        os.chmod(self.copies, 0o755)
+        name = self.put(b"q" * 5000)
+        code, record, _ = self.fetch(name)
+        self.assertEqual((code, record["local_copy"]), (0, "no private copies directory"))
+        self.assertEqual(self.copies_on_disk(), [])
+
     def test_clients_waiting_on_one_fill_share_it_and_hear_its_progress(self):
         data = os.urandom(40960)
         name = self.put(data)
@@ -330,6 +401,45 @@ class LanCacheTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertFalse(dest.exists())
         self.assertEqual(lf.fetch_cache(name, self.out / "z", None)[0], 1)  # no config: download directly
+
+    def paced(self, pace: list) -> tuple[int, dict, float]:
+        script = self.base / "fake-paced-ssh"
+        script.write_text(f"#!{sys.executable}\n" + FAKE_PACED_SSH, encoding="utf-8")
+        script.chmod(0o755)
+        os.environ["FAKE_PACE"] = json.dumps(pace)
+        saved = (lf.SSH, lf.CACHE_FLOOR, lf.CACHE_FLOOR_WINDOW, lf.CACHE_STALL)
+        lf.SSH, lf.CACHE_FLOOR, lf.CACHE_FLOOR_WINDOW, lf.CACHE_STALL = os.fspath(script), 1 << 20, 0.6, 30.0
+        conf = json.loads(self.conf.read_text(encoding="utf-8"))
+        self.conf.write_text(json.dumps({**conf, "addresses": ["172.20.21.202"]}), encoding="utf-8")
+        try:
+            started = time.monotonic()
+            code, record = lf.fetch_cache("ci-cache.cmux.com/macOS-ARM64/spm-abc.tar.zst", self.out / "archive",
+                                          lf.load_cache_config(self.conf))
+            return code, record, time.monotonic() - started
+        finally:
+            lf.SSH, lf.CACHE_FLOOR, lf.CACHE_FLOOR_WINDOW, lf.CACHE_STALL = saved
+
+    def test_a_fill_that_keeps_reporting_under_the_floor_is_given_up(self):
+        # The 2026-11-28 shape: progress lines every pause, each a few bytes more, never stalled, never done.
+        code, record, took = self.paced([[0.1, f"filling {n * 1000}"] for n in range(200)])
+        self.assertEqual(code, 1, record)
+        self.assertIn("under 1 MB/s", record["error"])
+        self.assertLess(took, 5)
+        self.assertFalse((self.out / "archive").exists())
+
+    def test_a_stream_under_the_floor_is_given_up(self):
+        code, record, took = self.paced([[0, "hit-cache 100000000"]] + [[0.1, 1000]] * 200)
+        self.assertEqual(code, 1, record)
+        self.assertIn("under 1 MB/s", record["error"])
+        self.assertLess(took, 5)
+        self.assertFalse((self.out / "archive").exists())
+
+    def test_a_fill_and_stream_over_the_floor_complete(self):
+        # 10 MB/s of fill reports, then the stream: its window starts over, so the fill's bytes are not its own.
+        pace = [[0.1, f"filling {n << 20}"] for n in range(0, 20)] + [[0, "hit-cache 3000000"]]
+        code, record, _ = self.paced(pace + [[0.05, 300000]] * 10)
+        self.assertEqual((code, record.get("bytes")), (0, 3000000), record)
+        self.assertEqual((self.out / "archive").stat().st_size, 3000000)
 
     def test_only_cache_objects_of_known_buckets_are_asked(self):
         for parts in (("evil.example", "ns", "a.tar.zst"), ("ci-cache.cmux.com", "../x", "a.tar.zst"),
