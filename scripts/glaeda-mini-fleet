@@ -3642,6 +3642,7 @@ def start_drain(manifest: dict[str, Any], name: str) -> Any:
     reader.start()
     reader.join(DRAIN_CONFIRM_SECONDS)
     if said and b"draining" in said[-1]:
+        keep_drain_alive(proc)
         return proc
     if said and b"nothing to drain" in said[-1]:
         proc.wait(timeout=10)
@@ -3656,6 +3657,25 @@ def start_drain(manifest: dict[str, Any], name: str) -> Any:
     code = drain_exit(proc)
     say(f"{name}: could not hold new jobs off (drain ssh exit {'?' if code is None else code}); retrying")
     return None
+
+
+DRAIN_KEEPALIVE_SECONDS = 30
+
+
+def keep_drain_alive(proc: Any) -> None:
+    """Write a byte to the drain every DRAIN_KEEPALIVE_SECONDS while it runs: host_drain ends its waiter entry after
+    120 s without one, so a drain whose operator vanished (asleep, offline) stops pausing the host's worker."""
+
+    def beat() -> None:
+        while drain_exit(proc) is None:
+            try:
+                proc.stdin.write(b"\n")
+                proc.stdin.flush()
+            except (OSError, ValueError, AttributeError):
+                return
+            time.sleep(DRAIN_KEEPALIVE_SECONDS)
+
+    threading.Thread(target=beat, daemon=True).start()
 
 
 def close_drains(drains: dict[str, Any]) -> None:
