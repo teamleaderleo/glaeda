@@ -132,6 +132,11 @@ class ManifestTests(unittest.TestCase):
         with mock.patch.object(mf.socket, "create_connection") as connect:
             self.assertEqual(mf.lan_fallback(loaded, ["personal-entry"]), (None, []))
         connect.assert_not_called()
+        with mock.patch.object(mf, "observe") as observe:
+            for name in ("personal-entry", "Coordinator-Mini.local", "personal"):
+                with self.assertRaisesRegex(mf.Failure, "never_touch"):
+                    mf.cmd_admit(Path("unused"), loaded, [name], None, "std", None, False)
+        observe.assert_not_called()
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "m.json"
             path.write_text(json.dumps(loaded))

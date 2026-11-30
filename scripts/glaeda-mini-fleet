@@ -810,8 +810,14 @@ def host_key(name: str) -> str:
 def protected_host(manifest: dict[str, Any], name: str) -> bool:
     """Never-touch covers the inventory key, SSH hostname and operator alias."""
     never = {host_key(n) for n in manifest.get("never_touch", [])}
-    host = manifest.get("hosts", {}).get(name) or {}
-    return any(host_key(n) in never for n in (name, host.get("hostname") or "", host.get("alias") or ""))
+    wanted = host_key(name)
+    if wanted in never:
+        return True
+    for key, host in manifest.get("hosts", {}).items():
+        identities = {host_key(n) for n in (key, host.get("hostname") or "", host.get("alias") or "")}
+        if wanted in identities and identities & never:
+            return True
+    return False
 
 
 def host_ssh_user(manifest: dict[str, Any], name: str) -> str:
@@ -6080,6 +6086,9 @@ def cmd_admit(path: Path, manifest: dict[str, Any], names: list[str], observed: 
               hardware: str | None, write: bool) -> int:
     if not names:
         raise Failure("admit needs the new hosts' names")
+    for name in names:
+        if protected_host(manifest, name):
+            raise Failure(f"{name} is in never_touch; this tool does not connect to it")
     if observed is None:
         # Probe the new names as stub members, so they get the fleet's ssh user.
         scratch = {**manifest, "hosts": {**manifest["hosts"], **{n: {} for n in names if n not in manifest["hosts"]}}}
