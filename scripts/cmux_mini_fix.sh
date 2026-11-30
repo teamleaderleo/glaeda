@@ -122,6 +122,29 @@ cmux_clone() {  # REPO REF ROOT DEPTH
   submodules "$3" "$4"
 }
 
+# Bring a clean checkout to REF. cmux_clone leaves an existing checkout where it is, and accept-local builds from
+# it: 2026-11-29 a two-month-old shallow ~/cmux failed "No Xcode is pinned for macOS 27 runners". It never
+# discards: a dirty tree, or commits no remote has, are refused. The fetch is shallow, so the branch is set to
+# FETCH_HEAD (--ff-only fails on a shallow clone: "unrelated histories").
+cmux_to_ref() {  # REPO REF ROOT DEPTH
+  local root want; root=$(home "$3")
+  [ -e "$root/.git" ] || refuse "$root is not a git checkout"
+  if [ -n "$(git -C "$root" status --porcelain)" ]; then
+    refuse "$root has local changes (git status --porcelain is not empty); commit, stash or move them, then run repair again. Nothing was changed"
+  fi
+  git -C "$root" fetch --depth 1 "https://github.com/$1.git" "$2"
+  want=$(git -C "$root" rev-parse --verify -q 'FETCH_HEAD^{commit}') || refuse "fetching $2 from $1 gave no commit"
+  if [ "$(git -C "$root" rev-parse HEAD)" = "$want" ]; then
+    say "unchanged: $root is at $2 (${want:0:12})"; submodules "$3" "$4"; return
+  fi
+  if [ -n "$(git -C "$root" rev-list -n 1 HEAD --not --remotes --tags)" ]; then
+    refuse "$root has commits that no remote has; push or move them, then run repair again. Nothing was changed"
+  fi
+  git -C "$root" checkout -q -B "$2" FETCH_HEAD
+  say "moved: $root to $2 (${want:0:12})"
+  submodules "$3" "$4"
+}
+
 submodules() {  # ROOT DEPTH (0 means full history)
   local root; root=$(home "$1")
   [ -e "$root/.git" ] || refuse "$root is not a git checkout"

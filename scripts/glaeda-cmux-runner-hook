@@ -3557,6 +3557,14 @@ CAPTURE_LEASE_ACTIVITY_FRESH_S = 120.0
 # 2026-11-16: the reboot drain pid 61199 waited 70 min from 05:40Z, let go at 10 min each cycle, and never got the
 # mini its stalled performance cores needed rebooted.
 ONCE_DRAIN_MARKER = re.compile(r"([1-9][0-9]*)-[0-9]+-[a-z_][a-z0-9_-]*-drain")
+# ONBOARD_WAITER: glaeda-mini-fleet repair/upgrade/onboard --wait (scripts/cmux_mini_fix.sh host_drain) registers
+# `<pid>-onboard` in host.lock.waiters, live while its perl pid is, and ends it when the operator's --wait timeout
+# passes or its ssh drops. That timeout already bounds it, so the gate honours it for as long as it lives and never
+# waives it: a runner job running still finishes first, only new jobs wait. 2026-11-29, one fleet Mac: three repair
+# runs in a row (90, 90 and 75 min) timed out without the lock, because the 10 min GATE_WAITER_MAX_HOLD_S waiver let a
+# runner take a new job on every cycle, so the host was never free. A build waiter with no such bound is still
+# waived (the 2026-10-26 incident above).
+ONBOARD_WAITER_MARKER = re.compile(r"([1-9][0-9]*)-onboard")
 WAITER_SPANS_FILE = "fleet-waiter-spans.json"  # in the state dir, shared by every runner's gate and job-started
 # Nightly jobs come first on the fleet (Leo, 2026-10-27): a nightly-tier job is admitted ahead of a waiting fleet build
 # (take_capacity), and each such admission counts against NIGHTLY_WAITER_PASSES per waiter, which the nightly slot's
@@ -8860,7 +8868,8 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
             fds.append(fd)
             waiting = bounded_waiters(state_dir, lock_waiters(host_lock, holder_pids(state_dir) | yielding_family(host_lock)),
                                       log=lambda note: print(f"{PREFIX}: {note}", flush=True),
-                                      drains=drain_lock_waiters(host_lock))
+                                      drains=drain_lock_waiters(host_lock),
+                                      onboards=onboard_lock_waiters(host_lock))
             # lsof sees only this user's processes, which is how the fleet worker runs today.
             if (waiting and tier == TIER_NIGHTLY and (klass in ("light", EXCLUSIVE_CLASS) or nightly_runner)
                     and nightly_pass(state_dir, waiting[0])):
@@ -11888,6 +11897,7 @@ def host_waiters(host_lock: str, state_dir: Path) -> set[int]:
         return set()
     return set(bounded_waiters(state_dir, lock_waiters(host_lock, holder_pids(state_dir) | yielding_family(host_lock)),
                                log=gate_log, drains=drain_lock_waiters(host_lock),
+                               onboards=onboard_lock_waiters(host_lock),
                                host_busy=lambda: host_taken(host_lock)))
 
 
@@ -11973,6 +11983,26 @@ def drain_lock_waiters(path: str) -> set[int]:
                     found.add(int(match.group(1)))
                 elif once and pid_alive(int(once.group(1))):
                     found.add(int(once.group(1)))
+    except OSError:
+        pass
+    return found
+
+
+def onboard_lock_waiters(path: str) -> set[int]:
+    """The pids whose host.lock.waiters entry is an onboard waiter's (ONBOARD_WAITER_MARKER), a regular file whose
+    pid lives. Read only."""
+    found: set[int] = set()
+    directory = Path(path + ".waiters")
+    try:
+        if directory.is_symlink():
+            return found
+        with os.scandir(directory) as entries:
+            for i, entry in enumerate(entries):
+                if i >= 1024:
+                    break
+                match = ONBOARD_WAITER_MARKER.fullmatch(entry.name)
+                if match and entry.is_file(follow_symlinks=False) and pid_alive(int(match.group(1))):
+                    found.add(int(match.group(1)))
     except OSError:
         pass
     return found
@@ -12553,6 +12583,7 @@ def bounded_waiters(state_dir: Path, waiting: list[int] | set[int], now: float |
                     log: Callable[[str], None] | None = None,
                     identity: Callable[[int], str | None] | None = None,
                     drains: set[int] | frozenset[int] = frozenset(),
+                    onboards: set[int] | frozenset[int] = frozenset(),
                     host_busy: Callable[[], bool] | None = None) -> list[int]:
     """The waiters still owed a yield. Each waiter's wait span is kept in WAITER_SPANS_FILE, updated under its
     flock so every runner's gate and job-started agree on it. A span is keyed by pid and process start
@@ -12568,7 +12599,7 @@ def bounded_waiters(state_dir: Path, waiting: list[int] | set[int], now: float |
     on which host_busy() says no runner job runs (each counts the time since the span's last sighting, at most
     2 x GATE_WAITER_EVERY_S), or GATE_DRAIN_WAITER_MAX_HOLD_S on the wall clock, whichever ends first, then waived
     for GATE_WAITER_WAIVE_S. host_busy is asked at most once per call; without one (job-started, which is itself a
-    runner job) the host counts as busy."""
+    runner job) the host counts as busy. A pid in onboards (onboard_lock_waiters) is always owed, never waived."""
     waiting = sorted(set(waiting))
     if not waiting:
         return []
@@ -12609,6 +12640,9 @@ def bounded_waiters(state_dir: Path, waiting: list[int] | set[int], now: float |
         for pid in waiting:
             who = identity(pid)
             if who is None:  # gone, or unreadable: honour it, and keep no span a reused pid could inherit
+                owed.append(pid)
+                continue
+            if pid in onboards:  # ONBOARD_WAITER: bounded by its own --wait, never waived
                 owed.append(pid)
                 continue
             key = f"{pid}:{who}"

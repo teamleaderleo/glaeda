@@ -11839,6 +11839,28 @@ class GateTest(unittest.TestCase):
         # Any other waiter on the mini keeps the wall-clock bound.
         self.assertEqual(self.waited(t0, 0, hold + 1, pids=(44,)), [])
 
+    def test_an_onboard_waiter_is_never_waived(self) -> None:
+        # 2026-11-29: three glaeda-mini-fleet repair --wait runs timed out (90, 90, 75 min) because the 10 min waiver
+        # let runners take new jobs every cycle. A `<pid>-onboard` waiter is held for as long as it lives; any other
+        # build waiter (pid 44) is still waived on the same readings.
+        waiters = Path(str(self.lock) + ".waiters")
+        waiters.mkdir()
+        (waiters / "55-onboard").touch()
+        (waiters / "56-onboard-extra").touch()
+        (waiters / "57-onboard").symlink_to(waiters / "55-onboard")
+        with mock.patch.object(hook, "pid_alive", return_value=True):
+            onboards = hook.onboard_lock_waiters(os.fspath(self.lock))
+        self.assertEqual(onboards, {55})
+        with mock.patch.object(hook, "pid_alive", return_value=False):
+            self.assertEqual(hook.onboard_lock_waiters(os.fspath(self.lock)), set())
+        t0, notes = 9_000_000.0, []
+        for t in range(0, 4 * 3600, 30):
+            owed = hook.bounded_waiters(self.state, [44, 55], now=t0 + t, log=notes.append,
+                                        identity=lambda pid: f"s{pid}", onboards=onboards)
+            self.assertIn(55, owed, f"the onboard waiter was waived at {t / 60:.1f} min")
+        self.assertNotIn(44, owed)  # a stuck build waiter is still waived at some point in the cycle
+        self.assertTrue(all("pid 55" not in n for n in notes), notes)
+
     def test_a_drain_behind_jobs_that_never_end_is_bounded_on_the_wall_clock(self) -> None:
         t0 = 8_000_000.0
         cap, waive = hook.GATE_DRAIN_WAITER_MAX_HOLD_S, hook.GATE_WAITER_WAIVE_S

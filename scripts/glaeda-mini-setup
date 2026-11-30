@@ -1271,6 +1271,28 @@ def stale_agent_actions(ctx: Context, desired: set[str], owned: dict[str, str | 
     return actions
 
 
+def gui_agent_retire_actions(ctx: Context, desired: set[str]) -> list[dict[str, Any]]:
+    """On a headless Mac, retire the login-user copies of agents that now run as LaunchDaemons.
+
+    An earlier GUI install leaves ~/Library/LaunchAgents/<label>.plist behind; --headless only manages
+    /Library/LaunchDaemons, so the duplicate stayed and glaeda-mini-fleet preflight reported
+    "headless setup drift: GUI LaunchAgents are installed" forever. Only labels this profile installs
+    as a daemon are retired; any other glaeda agent is reported and kept.
+    """
+    if not ctx.headless:
+        return []
+    gui_dir = ctx.home / "Library/LaunchAgents"
+    actions = []
+    for path in sorted(gui_dir.glob(LABEL_PREFIX + "*.plist")):
+        label = path.name[:-len(".plist")]
+        moved = label in desired
+        actions.append({"kind": "gui-agent", "label": label, "path": os.fspath(path),
+                        "state": "remove" if moved else "kept", "sha256": sha256_file(path),
+                        "note": "GUI copy of a headless LaunchDaemon" if moved
+                        else "GUI agent with no headless counterpart; left in place"})
+    return actions
+
+
 def agent_path(ctx: Context, label: str) -> Path:
     return ctx.agents / (label if ctx.platform == "linux" else f"{label}.plist")
 
@@ -1694,6 +1716,7 @@ def plan_agents(ctx: Context, actions: list[dict[str, Any]]) -> None:
                        if a.get("kind") == "agent" and a.get("owned")}
     if not ctx.update_only:  # enrollment never retires a service installed by another profile
         actions.extend(stale_agent_actions(ctx, set(agent_names(ctx)), previous_agents))
+        actions.extend(gui_agent_retire_actions(ctx, set(agent_names(ctx))))
     # Keep Spotlight off the two canonical build roots. Markers are ordinary user-owned
     # files, so this remains idempotent and never changes the host-wide indexing policy.
     for marker in [] if ctx.gh_only or ctx.update_only else scan_exclusion_markers(ctx):
@@ -2013,6 +2036,15 @@ def apply_install(ctx: Context, actions: list[dict[str, Any]]) -> None:
             path = Path(act["path"])
             if state == "create":
                 path.mkdir(parents=True, exist_ok=True, mode=int(act["mode"], 8))
+                act["applied"] = True
+            continue
+        if kind == "gui-agent":
+            if state == "remove":
+                # No login session on a headless Mac, so the gui domain usually has nothing loaded.
+                if not ctx.skip_launchctl:
+                    run(["/bin/launchctl", "bootout", f"gui/{ctx.uid}/{act['label']}"])
+                with contextlib.suppress(FileNotFoundError):
+                    Path(act["path"]).unlink()
                 act["applied"] = True
             continue
         if kind == "agent" and state == "remove":
