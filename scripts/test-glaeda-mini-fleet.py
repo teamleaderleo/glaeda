@@ -4338,6 +4338,39 @@ class UpgradeTests(unittest.TestCase):
         return {"build-mini-1": on_candidate(staged=False),
                 "build-mini-2": on_candidate(staged=False, node_id="cmux-mac-002")}
 
+    def test_xcode_pin_drift_refuses_a_receipt_on_another_build(self) -> None:
+        # XCODE_PIN_DRIFT: the receipt's live xcodebuild -version must equal the fleet's one Xcode pin.
+        manifest = json.loads(EXAMPLE.read_text())
+        on = lambda build: {"toolchain": {"xcodeBuild": build}}
+        self.assertIsNone(mf.xcode_pin_drift(manifest, "build-mini-1", on("17C529")))
+        why = mf.xcode_pin_drift(manifest, "build-mini-1", on("17F113"))
+        self.assertIn("reports 17F113, but the fleet's Xcode pin is 17C529", why)
+        self.assertIn("/Applications/Xcode.app", why)
+        self.assertIn("reports nothing", mf.xcode_pin_drift(manifest, "build-mini-1", {}))
+        # The bump is one edit: move the pin and the same receipt now passes, the old one fails.
+        manifest["defaults"]["toolchain"]["xcode"]["build"] = "17F113"
+        self.assertIsNone(mf.xcode_pin_drift(manifest, "build-mini-1", on("17F113")))
+        self.assertIsNotNone(mf.xcode_pin_drift(manifest, "build-mini-1", on("17C529")))
+        # A manifest that pins no Xcode has nothing to drift from.
+        manifest["defaults"]["toolchain"] = {}
+        manifest["defaults"]["xcode"] = {}
+        self.assertIsNone(mf.xcode_pin_drift(manifest, "build-mini-1", on("17F113")))
+
+    def test_seed_export_on_a_drifted_xcode_records_nothing(self) -> None:
+        before = self.manifest.read_text()
+        drifted = mf.Failure("build-mini-1: xcodebuild -version reports 17F113, but the fleet's Xcode pin is 17C529")
+        with mock.patch.object(mf, "resolve_candidate_run", return_value=dict(self.RUN)), \
+                mock.patch.object(mf, "download_run_candidate", return_value="a" * 64), \
+                mock.patch.object(mf, "export_class_receipt", side_effect=drifted):
+            after = {"build-mini-1": on_candidate(generation=NEW_GEN),
+                     "build-mini-2": on_candidate(generation=NEW_GEN, node_id="cmux-mac-002")}
+            code, out, calls = run_command(self.fleet(), "--candidate-run", "36018123850", "--yes",
+                                           command="upgrade", manifest=self.manifest, after=after)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("the class receipt was not recorded", out)
+        self.assertIn("pin is 17C529", out)
+        self.assertNotIn('"receipt_sha256": "' + RECEIPT_SHA, self.manifest.read_text())
+
     def test_dry_run_plans_one_seed_per_class_and_shows_the_manifest_change(self) -> None:
         before = self.manifest.read_text()
         code, out, calls, export = self.upgrade(self.fleet())

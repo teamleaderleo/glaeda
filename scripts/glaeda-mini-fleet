@@ -5663,7 +5663,30 @@ def export_class_receipt(manifest: dict[str, Any], name: str, result: dict[str, 
                                    ("node", doc["acceptingNodeId"] == manifest["hosts"][name]["node_id"])) if not ok]
     if wrong:
         raise Failure(f"{name} exported a class receipt for another {', '.join(wrong)}")
+    drift = xcode_pin_drift(manifest, name, doc)
+    if drift:
+        raise Failure(drift)
     return output
+
+
+def xcode_pin_drift(manifest: dict[str, Any], name: str, receipt: dict[str, Any]) -> str | None:
+    """Why a class receipt may not be recorded for the fleet's one Xcode pin, or None when it may.
+
+    XCODE_PIN_DRIFT: acceptance_entry records hardware.<class>.acceptance.xcode_build from the manifest's pin
+    (toolchain(): toolchain.xcode, else xcode.apps' selected/first entry), never from what the seed's
+    `xcodebuild -version` reported. A seed whose selected Xcode had drifted (xcode-select still on 26.6 after the 27.2
+    roll-out, 2026-11-29) would then be recorded as accepted on the pin while its receipt says another build, and every
+    host adopting that receipt carries the wrong toolchain. So the receipt's toolchain.xcodeBuild (the live
+    `xcodebuild -version` the accept-local observed) must equal the pin's build: the next Xcode bump is the one pin
+    edit, and any host that did not follow fails here instead of being found by hand. Leo, 2026-11-27: "do we not
+    have 27.2 on everything yet? we oughtta"."""
+    pinned = (toolchain(manifest, name).get("xcode") or {}).get("build")
+    tool = receipt.get("toolchain") if isinstance(receipt, dict) else None
+    live = tool.get("xcodeBuild") if isinstance(tool, dict) else None
+    if not pinned or live == pinned:
+        return None
+    return (f"{name}: xcodebuild -version reports {live or 'nothing'}, but the fleet's Xcode pin is {pinned} "
+            f"({xcode_pin(manifest, name)}); select the pinned Xcode on {name} (repair) and accept again")
 
 
 def cmd_upgrade(manifest: dict[str, Any], manifest_path: Path, wanted: list[str] | None, run: str, repo: str,
