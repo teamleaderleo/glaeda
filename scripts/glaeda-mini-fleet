@@ -4980,9 +4980,10 @@ def renew_one(manifest: dict[str, Any], name: str, result: dict[str, Any], candi
             routed_fix_call(name, user, "runner_release", ["if-eligible"], log, 300, route)
         differs = adoption_mismatch(log_path) if receipt else []
         if differs:
+            # Not "--acceptance node": a node accepted on its own is refused every job by the runner gate.
             return False, "renew", (f"quarantined: differs from class {klass} in {', '.join(differs)}. Fix: make those "
-                                    f"match the class, then glaeda-mini-fleet repair {name} --yes; or accept it on its "
-                                    f"own: glaeda-mini-fleet repair {name} --acceptance node --yes")
+                                    f"match the class, then glaeda-mini-fleet repair {name} --yes; or re-accept the "
+                                    f"class on it: glaeda-mini-fleet upgrade --seed-per-class {name}")
         return False, "renew", f"exit {code}: {last_line(log_path)}"
     with open(log_path, "ab") as log:
         note(log, "== resume: start the runners the drain stopped")
@@ -5115,6 +5116,21 @@ def onboard_run(manifest: dict[str, Any], wanted: list[str] | None, yes: bool, s
             if needs[name] == "ok" and missing_class_acceptance(manifest, name, results[name]):
                 needs[name] = "renew"
                 class_relinks.add(name)
+    if acceptance == "node":
+        # 2026-11-30: repair --acceptance node on two m4pro-48 minis left both eligible, but with enrollments
+        # that named no class receipt; the runner hook admits only one that does (receipt_source aside, for the
+        # node the receipt came from), so it refused every job and held their hq-app-probe listeners down for
+        # hours. A class that records a receipt routes only a host that joins on it.
+        for name in list(live):
+            recorded, _ = class_acceptance(manifest, name)
+            node_id = manifest["hosts"][name].get("node_id")
+            if needs[name] in {"enroll", "renew"} and recorded and recorded.get("receipt") \
+                    and recorded.get("node") != node_id:
+                klass = manifest["hosts"][name]["hardware"]
+                settle(name, "preflight", f"refused: --acceptance node would enroll it without class {klass}'s "
+                                          f"receipt, and the runner gate refuses every job on such a node; "
+                                          f"{mode} {name} --acceptance class --yes (re-accepting the class: "
+                                          f"upgrade --seed-per-class {name})")
     for name in list(live):
         if name in beside and name not in class_relinks:
             settle(name, "gate", f"held: {beside[name]}, skipped")
