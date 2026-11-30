@@ -3821,6 +3821,61 @@ def hq_dispatch_workflow(workflow_path: str) -> bool:
     return any(name.startswith(w[:-1]) and name.endswith(".yml") if w.endswith("*") else name == w
                for w in HQ_DISPATCH_WORKFLOWS)
 UNTRUSTED_PAYLOAD_KEYS = ("pull_request", "workflow_run", "merge_group")
+# IOS_INTERNAL_DISPATCH (2026-11-29, cmuxterm-hq#41540; Leo: "cmux9s because it's the iOS TestFlight / why not have
+# the ultras do that too"): ultra2's ios-internal runner, in its own macOS account (cmuxci-gui-01) so ultra2's PR jobs
+# cannot touch its warm build caches, is trusted to cmux's admin-only rc/cnx-ios-builder (ruleset "rc branches: admin
+# only"). cmux's ios-internal-nightly.yml runs only on a workflow_dispatch of that branch, so the plain trusted rule
+# (push and schedule) refused every archive. This admits that dispatch, on a runner trusted to exactly that ref only,
+# when the workflow file is that branch's own ios-internal-nightly.yml and the job is `archive` (the one job cmux routes
+# here; it reads no secret). The archive checks out inputs.sha, a commit the dispatcher names, so the dispatch's sha
+# must be 40 hex here and the caller then requires it on feat-cmux-next (ios_internal_unmerged, a read of GitHub's
+# compare, fail closed): the runner builds merged feat-cmux-next code from a reviewed workflow, never a PR head.
+IOS_INTERNAL_REPO = "manaflow-ai/cmux"
+IOS_INTERNAL_REF = "refs/heads/rc/cnx-ios-builder"
+IOS_INTERNAL_WORKFLOW = f"{IOS_INTERNAL_REPO}/.github/workflows/ios-internal-nightly.yml"
+IOS_INTERNAL_JOBS = ("archive",)
+IOS_INTERNAL_SOURCE_BRANCH = "feat-cmux-next"
+IOS_INTERNAL_COMPARE_URL = "https://api.github.com/repos/{repo}/compare/{sha}...{branch}"
+IOS_INTERNAL_COMPARE_TIMEOUT_S = 10.0
+
+
+def ios_internal_dispatch(event_name: str | None, trusted_ref: str, trusted_repo: str) -> bool:
+    """Whether this is a workflow_dispatch on a runner trusted to exactly cmux's rc/cnx-ios-builder. Pure."""
+    return (event_name == "workflow_dispatch" and trusted_repo.lower() == IOS_INTERNAL_REPO
+            and trusted_ref == IOS_INTERNAL_REF)
+
+
+def ios_internal_sha(event: Any) -> str | None:
+    """The dispatch's inputs.sha when it is 40 lowercase hex, else None. Pure."""
+    inputs = event.get("inputs") if isinstance(event, dict) else None
+    sha = inputs.get("sha") if isinstance(inputs, dict) else None
+    return sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) else None
+
+
+def ios_internal_unmerged(sha: str, fetch: Any = None) -> str | None:
+    """Why `sha` is not on cmux's feat-cmux-next, or None when it is. One unauthenticated read of GitHub's compare
+    (cmux is public); a failed read, a rate limit or any other answer refuses (fail closed). `fetch(url)` returns the
+    parsed JSON (tests); the default reads GitHub."""
+    url = IOS_INTERNAL_COMPARE_URL.format(repo=IOS_INTERNAL_REPO, sha=sha, branch=IOS_INTERNAL_SOURCE_BRANCH)
+    if fetch is None:
+        import urllib.request
+
+        def fetch(target: str) -> Any:
+            request = urllib.request.Request(target, headers={"Accept": "application/vnd.github+json",
+                                                              "User-Agent": "glaeda-runner-gate"})
+            with urllib.request.urlopen(request, timeout=IOS_INTERNAL_COMPARE_TIMEOUT_S) as response:
+                return json.loads(response.read(1 << 22))
+    try:
+        doc = fetch(url)
+    except Exception as error:  # noqa: BLE001 - an unreadable answer refuses
+        return f"could not read whether {sha} is on {IOS_INTERNAL_SOURCE_BRANCH} ({type(error).__name__})"
+    status = doc.get("status") if isinstance(doc, dict) else None
+    # base...head: "ahead" or "identical" means the branch contains sha; "behind" or "diverged" means it does not
+    if status in ("ahead", "identical"):
+        return None
+    return f"{sha} is not on {IOS_INTERNAL_SOURCE_BRANCH} (compare status {status!r})"
+
+
 TRUSTED_NIGHTLY_WORKFLOW = "manaflow-ai/cmux/.github/workflows/nightly.yml"
 # ONE_MINI_NIGHTLY: main's classic nightly.yml signing and publishing jobs, which cmux routes to the trusted signing
 # runner (glaeda-trusted-next-signing) in one-mini mode. That runner already took main's push and schedule jobs; it
@@ -3942,7 +3997,9 @@ def trusted_refusal(event_name: str | None, ref: str | None, repository: str | N
     dispatch = trusted_next_signing and event_name == "workflow_dispatch"
     # HQ_MAIN_DISPATCH: checked below like a push: payload, repository, ref and workflow file from main
     hq_dispatch = hq_main and event_name == "workflow_dispatch"
-    if event_name not in TRUSTED_EVENTS and not dispatch and not hq_dispatch:
+    # IOS_INTERNAL_DISPATCH: rc/cnx-ios-builder's own ios-internal-nightly.yml archive, checked below
+    ios_dispatch = ios_internal_dispatch(event_name, trusted_ref, trusted_repo)
+    if event_name not in TRUSTED_EVENTS and not dispatch and not hq_dispatch and not ios_dispatch:
         return f"{why}, not {event_name}"
     if not isinstance(event, dict):
         return f"{why}; the event payload is missing"
@@ -3975,6 +4032,15 @@ def trusted_refusal(event_name: str | None, ref: str | None, repository: str | N
         if ("nightly.yml", job) in SIGNING_JOBS:
             return None
         return "untrusted: an rc/* run takes this runner only for nightly.yml's signing jobs"
+    if ios_dispatch:
+        if not (ref == trusted_ref and event.get("ref") == trusted_ref
+                and workflow_ref == f"{IOS_INTERNAL_WORKFLOW}@{trusted_ref}" and job in IOS_INTERNAL_JOBS):
+            return (f"untrusted: this runner takes a workflow_dispatch only of {trusted_ref}'s own "
+                    f"ios-internal-nightly.yml, job {', '.join(IOS_INTERNAL_JOBS)} (ref {ref or '(unset)'}, payload ref "
+                    f"{event.get('ref')!r}, workflow {workflow_ref or '(unset)'}, job {job or '(unset)'})")
+        if ios_internal_sha(event) is None:
+            return "untrusted: an ios-internal dispatch needs inputs.sha as 40 lowercase hex"
+        return None
     if hq_dispatch:
         workflow_path, _, workflow_at = (workflow_ref or "").partition("@")
         if not (ref == trusted_ref and event.get("ref") == trusted_ref and workflow_at == trusted_ref
@@ -18645,6 +18711,12 @@ def main(argv: list[str] | None = None) -> int:
                                   trusted_next_signing=args.trusted_next_signing,
                                   workflow_ref=os.environ.get("GITHUB_WORKFLOW_REF"), job=os.environ.get("GITHUB_JOB"),
                                   run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT"))
+            if not why and ios_internal_dispatch(os.environ.get("GITHUB_EVENT_NAME"), args.trusted_ref or "(unset)",
+                                                 args.trusted_repo or "(unset)"):
+                # IOS_INTERNAL_DISPATCH: the archive builds inputs.sha, so only a commit already on feat-cmux-next
+                sha = ios_internal_sha(event) or ""
+                if unmerged := ios_internal_unmerged(sha):
+                    why = f"untrusted: {unmerged}"
             if why:
                 return refused(why)
         want: dict[str, Any] = {}
