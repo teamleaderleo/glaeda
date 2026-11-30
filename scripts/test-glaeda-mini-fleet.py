@@ -5608,6 +5608,62 @@ class StartDrainTest(unittest.TestCase):
         self.assertIn("KEEP_STDIN=1", command)
         self.assertIn("host_drain", command)
 
+    def host_drain(self, fleet: str, **env: str) -> subprocess.Popen:
+        script = f'WORKLOAD_PATH=/usr/bin:/bin KEEP_STDIN=1; . {shlex.quote(os.fspath(mf.FIX_LIBRARY))}; host_drain'
+        proc = subprocess.Popen(["bash", "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env={**os.environ, "GLAEDA_FLEET_DIR": fleet, **env})
+        self.addCleanup(lambda: [f.close() for f in (proc.stdin, proc.stdout, proc.stderr)])
+        self.addCleanup(proc.kill)
+        self.assertIn(b"draining", proc.stdout.readline())
+        return proc
+
+    def test_a_drain_whose_keepalive_stops_removes_its_waiter(self) -> None:
+        # 2026-11-30: an onboard --wait drain's operator went away without the remote seeing EOF; its <pid>-onboard
+        # entry stayed live for hours, and the host's worker paused on host_lock_waiter with no lock holder.
+        with tempfile.TemporaryDirectory() as fleet:
+            waiters = Path(fleet, "host.lock.waiters")
+            waiters.mkdir()
+            proc = self.host_drain(fleet, DRAIN_SILENCE_S="1", DRAIN_MAX_S="60")
+            try:
+                self.assertEqual(len(list(waiters.iterdir())), 1)
+                proc.stdin.write(b"\n")
+                proc.stdin.flush()
+                proc.wait(timeout=20)
+                err = proc.stderr.read()
+            finally:
+                proc.kill()
+            self.assertEqual(list(waiters.iterdir()), [])
+            self.assertIn(b"no keepalive for 1s", err)
+
+    def test_a_drain_never_outlives_its_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as fleet:
+            waiters = Path(fleet, "host.lock.waiters")
+            waiters.mkdir()
+            proc = self.host_drain(fleet, DRAIN_SILENCE_S="60", DRAIN_MAX_S="1")
+            try:
+                proc.wait(timeout=20)
+                err = proc.stderr.read()
+            finally:
+                proc.kill()
+            self.assertEqual(list(waiters.iterdir()), [])
+            self.assertIn(b"drain ended at its 1s bound", err)
+
+    def test_a_drain_ends_when_its_stdin_closes(self) -> None:
+        with tempfile.TemporaryDirectory() as fleet:
+            waiters = Path(fleet, "host.lock.waiters")
+            waiters.mkdir()
+            proc = self.host_drain(fleet)
+            proc.stdin.close()
+            proc.wait(timeout=20)
+            self.assertEqual(list(waiters.iterdir()), [])
+
+    def test_a_confirmed_drain_gets_a_keepalive(self) -> None:
+        proc, _ = self.drain_with("echo 'glaeda-mini-fleet: draining'; head -c 1 >/dev/null; echo got >&2")
+        try:
+            self.assertEqual(proc.wait(timeout=10), 0)  # the keepalive byte reached the holder
+        finally:
+            mf.close_drains({"h": proc})
+
     def drain_with(self, script: str) -> tuple:
         real = subprocess.Popen
 
