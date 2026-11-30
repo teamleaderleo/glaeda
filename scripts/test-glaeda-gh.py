@@ -8088,7 +8088,7 @@ class ClientTest(Base):
         for until in ("green", "done"):
             self.assertEqual(gg.verdict("pr", data, until), 1, until)
             text = gg.summary("pr:manaflow-ai/subrouter#612", {"data": data}, until)
-            self.assertIn("checks FAILURE: 21 passed, 2 failed, 0 pending (of 23, 1 required)", text)
+            self.assertIn("checks FAILURE: 19 passed, 2 failed, 0 pending, 2 skipped (of 23, 1 required)", text)
             self.assertIn("failed: CI / Unit tests (not required)", text)
             self.assertIn("failed: CI / Build, vet, test (not required)", text)
         # only an explicit --until required keeps the old reading
