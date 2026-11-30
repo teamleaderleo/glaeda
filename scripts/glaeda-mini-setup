@@ -1892,7 +1892,7 @@ def plan_uninstall(ctx: Context) -> list[dict[str, Any]]:
     for name in ("glaeda-disk", "glaeda-worktree", "glaeda-projects", "glaeda-runner-hygiene", "glaeda-procs", "glaeda-local-guard", "glaeda-worktree-reclaim", "glaeda-worktree-reclaim-all", "glaeda-fleet-cas-prune",
                  "glaeda-seed-prefetch", "glaeda-git-mirror", "glaeda-lan-fetch", "glaeda-idle-warm", "glaeda-mini-health", "glaeda-idle-repair",
                  "glaeda-update", "glaeda-gh", "glaeda-wallpaper-rotate", "glaeda-daemon-heal", "glaeda-disk-registry",
-        "cmux_names.py")  # the rename's use counter, loaded from beside each glaeda-* tool:
+        "cmux_names.py"):  # the rename's use counter, loaded from beside each glaeda-* tool
         actions.append({"kind": "tool", "path": os.fspath(ctx.bin / name)})
         if name in TOOL_ALIASES:
             actions.append({"kind": "tool", "path": os.fspath(ctx.bin / TOOL_ALIASES[name])})
