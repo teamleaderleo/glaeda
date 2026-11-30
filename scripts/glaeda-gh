@@ -18972,6 +18972,13 @@ LAND_FORWARD_READ_WAIT = 900.0
 # verdict". Now a fresh hold past the bound sends no quiet notice (forward_hold_fresh), and the take-back's fyi names
 # the far host's last answer (land_far_hold_words). Detector: test-glaeda-gh.py
 # test_a_judgment_bound_take_back_tells_once_with_the_far_hosts_answer.
+# LAND_FORWARD_CHECKS_DONE: a forwarded row the far queue holds on checks_running is judged again once its checks
+# finish. The far row's wait sleeps to its own wake, and no check-completed event crosses the hand-off, so the near
+# side, which gets those events, takes it back and lands it again pinned under a new request id; the far queue
+# applies a new hand-off by judging it now (LAND_REREQUEST_KEEPS' comment). manaflow-ai/cmux#66126, 2026-11-30:
+# handed to cmux-cp-2 at 02:42:56Z, every check green before 03:28Z, its row still "forward_quiet_held held at
+# cmux-cp-2: checks_running (step wait_pr) waited=1977" until its owner merged it by hand at 03:25:51Z.
+# Detector: test-glaeda-gh.py test_a_forward_held_on_checks_running_is_landed_again_once_its_checks_finish.
 LAND_FORWARD_READS = 8  # one-off reads a pass asks for these rows at most (a deploy over 73 old forwards: 10 passes)
 # A cached read that never lands was the end of it: forward_quiet read=False told=False, and the row sat until the
 # give-up. 2026-11-27, two lands: manaflow-ai/cmux#60557 (53 min) and one in a private repo (~45 min) ended
@@ -22347,6 +22354,31 @@ class LandQueue:
             return ""
         return f", its last answer ({round((self.now - at) / 60)} min ago): {land_far_hold_words(held, to)}"
 
+    def forward_checks_done(self, e: dict) -> bool:
+        """Under the lock. Whether forwarded E's far host last held it waiting on its checks (forwardHeld code
+        checks_running) and, at its pin, a check-completed event came after that verdict and the controller's rollup
+        shows every check finished (LAND_FORWARD_CHECKS_DONE). Once per event (forwardChecksDone)."""
+        held = e.get("forwardHeld") if isinstance(e.get("forwardHeld"), dict) else {}
+        pin = self.forward_pin(e)
+        if held.get("code") != "checks_running" or not SHA40.fullmatch(pin) \
+                or float(held.get("at") or 0) < self.forwarded_since(e):
+            return False
+        at = self.feed_done(e["key"], pin)
+        if not isinstance(at, (int, float)) or isinstance(at, bool):
+            return False
+        judged = float(held.get("judgedAt") or 0)
+        seen = float((e.get("forwardChecksDone") or {}).get("event") or 0)
+        if at <= judged or at <= seen:
+            return False
+        e["forwardChecksDone"] = {"event": at, "head": pin, "at": self.now}
+        self.save(e)
+        if self.checks_done(e["key"], pin) is not True:
+            return False
+        self.count("forward_checks_done")
+        self.history(e, "forward_checks_done", head=pin[:12], lag=round(max(0.0, self.now - at), 1),
+                     to=str(e.get("forwardedTo") or ""))
+        return True
+
     def forward_pin(self, e: dict) -> str:
         """The head E was handed off at (its pin), lowercased."""
         return str((e.get("handedOff") or {}).get("head") or e.get("pinSha") or e.get("head") or "").lower()
@@ -23052,6 +23084,13 @@ class LandQueue:
             return past or self.forward_state_wanted(e)  # a copy older than the row: read live
         # 3: past the give-up a moved pin is forward_settle's to stop, as an fyi
         if state == "OPEN" and not past and self.stop_moved_pin(e, c, data):
+            return False
+        if state == "OPEN" and not past and not over and self.forward_checks_done(e):
+            # LAND_FORWARD_CHECKS_DONE: the far queue holds it on checks_running and every check at the pin has
+            # finished since: landed again here, pinned, under a new request id, so the far queue judges it now
+            self.forward_reland(e, self.forward_pin(e), host, executor,
+                                why=f"{host} held it checks_running; its checks at the pin finished since: "
+                                    f"landed here again, pinned, to be judged now")
             return False
         if isinstance(answer, dict) and self.forward_answered(e, answer, host, since, c, executor) \
                 and not (over and e["state"] == LAND_FORWARDED and e.get("forwardHeld")):
@@ -32895,7 +32934,7 @@ def land_far_hold(answer: dict, row: dict | None, st: str, now: float) -> dict:
     j = (row or {}).get("judged") if isinstance((row or {}).get("judged"), dict) else {}
     return {"at": float(answer.get("at") or now), "state": st, "code": str(j.get("code") or ""),
             "step": str(j.get("step") or ""), "mergeable": bool(j.get("ok")) and j.get("step") == "merge",
-            "train": str(j.get("train") or ""), "judged": bool(j)}
+            "train": str(j.get("train") or ""), "judged": bool(j), "judgedAt": float(j.get("at") or 0)}
 
 
 def land_far_hold_words(held: dict, host: str) -> str:
