@@ -1600,6 +1600,30 @@ def receipt_conflict(ctx: Context, receipt: dict[str, Any] | None) -> str | None
             f"{ctx.show(theirs[0] or '?')}); run --uninstall --apply first")
 
 
+def owned_file_actions(receipt: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """File proof survives a service-domain change; an observation alone never grants it."""
+    kinds = {"hook", "agent", *COMPANIONS}
+    return [act for key in ("retainedFileActions", "actions") for act in (receipt or {}).get(key, [])
+            if isinstance(act, dict) and act.get("kind") in kinds and act.get("owned")
+            and isinstance(act.get("path"), str) and isinstance(act.get("ownedSha256"), str)]
+
+
+def retained_file_actions(receipt: dict[str, Any] | None, actions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep omitted file proof only while its bytes match, without planning an operation on the file."""
+    represented = {act.get("path") for act in actions if act.get("kind") in {"hook", "agent", *COMPANIONS}}
+    kept: dict[str, dict[str, Any]] = {}
+    for act in owned_file_actions(receipt):
+        path, digest = act["path"], act["ownedSha256"]
+        try:
+            regular = stat.S_ISREG(Path(path).lstat().st_mode)
+        except OSError:
+            regular = False
+        if path not in represented and regular and sha256_file(Path(path)) == digest:
+            kept[path] = {key: act[key] for key in ("kind", "path", "label", "socket", "owned", "ownedSha256")
+                          if key in act}
+    return [kept[path] for path in sorted(kept)]
+
+
 def plan_install(ctx: Context, receipt: dict[str, Any] | None) -> list[dict[str, Any]]:
     conflict = receipt_conflict(ctx, receipt)
     if conflict:
@@ -1736,8 +1760,7 @@ def plan_install(ctx: Context, receipt: dict[str, Any] | None) -> list[dict[str,
                            "--member (or --labels) to re-register")
     actions.append(reg)
 
-    prior = {a.get("path"): a.get("ownedSha256") for a in (receipt or {}).get("actions", [])
-             if a.get("kind") in {"hook", "agent", *COMPANIONS} and a.get("owned")}
+    prior = {a["path"]: a["ownedSha256"] for a in owned_file_actions(receipt)}
     companions = companion_paths(ctx)
     for path, (data, mode) in desired_files(ctx).items():
         kind = "agent" if path == ctx.service_plist_path else companions[path][0] if path in companions else "hook"
@@ -1791,8 +1814,8 @@ def plan_install(ctx: Context, receipt: dict[str, Any] | None) -> list[dict[str,
     declared = {kind for kind, _ in companions.values()}
     if dedicated_of(ctx) is not None:
         # the manifest dropped its watch loop or its relay: stop and remove the agent this install wrote, if unchanged
-        for old in [a for a in (receipt or {}).get("actions", [])
-                    if a.get("kind") in COMPANIONS and a.get("kind") not in declared and a.get("owned")]:
+        for old in [a for a in owned_file_actions(receipt)
+                    if a["kind"] in COMPANIONS and a["kind"] not in declared]:
             current = sha256_file(Path(str(old.get("path"))))
             loaded = not ctx.skip_launchctl and companion_loaded(ctx, str(old.get("label")))
             if current is not None or loaded:
@@ -1864,13 +1887,31 @@ def plan_agent_move(ctx: Context, actions: list[dict[str, Any]]) -> None:
     actions.insert(actions.index(agent) + 1 if agent is not None else len(actions), move)
 
 
+def plan_retained_agents(ctx: Context, receipt: dict[str, Any]) -> list[dict[str, Any]]:
+    """Plan only canonical other-domain files whose agent ownership this receipt already proves."""
+    owned = {a["path"]: a["ownedSha256"] for a in owned_file_actions(receipt) if a["kind"] == "agent"}
+    other = {ctx.plist_path, daemon_path(ctx)} if not ctx.sandbox else {ctx.plist_path}
+    actions = []
+    for path in sorted(other - {ctx.service_plist_path}):
+        if os.fspath(path) not in owned:
+            continue
+        service = copy.copy(ctx)
+        service.headless = path == daemon_path(ctx) and not ctx.sandbox
+        current = sha256_file(path)
+        state = "absent" if current is None else "remove" if owned[os.fspath(path)] == current else "kept"
+        actions.append({"kind": "agent", "label": ctx.label, "path": os.fspath(path), "state": state,
+                        "headless": service.headless, "loaded": launchctl_loaded(service),
+                        "note": "changed since this command wrote it" if state == "kept" else ""})
+    return actions
+
+
 def plan_uninstall(ctx: Context, receipt: dict[str, Any] | None) -> list[dict[str, Any]]:
     actions: list[dict[str, Any]] = []
     if receipt is None:
         return [{"kind": "note", "state": "kept",
                  "note": f"no install receipt at {ctx.show(ctx.receipt_path)}; nothing is removed"}]
-    owned = {a.get("path"): a.get("ownedSha256") for a in receipt.get("actions", [])
-             if a.get("kind") in {"hook", "agent"} and a.get("owned")}
+    owned = {a["path"]: a["ownedSha256"] for a in owned_file_actions(receipt)
+             if a["kind"] in {"hook", "agent"}}
     plist = os.fspath(ctx.service_plist_path)
     current = sha256_file(ctx.service_plist_path)
     if current is None:
@@ -1881,7 +1922,8 @@ def plan_uninstall(ctx: Context, receipt: dict[str, Any] | None) -> list[dict[st
         state, note = "kept", "not installed by this command, or changed since"
     actions.append({"kind": "agent", "label": ctx.label, "path": plist, "state": state, "note": note,
                     "loaded": launchctl_loaded(ctx)})
-    for watch in [a for a in receipt.get("actions", []) if a.get("kind") in COMPANIONS and a.get("owned")]:
+    actions.extend(plan_retained_agents(ctx, receipt))
+    for watch in [a for a in owned_file_actions(receipt) if a["kind"] in COMPANIONS]:
         current = sha256_file(Path(str(watch.get("path"))))
         loaded = not ctx.skip_launchctl and run([LAUNCHCTL, "print", f"{agent_domain(ctx)}/{watch.get('label')}"])[0] == 0
         state = ("remove" if loaded else "absent") if current is None else \
@@ -2732,10 +2774,17 @@ def apply_uninstall(ctx: Context, actions: list[dict[str, Any]]) -> None:
             remove_relay_socket(ctx, act)
         act["applied"] = True
     removing = [act for act in removing if act["kind"] not in COMPANIONS]
-    agent = next((act for act in removing if act["kind"] == "agent"), None)
-    booting_out = bool(agent) and not ctx.skip_launchctl
-    idle = not removing or ((booting_out or not service_may_run(ctx)) and stop_if_idle(
-        ctx, (lambda: bootout(ctx)) if booting_out else (lambda: True), listener_ok=booting_out))
+    services = []
+    for act in actions:
+        if act["kind"] == "agent":
+            service = copy.copy(ctx)
+            service.headless = act.get("headless", ctx.headless)
+            services.append((act, service))
+    stopping = [service for act, service in services if act["state"] == "remove" and not ctx.skip_launchctl]
+    uncontrolled = [service for act, service in services if act["state"] != "remove" or ctx.skip_launchctl]
+    booting_out = bool(stopping)
+    idle = not removing or (not any(service_may_run(service) for service in uncontrolled) and stop_if_idle(
+        ctx, lambda: all(bootout(service) for service in stopping), listener_ok=booting_out))
     drained: bool | None = None
     for act in actions:
         if act["kind"] in COMPANIONS:
@@ -2753,7 +2802,7 @@ def apply_uninstall(ctx: Context, actions: list[dict[str, Any]]) -> None:
                 act["draining"] = True
             continue
         if act["kind"] == "agent":
-            if ctx.headless:
+            if act.get("headless", ctx.headless):
                 code, out = run([SUDO, "-n", "/bin/rm", "-f", act["path"]])
                 if code != 0:
                     act["state"], act["note"] = "failed", sudo_refusal(ctx, out[-300:], f"removing {act['path']} (sudo rm)")[-900:]
@@ -2765,6 +2814,9 @@ def apply_uninstall(ctx: Context, actions: list[dict[str, Any]]) -> None:
                 held_marker(ctx).unlink()
                 act["heldMarkRemoved"] = True
         elif act["kind"] == "deregister":
+            if any(a["kind"] == "agent" and a["state"] == "failed" for a in actions):
+                act["state"], act["note"] = "failed", "kept because a service file could not be removed; re-run"
+                continue
             token = ctx.take_token(f"{ctx.scope_api}/actions/runners/remove-token")
             code, out = (1, "no removal token")
             if token is not None:
@@ -2792,8 +2844,8 @@ def apply_uninstall(ctx: Context, actions: list[dict[str, Any]]) -> None:
                 continue
             act["state"], act["note"] = "failed", f"deregistration failed: {out[-300:]}"
         elif act["kind"] == "dir":
-            if any(a["kind"] == "deregister" and a["state"] == "failed" for a in actions):
-                act["state"], act["note"] = "kept", "kept because deregistration failed; rerun after fixing it"
+            if any(a["kind"] in {"agent", "deregister"} and a["state"] == "failed" for a in actions):
+                act["state"], act["note"] = "kept", "kept because service removal or deregistration failed; rerun after fixing it"
                 continue
             shutil.rmtree(act["path"])
             act["applied"] = True
@@ -4727,6 +4779,10 @@ def install_or_uninstall(ctx: Context, args: argparse.Namespace, raw_argv: list[
         if args.apply:
             apply_install(ctx, actions, doc)
         doc["routing"] = routing(ctx)
+    if not args.uninstall:
+        # A failed headless apply still writes its daemon-only plan. Keep the matching proof for the GUI
+        # LaunchAgent that remains on disk, since a later apply may fall back to that service domain.
+        doc["retainedFileActions"] = retained_file_actions(prior, actions)
     doc["actions"] = actions
     doc["blocking"] = ([] if args.uninstall else pre["blocking"]) + [f"{a['kind']}:{a.get('path') or a.get('name') or ''}".rstrip(":")
                                          for a in actions if a.get("state") in {"blocked", "failed"}]

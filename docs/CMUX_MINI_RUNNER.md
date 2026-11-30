@@ -52,7 +52,8 @@ Useful flags: `--name NAME` (default `<short hostname>-glaeda`), `--labels a,b` 
 `--repo manaflow-ai/cmux`, `--runner-dir DIR` (default `~/actions-runner-glaeda`),
 `--runner-version V --runner-sha256 HEX` to pin, `--replace` to take over an existing
 registration with the same name, `--headless` for an EC2 system LaunchDaemon, or
-`--output json` for the receipt.
+`--output json` for the receipt. File proof across failed GUI/headless changes is described in
+[runner file ownership](RUNNER_FILE_OWNERSHIP.md).
 
 What `--apply` does:
 

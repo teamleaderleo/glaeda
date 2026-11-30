@@ -22802,6 +22802,112 @@ class RoleDaemonTest(unittest.TestCase):
     def label(self, k: int) -> str:
         return f"{cr.LABEL}.{k}"
 
+    def test_failed_headless_switch_retained_gui_file_ownership(self) -> None:
+        agent_plist = cr.agent_plist
+        with mock.patch.dict(os.environ, {cr.ROLE_DAEMON_OFF_ENV: "0"}), \
+                mock.patch.object(cr, "agent_plist", side_effect=lambda ctx: {**agent_plist(ctx), "OldVersion": True}):
+            installed = self.run_instance(2, "--apply")
+        gui = next(a for a in installed["actions"] if a["kind"] == "agent")
+        before = Path(gui["path"]).read_bytes()
+        with mock.patch.object(cr, "root_writes", return_value=True), \
+                mock.patch.object(cr, "ensure_headless_helper", side_effect=OSError("sudo requires a password")):
+            failed = self.run_instance(2, "--apply", expect=1)
+        self.assertTrue(failed["headless"])
+        self.assertEqual(Path(gui["path"]).read_bytes(), before)
+        retained = failed["retainedFileActions"]
+        self.assertEqual([(a["path"], a["ownedSha256"]) for a in retained],
+                         [(gui["path"], gui["ownedSha256"])])
+        receipt_path = self.home / ".local/state/glaeda/cmux-runner/instance-2/receipt.json"
+        self.assertEqual(json.loads(receipt_path.read_text())["retainedFileActions"], retained)
+        with mock.patch.object(cr, "root_writes", return_value=False):
+            retried = self.run_instance(2, "--apply", expect=1)  # the explicit root step is still needed
+        agent = next(a for a in retried["actions"] if a["kind"] == "agent")
+        self.assertEqual(agent["state"], "update", agent)
+        self.assertTrue(agent["applied"])
+        self.assertNotEqual(Path(gui["path"]).read_bytes(), before)
+        self.assertEqual(retried["retainedFileActions"], [])
+
+    def test_retained_file_ownership_never_adopts_changed_missing_unowned_or_current_files(self) -> None:
+        path = self.home / "old-agent.plist"
+        path.write_bytes(b"our old agent")
+        act = {"kind": "agent", "path": os.fspath(path), "owned": True,
+               "ownedSha256": cr.sha256_file(path), "label": self.label(2)}
+        receipt = {"actions": [act]}
+        saved = cr.retained_file_actions(receipt, [])
+        self.assertEqual(saved, [act])
+        self.assertEqual(cr.retained_file_actions({"retainedFileActions": saved}, []), saved)
+        self.assertEqual(cr.retained_file_actions(receipt, [{"kind": "agent", "path": os.fspath(path)}]), [])
+        self.assertEqual(cr.retained_file_actions({"actions": [{**act, "owned": False}]}, []), [])
+        path.write_bytes(b"somebody else's bytes")
+        self.assertEqual(cr.retained_file_actions(receipt, []), [])
+        path.unlink()
+        self.assertEqual(cr.retained_file_actions(receipt, []), [])
+        path.mkdir()
+        self.assertEqual(cr.retained_file_actions(receipt, []), [])
+        path.rmdir()
+        os.mkfifo(path)
+        self.assertEqual(cr.retained_file_actions(receipt, []), [])
+        path.unlink()
+        target = self.home / "symlink-target"
+        target.write_bytes(b"our old agent")
+        path.symlink_to(target)
+        self.assertEqual(cr.retained_file_actions(receipt, []), [])
+
+    def retained_domain_pair(self) -> tuple[Path, Path, Path]:
+        with mock.patch.dict(os.environ, {cr.ROLE_DAEMON_OFF_ENV: "0"}):
+            installed = self.run_instance(2, "--apply")
+        gui = next(a for a in installed["actions"] if a["kind"] == "agent")
+        daemon = self.daemons / f"{self.label(2)}.plist"
+        daemon.write_bytes(Path(gui["path"]).read_bytes())
+        receipt_path = self.home / ".local/state/glaeda/cmux-runner/instance-2/receipt.json"
+        receipt = json.loads(receipt_path.read_text())
+        receipt["headless"] = True
+        receipt["retainedFileActions"] = [gui]
+        receipt["actions"] = [a for a in receipt["actions"] if a["kind"] != "agent"] + [
+            {**gui, "path": os.fspath(daemon), "ownedSha256": cr.sha256_file(daemon)}]
+        receipt_path.write_text(json.dumps(receipt))
+        directory = Path(next(a for a in installed["actions"] if a["kind"] == "dir")["path"])
+        return Path(gui["path"]), daemon, directory
+
+    def test_retained_agents_uninstall_both_domains(self) -> None:
+        gui, daemon, directory = self.retained_domain_pair()
+        domains = []
+        with mock.patch.object(cr, "bootout", side_effect=lambda ctx: domains.append(ctx.headless) or True):
+            self.run_instance(2, "--uninstall", "--apply")
+        self.assertEqual(domains, [True, False])
+        self.assertFalse(gui.exists())
+        self.assertFalse(daemon.exists())
+        self.assertFalse(directory.exists())
+
+    def test_retained_agents_failed_bootout_keeps_both_files_and_directory(self) -> None:
+        gui, daemon, directory = self.retained_domain_pair()
+        with mock.patch.object(cr, "bootout", side_effect=lambda ctx: ctx.headless):
+            self.run_instance(2, "--uninstall", "--apply", expect=1)
+        self.assertTrue(gui.exists())
+        self.assertTrue(daemon.exists())
+        self.assertTrue(directory.exists())
+
+    def test_retained_agents_changed_loaded_gui_keeps_daemon_and_directory(self) -> None:
+        gui, daemon, directory = self.retained_domain_pair()
+        gui.write_bytes(b"changed by somebody else")
+        with mock.patch.object(cr, "service_may_run", return_value=True), mock.patch.object(cr, "bootout") as boot:
+            self.run_instance(2, "--uninstall", "--apply", expect=1)
+        boot.assert_not_called()
+        self.assertEqual(gui.read_bytes(), b"changed by somebody else")
+        self.assertTrue(daemon.exists())
+        self.assertTrue(directory.exists())
+
+    def test_retained_agents_daemon_remove_failure_keeps_registration_and_directory(self) -> None:
+        gui, daemon, directory = self.retained_domain_pair()
+        run = cr.run
+        def fail_rm(argv, *args, **kwargs):
+            return (1, "permission refused") if "/bin/rm" in argv else run(argv, *args, **kwargs)
+        with mock.patch.object(cr, "bootout", return_value=True), mock.patch.object(cr, "run", side_effect=fail_rm):
+            doc = self.run_instance(2, "--uninstall", "--apply", expect=1)
+        self.assertTrue(daemon.exists())
+        self.assertTrue(directory.exists())
+        self.assertEqual(next(a for a in doc["actions"] if a["kind"] == "deregister")["state"], "failed")
+
     def test_only_gateway_and_small_runners_are_role_daemons(self) -> None:
         for gateway, small, extra, want in ((True, False, {}, True), (False, True, {}, True), (False, False, {}, False),
                                             (True, False, {"sandbox": True}, False),
