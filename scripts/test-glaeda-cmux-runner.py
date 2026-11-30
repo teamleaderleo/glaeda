@@ -14110,6 +14110,44 @@ class GateTest(unittest.TestCase):
             self.assertIsNone(gate.low_disk(), "an unreadable record holds nothing")
             self.assertFalse((self.state / hook.OWN_NEED_FILE).exists())
 
+    def test_a_disk_refusal_holds_a_gateway_listener_too(self) -> None:
+        """GATEWAY_OWN_NEED_HOLD (cmux21-glaeda-15, 2026-11-30 17:58-18:25Z: three `cmux ios verify` jobs refused at
+        16.6 GiB free under a 20.5 GiB own need, each taken by the same mac-gateway listener): JOB_DISK_OWN_NEED refuses
+        a gateway job too, so its listener holds on the refusal's record like a pool one; room or the bound ends it."""
+        write_hook(self.runner, "exec python3 /hook job-started --min-free-gib 30 --capacity-units 14 --gateway-runner\n")
+        self.assertTrue(hook.runner_scope(self.runner).gateway)
+        gate = hook.Gate(self.runner, os.fspath(self.lock), os.fspath(self.tmp / "none.json"), self.state,
+                         capacity_dir=self.tmp / "capacity")
+        free = {"gib": 16.6}
+        usage = lambda _path: mock.Mock(free=int(free["gib"] * 1024**3))  # noqa: E731
+        notes: list[str] = []
+        with mock.patch.object(hook.shutil, "disk_usage", side_effect=usage), \
+                mock.patch.object(hook, "processes", return_value={}), \
+                mock.patch.object(hook, "gate_log", side_effect=notes.append), \
+                mock.patch.object(gate, "evict_in_background") as cleanup:
+            self.assertIsNone(gate.low_disk(), "no refusal here: a gateway listener listens")
+            hook.own_need_record(self.state, 20.5, "manaflow-ai/cmux/cmux-ios.yml/verify")
+            why = gate.low_disk() or ""
+            self.assertIn("needs 20.5 GiB free", why)
+            self.assertIn("(OWN_NEED_HOLD)", why)
+            self.assertEqual(cleanup.call_args.args[1], 30.0, "reclaim aims at the larger of the floor and the need")
+            self.assertEqual(len([n for n in notes if n.startswith("OWN_NEED_HOLD start")]), 1, notes)
+            free["gib"] = 21.0
+            self.assertIsNone(gate.low_disk(), "room for the refused job: listening, the record gone")
+            self.assertEqual(len([n for n in notes if n.startswith("OWN_NEED_HOLD end")]), 1, notes)
+            free["gib"] = 16.6
+            hook.own_need_record(self.state, 20.5, "k", now=time.time() - hook.OWN_NEED_HOLD_S - 1)
+            self.assertIsNone(gate.low_disk(), "past the bound: listening")
+        write_hook(self.runner, "exec python3 /hook job-started --min-free-gib 30 --capacity-units 14 --gateway-runner "
+                                "--nightly-runner\n")
+        gate = hook.Gate(self.runner, os.fspath(self.lock), os.fspath(self.tmp / "none.json"), self.state,
+                         capacity_dir=self.tmp / "capacity")
+        with mock.patch.object(hook.shutil, "disk_usage", side_effect=usage), \
+                mock.patch.object(hook, "processes", return_value={}), \
+                mock.patch.object(gate, "evict_in_background"):
+            hook.own_need_record(self.state, 20.5, "k")
+            self.assertNotIn("OWN_NEED_HOLD", gate.low_disk() or "", "the nightly's own listener never holds")
+
     def test_the_runner_jobs_hold_logs_its_start_and_end_and_has_an_off_switch(self) -> None:
         """RUNNER_JOBS_HOLD: one countable line when a hold starts (free, need, reserve, jobs in flight) and one when it
         ends; GLAEDA_RUNNER_JOBS_HOLD_OFF=1 or capacity/runner-jobs-hold.off turns it back into reclaim-and-listen."""

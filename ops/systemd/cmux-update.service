@@ -9,3 +9,7 @@ Nice=10
 IOSchedulingClass=idle
 ExecStart=/usr/bin/env python3 %h/.local/bin/glaeda-update --apply
 StandardOutput=append:%h/.local/state/glaeda-update.jsonl
+
+[Install]
+# no WantedBy: the timer starts it. Enabling it only links its old name (glaeda-mini-setup enables it).
+Alias=glaeda-update.service

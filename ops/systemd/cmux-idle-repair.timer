@@ -7,4 +7,5 @@ OnUnitActiveSec=1min
 AccuracySec=10s
 
 [Install]
+Alias=glaeda-idle-repair.timer
 WantedBy=timers.target

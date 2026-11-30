@@ -1918,7 +1918,7 @@ class UpdateTest(unittest.TestCase):
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader(setup.name, setup))
         setup.exec_module(module)
         self.assertEqual(module.update_every_s(), gu.PROBE_EVERY_S)
-        timer = (ROOT / "ops/systemd/glaeda-update.timer").read_text()
+        timer = (ROOT / "ops/systemd/cmux-update.timer").read_text()
         self.assertEqual(gu.PROBE_EVERY_S, 60)
         self.assertIn("OnCalendar=*:*:00\n", timer)
         # the spread stays inside one probe period, so a host still probes once a minute
@@ -2396,7 +2396,7 @@ class ReleaseTest(unittest.TestCase):
                 hook_now = gr.sha256((ROOT / "scripts/glaeda-cmux-runner-hook").read_bytes())
                 self.assertIn(hook_now, history["glaeda-cmux-runner-hook"])  # the tree is committed in CI
             self.assertIn("glaeda/scripts/glaeda-update", names)
-            self.assertIn("glaeda/ops/systemd/glaeda-update.timer", names)
+            self.assertIn("glaeda/ops/systemd/cmux-update.timer", names)
             # glaeda-update's own extraction accepts it
             archive = Path(tmp) / "a.tar.gz"
             archive.write_bytes(raw)
