@@ -1729,11 +1729,11 @@ def plan_agents(ctx: Context, actions: list[dict[str, Any]]) -> None:
                        if a.get("kind") == "agent" and a.get("owned")}
     if not ctx.update_only:  # enrollment never retires a service installed by another profile
         actions.extend(stale_agent_actions(ctx, set(agent_names(ctx)), previous_agents))
+        actions.extend(gui_agent_retire_actions(ctx, set(agent_names(ctx))))
     elif ctx.platform == "linux":  # but every profile retires the old name of a unit it installs under its cmux-* name
         renamed = {legacy_unit_name(label) for label in agent_names(ctx)} - {None}
         actions.extend(stale_agent_actions(ctx, set(agent_names(ctx)),
                                            {k: v for k, v in previous_agents.items() if k in renamed}))
-        actions.extend(gui_agent_retire_actions(ctx, set(agent_names(ctx))))
     # Keep Spotlight off the two canonical build roots. Markers are ordinary user-owned
     # files, so this remains idempotent and never changes the host-wide indexing policy.
     for marker in [] if ctx.gh_only or ctx.update_only else scan_exclusion_markers(ctx):
