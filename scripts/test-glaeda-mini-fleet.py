@@ -2938,7 +2938,7 @@ class FixLibraryTests(unittest.TestCase):
                           'rm -f "$(held_dir)/$(basename "$dir")"'])
         # ...and perl's unlink of the drain waiter entry ios_runtime itself published, and host_drain's own entry.
         self.assertEqual([line.strip() for line in body if "unlink" in line],
-                         ['$SIG{$_} = sub { unlink $waiter; exit 0 } for qw(TERM INT HUP);', 'unlink $waiter;',
+                         ['$SIG{$_} = sub { unlink $waiter; exit 0 } for qw(TERM INT HUP ALRM);', 'unlink $waiter;',
                           'sub leave { unlink $waiter if $waiter ne ""; print STDERR "glaeda-mini-fleet: $_[1]\\n" if $_[1]; exit $_[0] }'])
         self.assertFalse([line for line in body if "simctl runtime delete" in line or "simctl delete" in line])
 
@@ -4458,7 +4458,7 @@ class UpgradeTests(unittest.TestCase):
             def get(self, host):
                 return None if host == "build-mini-1" else next(answers)
         procs = []
-        def drain(manifest, host):
+        def drain(manifest, host, seconds=None):
             procs.append(mock.Mock())
             return procs[-1]
         with mock.patch.object(mf, "start_drain", side_effect=drain), mock.patch.object(mf.time, "sleep"):
