@@ -1887,21 +1887,32 @@ def plan_agent_move(ctx: Context, actions: list[dict[str, Any]]) -> None:
     actions.insert(actions.index(agent) + 1 if agent is not None else len(actions), move)
 
 
+def owned_agent_removal_state(path: Path, digest: str | None) -> tuple[str, str]:
+    """Never read an unproven or nonregular service file to decide whether it is ours."""
+    note = "not installed by this command, or changed since"
+    try:
+        regular = stat.S_ISREG(path.lstat().st_mode)
+    except FileNotFoundError:
+        return "absent", ""
+    except OSError:
+        return "kept", note
+    if not digest or not regular:
+        return "kept", note
+    return ("remove", "") if sha256_file(path) == digest else ("kept", note)
+
+
 def plan_retained_agents(ctx: Context, receipt: dict[str, Any]) -> list[dict[str, Any]]:
-    """Plan only canonical other-domain files whose agent ownership this receipt already proves."""
+    """Plan canonical other-domain files, removing only those this receipt already proves."""
     owned = {a["path"]: a["ownedSha256"] for a in owned_file_actions(receipt) if a["kind"] == "agent"}
     other = {ctx.plist_path, daemon_path(ctx)} if not ctx.sandbox else {ctx.plist_path}
     actions = []
     for path in sorted(other - {ctx.service_plist_path}):
-        if os.fspath(path) not in owned:
-            continue
         service = copy.copy(ctx)
         service.headless = path == daemon_path(ctx) and not ctx.sandbox
-        current = sha256_file(path)
-        state = "absent" if current is None else "remove" if owned[os.fspath(path)] == current else "kept"
+        state, note = owned_agent_removal_state(path, owned.get(os.fspath(path)))
         actions.append({"kind": "agent", "label": ctx.label, "path": os.fspath(path), "state": state,
                         "headless": service.headless, "loaded": launchctl_loaded(service),
-                        "note": "changed since this command wrote it" if state == "kept" else ""})
+                        "note": note})
     return actions
 
 
@@ -1913,13 +1924,7 @@ def plan_uninstall(ctx: Context, receipt: dict[str, Any] | None) -> list[dict[st
     owned = {a["path"]: a["ownedSha256"] for a in owned_file_actions(receipt)
              if a["kind"] in {"hook", "agent"}}
     plist = os.fspath(ctx.service_plist_path)
-    current = sha256_file(ctx.service_plist_path)
-    if current is None:
-        state, note = "absent", ""
-    elif owned.get(plist) == current:
-        state, note = "remove", ""
-    else:
-        state, note = "kept", "not installed by this command, or changed since"
+    state, note = owned_agent_removal_state(ctx.service_plist_path, owned.get(plist))
     actions.append({"kind": "agent", "label": ctx.label, "path": plist, "state": state, "note": note,
                     "loaded": launchctl_loaded(ctx)})
     actions.extend(plan_retained_agents(ctx, receipt))
@@ -2741,8 +2746,10 @@ def service_may_run(ctx: Context) -> bool:
     if getattr(ctx, "sandbox", False):
         return False
     domain = f"system/{ctx.label}" if ctx.headless else f"{agent_domain(ctx)}/{ctx.label}"
-    return run([SUDO, "-n", LAUNCHCTL, "print", domain] if ctx.headless else [LAUNCHCTL, "print", domain])[0] \
-        != LAUNCHCTL_NOT_FOUND
+    code = run([LAUNCHCTL, "print", domain])[0]
+    if ctx.headless and code not in {0, LAUNCHCTL_NOT_FOUND}:
+        code = run([SUDO, "-n", LAUNCHCTL, "print", domain])[0]
+    return code != LAUNCHCTL_NOT_FOUND
 
 
 def apply_uninstall(ctx: Context, actions: list[dict[str, Any]]) -> None:

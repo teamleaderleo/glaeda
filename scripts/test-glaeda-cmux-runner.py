@@ -22897,6 +22897,60 @@ class RoleDaemonTest(unittest.TestCase):
         self.assertTrue(daemon.exists())
         self.assertTrue(directory.exists())
 
+    def test_retained_agents_unowned_loaded_gui_keeps_daemon_and_directory(self) -> None:
+        gui, daemon, directory = self.retained_domain_pair()
+        receipt_path = self.home / ".local/state/glaeda/cmux-runner/instance-2/receipt.json"
+        receipt = json.loads(receipt_path.read_text())
+        receipt["retainedFileActions"][0]["owned"] = False
+        receipt_path.write_text(json.dumps(receipt))
+        with mock.patch.object(cr, "service_may_run", side_effect=lambda ctx: not ctx.headless), mock.patch.object(cr, "bootout") as boot:
+            self.run_instance(2, "--uninstall", "--apply", expect=1)
+        boot.assert_not_called()
+        self.assertTrue(gui.exists())
+        self.assertTrue(daemon.exists())
+        self.assertTrue(directory.exists())
+
+    def test_retained_agents_absent_loaded_gui_keeps_daemon_and_directory(self) -> None:
+        gui, daemon, directory = self.retained_domain_pair()
+        gui.unlink()
+        with mock.patch.object(cr, "service_may_run", side_effect=lambda ctx: not ctx.headless), mock.patch.object(cr, "bootout") as boot:
+            self.run_instance(2, "--uninstall", "--apply", expect=1)
+        boot.assert_not_called()
+        self.assertTrue(daemon.exists())
+        self.assertTrue(directory.exists())
+
+    def test_retained_agent_removal_never_hashes_unproven_or_nonregular_files(self) -> None:
+        path = self.home / "other-agent"
+        digest = cr.hashlib.sha256(b"owned").hexdigest()
+        path.write_bytes(b"owned")
+        with mock.patch.object(cr, "sha256_file", side_effect=AssertionError("unproven read")):
+            self.assertEqual(cr.owned_agent_removal_state(path, None)[0], "kept")
+        path.unlink()
+        os.mkfifo(path)
+        with mock.patch.object(cr, "sha256_file", side_effect=AssertionError("FIFO read")):
+            self.assertEqual(cr.owned_agent_removal_state(path, digest)[0], "kept")
+        path.unlink()
+        target = self.home / "agent-target"
+        target.write_bytes(b"owned")
+        path.symlink_to(target)
+        with mock.patch.object(cr, "sha256_file", side_effect=AssertionError("symlink read")):
+            self.assertEqual(cr.owned_agent_removal_state(path, digest)[0], "kept")
+        path.unlink()
+        path.mkdir()
+        with mock.patch.object(cr, "sha256_file", side_effect=AssertionError("directory read")):
+            self.assertEqual(cr.owned_agent_removal_state(path, digest)[0], "kept")
+
+    def test_retained_agents_system_query_preserves_unprivileged_not_found_and_ambiguity(self) -> None:
+        ctx = mock.Mock(sandbox=False, headless=True, label="glaeda.test")
+        for codes, want, calls in (([cr.LAUNCHCTL_NOT_FOUND], False, 1), ([0], True, 1),
+                                   ([1, cr.LAUNCHCTL_NOT_FOUND], False, 2), ([1, 1], True, 2)):
+            with self.subTest(codes=codes), mock.patch.object(cr, "run", side_effect=[(code, "") for code in codes]) as run:
+                self.assertEqual(cr.service_may_run(ctx), want)
+                self.assertEqual(run.call_count, calls)
+                self.assertEqual(run.call_args_list[0].args[0], [cr.LAUNCHCTL, "print", "system/glaeda.test"])
+                if calls == 2:
+                    self.assertEqual(run.call_args_list[1].args[0][:2], [cr.SUDO, "-n"])
+
     def test_retained_agents_daemon_remove_failure_keeps_registration_and_directory(self) -> None:
         gui, daemon, directory = self.retained_domain_pair()
         run = cr.run
