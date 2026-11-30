@@ -1041,7 +1041,7 @@ class MiniSetupTest(unittest.TestCase):
     def test_the_gh_daemon_unit_never_parks_in_failed_and_rows_each_stop(self) -> None:
         # A crash that met a repair's own restart hit systemd's default start limit (5 in 10 s): the
         # unit sat in failed with Restart=always never running again. Each stop leaves a row too.
-        text = (ROOT / "ops/systemd/glaeda-gh.service").read_text()
+        text = (ROOT / "ops/systemd/cmux-gh.service").read_text()
         unit, service = text.split("[Service]", 1)
         self.assertIn("\nStartLimitIntervalSec=0\n", unit)
         self.assertIn("\nRestart=always\n", service)
@@ -1534,7 +1534,7 @@ class MiniSetupTest(unittest.TestCase):
                     path.unlink()
                 self.assertFalse(reclaim & names)
                 self.assertTrue(names)  # the rest of the profile stays
-        unit = (ms.REPO / "ops/systemd/glaeda-worktree-reclaim.service").read_text()
+        unit = (ms.REPO / "ops/systemd/cmux-worktree-reclaim.service").read_text()
         self.assertIn("TimeoutStartSec=", unit)
 
     def test_macos_disk_pressure_agent_is_left_to_the_hygiene_reconciler_where_it_is_installed(self) -> None:
