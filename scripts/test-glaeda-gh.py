@@ -30610,6 +30610,71 @@ class LandTest(Base):
             e = self.tick(gg.NUDGE_MIN * 3 + 1)
         self.assertEqual(len(self.w.gh_calls("api")), 1)
 
+    LABEL_QUOTA = ("land-judge: refused: hq/land-tier is pending and the PR needs ready-to-land at {head}. Could not "
+                   "add ready-to-land: gh: lane-gh call pr_edit o/r: refused: cannot read PR 1 (HTTP 403): quota: PR 1 "
+                   "could not be read, retry after {stamp}Z (321s); nothing was written. REST answered HTTP 403")
+
+    def test_a_label_write_the_broker_refused_for_quota_waits_for_the_reset_and_never_stops(self):
+        """hq#42912 and hq#42919, 2026-11-30: the ready-to-land add was refused by GitHub's quota through the broker
+        ("(HTTP 403): quota: ... retry after 06:24Z (321s)"), each judgment counted, and both stopped
+        "land_tier_pending: 3 identical refusals in a row". Now the row parks until the named reset, is judged
+        again after it, and no number of such refusals stops it."""
+        self.pr(LA)
+        self.land()
+        for n in range(1, gg.LAND_STREAK_STOP + 3):
+            until = self.t + 5 * 60
+            stamp = time.strftime("%H:%M", time.gmtime(until))
+            self.w.answers.append(refusal(
+                "land_tier_pending", LA, {"kind": "command", "text": self.TIER}, self.TIER,
+                self.LABEL_QUOTA.format(head=LA, stamp=stamp)))
+            e = self.tick(gg.NUDGE_MIN * 3 + 1) if n > 1 else self.tick()
+            with self.subTest(n=n):
+                self.assertEqual((e["state"], e["wait"]["kind"]), ("waiting", "quota"), e.get("wait"))
+                self.assertTrue(e["wait"].get("said"), e["wait"])
+                self.assertGreaterEqual(e["wakeAt"], until - 60, e["wait"])  # HH:MMZ: up to its minute's end
+                self.assertTrue(e["wait"].get("own"), e["wait"])  # its own row, not the whole queue
+                self.assertNotIn("stopped", [h["event"] for h in e["history"]])
+                self.assertFalse(e.get("stepFail"))
+            self.t = max(self.t, e["wakeAt"]) + 1  # past the reset: judged again
+        self.assertEqual(len(self.w.explains()), gg.LAND_STREAK_STOP + 2)
+        self.w.answers.append(ok_answer(LA))
+        self.tick(1)
+        self.assert_merged_at(LA)
+
+    def test_a_label_write_refused_for_a_real_reason_still_counts_toward_the_stop(self):
+        """The same pr_edit refused for a reason that is not quota (a teammate's branch) is not parked: it stops
+        land_tier_pending after LAND_STREAK_STOP identical refusals, as before."""
+        real = ("land-judge: refused: hq/land-tier is pending and the PR needs ready-to-land at {head}. Could not add "
+                "ready-to-land: gh: lane-gh call pr_edit o/r: refused: branch feat/x was not pushed by VM lane-9 (HTTP "
+                "403); retry after the owner hands it off")
+        self.assertFalse(gg.LAND_LABEL_WRITE_QUOTA.search(real))
+        self.pr(LA)
+        self.land()
+        e = None
+        for n in range(gg.LAND_STREAK_STOP + 2):
+            self.w.answers.append(refusal("land_tier_pending", LA, {"kind": "command", "text": self.TIER}, self.TIER,
+                                          real.format(head=LA)))
+            e = self.tick(gg.NUDGE_MIN * 3 + 1) if n else self.tick()
+            self.assertNotEqual((e.get("wait") or {}).get("kind"), "quota", e.get("wait"))
+            if e["state"] == "stopped":
+                break
+        self.assertEqual(e["state"], "stopped", e.get("wait"))
+        self.assertIn("identical refusals", json.dumps(e["history"][-3:]))
+
+    def test_the_label_write_quota_words_are_the_brokers_pr_edit_refusal_only(self):
+        for said in ("gh: lane-gh call pr_edit manaflow-ai/cmuxterm-hq: refused: cannot read PR 42919 (HTTP 403): "
+                     "quota: PR 42919 could not be read, retry after 06:24Z (321s); nothing was written.",
+                     "lane-gh call pr_edit o/r: refused: GitHub rate limit (HTTP 429) on the broker host's gh login; "
+                     "retry after 07:01:30Z"):
+            self.assertTrue(gg.LAND_LABEL_WRITE_QUOTA.search(said), said)
+        self.assertTrue(gg.LAND_STEP_QUOTA.search("cannot read PR 7 (HTTP 403): quota: PR 7 could not be read, "
+                                                  "retry after 06:24Z (321s)"))
+        for said in ("lane-gh call pr_edit o/r: refused: branch feat/x was not pushed by VM lane-9 (HTTP 403)",
+                     "job log: API rate limit exceeded, retry after 06:24Z",  # a red job's log, not the broker's write
+                     "lane-gh call pr_view o/r: refused: cannot read PR 1 (HTTP 403): quota: retry after 06:24Z",
+                     "PR 1 could not be read: REST answered HTTP 403 (Resource not accessible) and GraphQL answered"):
+            self.assertFalse(gg.LAND_LABEL_WRITE_QUOTA.search(said), said)
+
     def compile_refusal(self, head: str, sha: str | None = None, code: str = "compile_missing") -> tuple[int, dict]:
         nxt = f"cmux-ci compile-check --ref {sha or head} --app --release"
         return refusal(code, head, {"kind": "command", "text": nxt}, nxt,
