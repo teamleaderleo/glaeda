@@ -23390,19 +23390,29 @@ class ManifestLabelsTest(unittest.TestCase):
 
     def test_ios_sim_label_needs_the_manifest_and_a_runtime(self) -> None:
         def rt(build: str, available: bool = True, platform: str = "iOS") -> dict:
-            return {"platform": platform, "version": "26.5", "buildversion": build, "isAvailable": available}
+            return {"platform": platform, "version": "26.5", "buildversion": build, "isAvailable": available,
+                    "identifier": f"com.apple.CoreSimulator.SimRuntime.iOS-{build}"}
+        def with_iphones(found: dict):  # SIM_DEVICE: an available iPhone on every listed runtime
+            iphones = {"devices": {r["identifier"]: [{"name": "iPhone 17", "isAvailable": True}]
+                                   for r in found["runtimes"]}}
+            return lambda argv, **_: (0, json.dumps(iphones if "devices" in argv else found))
         with mock.patch.object(cr, "xcode_present", return_value=True):
             manifest = json.loads(json.dumps(MANIFEST))
             self.assertNotIn("glaeda-ios-sim", cr.member_labels(manifest, "mini-std")[0]["labels"])
             manifest["hosts"]["mini-std"]["roles"] = [*manifest["hosts"]["mini-std"]["roles"], "ios-simulators"]
             runtimes = {"runtimes": [rt("23F77")]}
-            with mock.patch.object(cr, "run", return_value=(0, "warning: noise\n" + json.dumps(runtimes))):
+            noisy = with_iphones(runtimes)
+            with mock.patch.object(cr, "run", side_effect=lambda argv, **kw: (0, "warning: noise\n" + noisy(argv)[1])):
                 self.assertNotIn("glaeda-ios-sim", cr.member_labels(manifest, "mini-std")[0]["labels"],
                                  "no declared runtime, no label")
                 manifest["defaults"]["ios_simulator"] = {"runtimes": ["23F77"], "exclusive": True}
                 member, _ = cr.member_labels(manifest, "mini-std")
                 self.assertIn("glaeda-ios-sim", member["labels"])
                 self.assertTrue(member["iosSim"])
+            with mock.patch.object(cr, "run", side_effect=lambda argv, **_: (
+                    0, json.dumps({"devices": {}} if "devices" in argv else runtimes))):
+                self.assertNotIn("glaeda-ios-sim", cr.member_labels(manifest, "mini-std", ["glaeda-ios-sim"])[0]["labels"],
+                                 "a runtime with no available iPhone drops it (SIM_DEVICE)")
             for label, found in (("none", {"runtimes": []}),
                                  ("26.3.1 only", {"runtimes": [rt("23D8133")]}),
                                  ("unavailable", {"runtimes": [rt("23F77", available=False)]}),
@@ -23494,6 +23504,38 @@ class ManifestLabelsTest(unittest.TestCase):
                     self.assertEqual(member["labels"], ["glaeda-mini", "glaeda-class-std", "glaeda-dedicated"])
                 else:
                     self.assertTrue(why)
+
+
+class IosSimPresentTest(unittest.TestCase):
+    """SIM_DEVICE: the simulator labels need an available iPhone on each declared runtime, as cmux's jobs do
+    (cmux scripts/ci/ios_sim_udid.py); a runtime alone put cmux11s-mac-mini-glaeda-20 on cmux#68439's ios fast
+    verdict, which failed with no available iOS 26 iPhone simulator."""
+    RID = "com.apple.CoreSimulator.SimRuntime.iOS-26-5"
+    RUNTIMES = json.dumps({"runtimes": [{"buildversion": "23F77", "identifier": RID, "isAvailable": True,
+                                         "platform": "iOS"}]})
+
+    def present(self, devices: object, devices_code: int = 0) -> bool | None:
+        def fake(argv, **_):
+            if "runtimes" in argv:
+                return 0, self.RUNTIMES
+            return devices_code, devices if isinstance(devices, str) else json.dumps({"devices": devices})
+        with mock.patch.object(cr, "run", side_effect=fake):
+            return cr.ios_sim_present([{"path": "/Applications/Xcode_26.6.app"}], ["23F77"])
+
+    def test_an_available_iphone_on_the_runtime_is_a_simulator(self):
+        self.assertTrue(self.present({self.RID: [{"name": "iPhone 17", "isAvailable": True}]}))
+
+    def test_a_runtime_without_an_available_iphone_is_not(self):
+        self.assertFalse(self.present({}))
+        self.assertFalse(self.present({self.RID: []}))
+        self.assertFalse(self.present({self.RID: [{"name": "iPhone 17", "isAvailable": False}]}))
+        self.assertFalse(self.present({self.RID: [{"name": "iPad Pro", "isAvailable": True}]}))
+        self.assertFalse(self.present({"com.apple.CoreSimulator.SimRuntime.iOS-27-0":
+                                       [{"name": "iPhone 17", "isAvailable": True}]}))
+
+    def test_a_device_listing_hiccup_is_no_answer(self):
+        self.assertIsNone(self.present({}, devices_code=1))
+        self.assertIsNone(self.present("not json"))
 
 
 fleet_labels = load("glaeda_fleet_labels_under_test", ROOT / "scripts" / "glaeda_fleet_labels.py")
