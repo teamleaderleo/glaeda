@@ -35961,6 +35961,35 @@ class LandTest(Base):
                                                     "status": "IN_PROGRESS", "conclusion": None}]}
         self.assertEqual(judged(run), (0, True))
 
+    def test_a_truncated_rollups_lander_verdict_past_page_one_holds_no_base_merge(self):
+        # commit_statuses: manaflow-ai/cmux#66657 at 16f4543f (2026-11-29). 856 check runs, all finished; the rollup's
+        # first page named no status, its counts said one pending ("next-autoland / verdict"), and the base update
+        # land_judge named was deferred "checks still running at the head" four times until a person sent it.
+        runs = [{"name": f"job {i}", "workflow": "CI", "id": f"CR_{i}", "runId": 1, "status": "COMPLETED",
+                 "conclusion": "SUCCESS"} for i in range(100)]
+        verdict = {"name": "next-autoland / verdict", "workflow": None, "status": "PENDING",
+                   "description": "next-autoland did not judge this head within 60m; queued for next pass"}
+        land_tier = {"name": "cmux/land-tier", "workflow": None, "status": "COMPLETED", "description": "full"}
+        counts = {"runs": {"SUCCESS": 856}, "statuses": {"SUCCESS": 1, "PENDING": 1}}
+        cut = {"headRefOid": LA, "state": "OPEN", "checksTruncated": True, "checkCounts": counts, "checks": runs}
+        self.assertTrue(gg.land_update_held(cut, LA))  # an older copy cannot name it: it still holds, as before
+        named = {**cut, "statusesAll": [land_tier, verdict]}
+        self.assertFalse(gg.land_update_held(named, LA))  # named in the commit's own list: another lander's answer
+        job = {**cut, "statusesAll": [land_tier, verdict, {"name": "ws-check", "workflow": None, "status": "PENDING",
+                                                           "description": "cmux-ci run 1 running"}]}
+        self.assertTrue(gg.land_update_held(job, LA))  # a pool job's pending status still defers it
+        # the read asks for the list, and parse_pr carries it
+        self.assertIn("status { contexts { context state description } }", gg.PR_FIELDS)
+        node = {"number": 1, "state": "OPEN", "headRefOid": LA, "commits": {"nodes": [{"commit": {
+            "oid": LA, "status": {"contexts": [{"context": "next-autoland / verdict", "state": "PENDING",
+                                                 "description": "x"},
+                                                {"context": "cmux/land-tier", "state": "SUCCESS"}]},
+            "statusCheckRollup": {"state": "PENDING", "contexts": {"totalCount": 0, "nodes": []}}}}]}}
+        self.assertEqual([(c["name"], c["status"]) for c in gg.parse_pr(node)["statusesAll"]],
+                         [("next-autoland / verdict", "PENDING"), ("cmux/land-tier", "COMPLETED")])
+        self.assertNotIn("statusesAll", gg.parse_pr({**node, "commits": {"nodes": [{"commit": {
+            "oid": LA, "statusCheckRollup": {"state": "PENDING", "contexts": {"nodes": []}}}}]}}))
+
     def test_a_base_update_the_merge_train_holds_says_so_in_its_judged_row(self):
         # manaflow-ai/cmux#61375, 2026-11-27: four "judged base_update step=retry" rows with no update read as the
         # daemon's miss; each was land_judge's merge-train wait (its action carried "train"/"board_train").
@@ -39386,6 +39415,47 @@ class LandTest(Base):
             self.pr(LA)
             self.tick(120)
         self.assertEqual(len(self.quiet_notices()), 1, self.q.entries[self.KEY]["history"][-4:])
+
+    def test_a_forward_held_on_checks_running_is_landed_again_once_its_checks_finish(self):
+        # LAND_FORWARD_CHECKS_DONE: manaflow-ai/cmux#66126, 2026-11-30: the far host held it checks_running; its checks
+        # all finished, and the row sat held until its owner merged it by hand. Now the finish lands it again, pinned.
+        e = self.handed_off()
+        rid = e["requestId"]
+        done: dict = {}
+        self.q.feed_done = lambda key, sha: done.get(sha)
+        self.q.checks_done = lambda key, sha: True if sha in done else None
+        held = {"state": "waiting", "updated": self.t, "stop": None,
+                "judged": {"code": "checks_running", "step": "wait_pr", "ok": False, "head": LA[:12], "at": self.t}}
+        for _ in range(5):  # held, checks still running: nothing taken back
+            self.w.outcomes = {"o/r#1": {**held, "updated": self.t}}
+            self.pr(LA)
+            e = self.tick(120)
+        self.assertEqual(e["state"], "forwarded")
+        self.assertEqual(e["forwardHeld"]["code"], "checks_running")
+        self.assertNotIn("forwardRelanded", e)
+        done[LA] = self.t  # the last check at the pin completes
+        for _ in range(3):
+            self.w.outcomes = {"o/r#1": {**held, "updated": self.t}}
+            self.pr(LA)
+            e = self.tick(120)
+        self.assertEqual([h["event"] for h in e["history"] if h["event"] == "forward_checks_done"],
+                         ["forward_checks_done"], e["history"][-6:])
+        self.assertEqual(e["forwardRelanded"]["head"], LA)
+        self.assertNotEqual(e["requestId"], rid, "a new request id: the far queue applies it and judges it now")
+        self.assertEqual(e.get("pinSha"), LA)
+
+    def test_a_forward_held_on_checks_running_with_no_finish_event_is_not_landed_again(self):
+        e = self.handed_off()
+        self.q.feed_done = lambda key, sha: None
+        self.q.checks_done = lambda key, sha: True
+        held = {"state": "waiting", "stop": None,
+                "judged": {"code": "checks_running", "step": "wait_pr", "ok": False, "head": LA[:12], "at": self.t}}
+        for _ in range(8):
+            self.w.outcomes = {"o/r#1": {**held, "updated": self.t}}
+            self.pr(LA)
+            e = self.tick(120)
+        self.assertNotIn("forwardRelanded", e)
+        self.assertEqual(e["state"], "forwarded")
 
     def test_a_no_verdict_fyi_after_a_lapsed_hold_names_the_far_hosts_last_answer(self):
         # LAND_FORWARD_LAST_HOLD: manaflow-ai/cmux#66085, 2026-11-29: the far host held it red_not_excused (step retry,
@@ -54466,6 +54536,19 @@ class PendingRowsConfirmByProbe(unittest.TestCase):
         d.rollup_stale = lambda key, c: True
         self.assertEqual(d.probe_refusal(e), "rollup-stale")
         self.assertFalse(d.probe_ok(e))
+
+    def test_a_partial_read_before_paging_is_read_in_full_once(self):
+        d = gg.Daemon.__new__(gg.Daemon)
+        d.now = gg.SUITES_PAGED_SINCE + 5000
+        d.rollup_wanted = lambda: frozenset()
+        d.pr_behind = lambda c: False
+        d.rollup_stale = lambda key, c: False
+        cache = {"fp": self.fp(), "via": "graphql", "fullAt": d.now - 60, "wholeAt": gg.SUITES_PAGED_SINCE - 100,
+                 "data": {"state": "OPEN", "checks": [], "checksPageError": gg.SUITES_PAST_ONE_PAGE}}
+        e = {"key": "pr:o/r#1", "cache": cache}
+        self.assertEqual(d.probe_refusal(e), "partial-before-paging")  # a probe's fullAt does not count
+        cache["wholeAt"] = gg.SUITES_PAGED_SINCE + 10
+        self.assertIsNone(d.probe_refusal(e))
 
     def test_probe_stands_in_for_a_queued_pending_row_past_an_hour(self):
         d = gg.Daemon.__new__(gg.Daemon)

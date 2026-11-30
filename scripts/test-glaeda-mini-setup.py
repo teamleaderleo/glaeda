@@ -1460,6 +1460,41 @@ class MiniSetupTest(unittest.TestCase):
                            ms.CMUX_XCODE_APP, 50, hygiene_only=True, platform_name="linux")
         self.assertIsNone(ms.git_mirror_source_action(linux))
 
+    def test_headless_retires_gui_copies_of_its_daemons(self) -> None:
+        """2026-11-30, two headless fleet Macs: an earlier GUI install left ~/Library/LaunchAgents/com.teamleaderleo.glaeda.*
+        behind, --headless only managed /Library/LaunchDaemons, and preflight said "headless setup drift: GUI
+        LaunchAgents are installed" after every rerun. A GUI copy of a daemon is retired; any other agent stays."""
+        daemon_dir = self.home / "Library/LaunchDaemons"
+        with mock.patch.object(ms, "SYSTEM_DAEMON_DIR", daemon_dir):
+            ctx = ms.Context(self.home, True, "/usr/bin/python3", True, self.reclaim, None, None,
+                             ms.CMUX_XCODE_APP, 50, hygiene_only=True, headless=True)
+            ctx.sandbox = False
+            ctx.headless = True
+            ctx.agents = daemon_dir
+            ctx.skip_launchctl = False
+            desired = set(ms.agent_names(ctx))
+            gui_dir = self.home / "Library/LaunchAgents"
+            gui_dir.mkdir(parents=True, exist_ok=True)
+            moved = sorted(desired)[0]
+            (gui_dir / f"{moved}.plist").write_bytes(b"old gui plist")
+            other = gui_dir / "com.teamleaderleo.glaeda.not-a-daemon.plist"
+            other.write_bytes(b"someone else's")
+            unrelated = gui_dir / "com.example.other.plist"
+            unrelated.write_bytes(b"x")
+            acts = {a["label"]: a for a in ms.gui_agent_retire_actions(ctx, desired)}
+            self.assertEqual(set(acts), {moved, "com.teamleaderleo.glaeda.not-a-daemon"})
+            self.assertEqual(acts[moved]["state"], "remove")
+            self.assertEqual(acts["com.teamleaderleo.glaeda.not-a-daemon"]["state"], "kept")
+            commands = []
+            with mock.patch.object(ms, "run", lambda argv, *a, **k: commands.append(argv) or (0, "")):
+                ms.apply_install(ctx, list(acts.values()))
+            self.assertFalse((gui_dir / f"{moved}.plist").exists())
+            self.assertTrue(other.exists())
+            self.assertTrue(unrelated.exists())
+            self.assertIn(["/bin/launchctl", "bootout", f"gui/{ctx.uid}/{moved}"], commands)
+            ctx.headless = False
+            self.assertEqual(ms.gui_agent_retire_actions(ctx, desired), [])
+
     def test_headless_install_stages_and_installs_a_plist(self) -> None:
         daemon_dir = self.home / "Library/LaunchDaemons"
         with mock.patch.object(ms, "SYSTEM_DAEMON_DIR", daemon_dir):

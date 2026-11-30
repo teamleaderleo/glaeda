@@ -1598,7 +1598,8 @@ headRefName baseRefName reviewDecision updatedAt changedFiles
 baseRef { branchProtectionRule { requiredStatusCheckContexts }
 rules(first: 50) { nodes { type parameters { ... on RequiredStatusChecksParameters {
   requiredStatusChecks { context } } } } } } commits(last: 1) { nodes { commit { oid
-parents(first: 3) { nodes { oid } } SUITE_ATTEMPTS statusCheckRollup { state
+parents(first: 3) { nodes { oid } } status { contexts { context state description } }
+SUITE_ATTEMPTS statusCheckRollup { state
 contexts(first: 100) { totalCount PR_COUNTS pageInfo { hasNextPage endCursor } nodes { __typename
 ... on CheckRun { id name status conclusion detailsUrl databaseId startedAt completedAt
   isRequired(pullRequestNumber: NUM) checkSuite { databaseId conclusion app { slug }
@@ -1706,6 +1707,10 @@ SUITE_COUNTS = """query($suites: [ID!]!) { rateLimit { limit remaining resetAt c
 # it keeps its fingerprint, and a probe that matches confirms it (still partial, never greener: checksPageError stays).
 SUITES_PAST_ONE_PAGE = "graphql: last real attempt: more than 100 check suites on one commit"
 STABLE_PARTIAL = frozenset({SUITES_PAST_ONE_PAGE})
+# A partial of that shape read before the later pages were paged (#3161, #3166) is not the head's true shape: probe_ok
+# refuses it until one full read since then (wholeAt, which only a full read moves) pages the rest. cmux-cp-1,
+# 2026-11-28 04:04Z: cmux#63508 stayed "28 of 896 read" for hours, its stale partial confirmed by probe after probe.
+SUITES_PAGED_SINCE = 1795840247.0
 
 
 def ran_nothing_suites(commit: dict | None) -> list[str] | str:
@@ -6295,6 +6300,27 @@ def pr_head_parent(node: dict, commits: list) -> str:
     return first if SHA40.fullmatch(first) else ""
 
 
+# A cmux head carries 400 to 900 check runs, and the rollup lists its commit statuses after them, so a truncated
+# rollup's first page never names one: land_update_held could only count them (statusContextCountsByState) and held
+# every base merge on any pending one. manaflow-ai/cmux#66657 at 16f4543f (2026-11-29): 856 check runs, every one
+# finished, the one unfinished context "next-autoland / verdict" pending ("did not judge this head within 60m"),
+# which LAND_LANDER_VERDICT already lets through when it is named; unnamed past page one, the update land_judge named
+# was deferred "checks still running at the head" at 22:55Z, 23:04Z, 23:11Z and 23:21Z until a person sent it. The
+# commit's own status list (Commit.status.contexts, a plain list, no connection to page) names every status in the
+# same read. Detector: test-glaeda-gh.py test_a_truncated_rollups_lander_verdict_past_page_one_holds_no_base_merge.
+def commit_statuses(commits: list) -> list[dict] | None:
+    """Every commit status at the head, as land checks ({name, workflow None, status, description}), from the read's
+    Commit.status; None when the read did not ask for it (a REST-built or older copy)."""
+    commit = ((commits or [{}])[0] or {}).get("commit") or {}
+    if "status" not in commit:
+        return None
+    rows = ((commit.get("status") or {}).get("contexts")) or []
+    done = {"SUCCESS", "FAILURE", "ERROR"}
+    return [{"name": c.get("context"), "workflow": None,
+             "status": "COMPLETED" if c.get("state") in done else "PENDING", "description": c.get("description")}
+            for c in rows if isinstance(c, dict)]
+
+
 def parse_pr(node: dict) -> dict:
     commits = ((node.get("commits") or {}).get("nodes") or [{}])
     rollup = ((commits[0] or {}).get("commit") or {}).get("statusCheckRollup") or {}
@@ -6411,6 +6437,7 @@ def parse_pr(node: dict) -> dict:
         "checksTotal": contexts.get("totalCount", len(checks)),
         "checkCounts": check_counts(contexts),
         "checksTruncated": bool((contexts.get("pageInfo") or {}).get("hasNextPage")),
+        **({"statusesAll": every} if (every := commit_statuses(commits)) is not None else {}),
         # a read whose head commit came back null or absent (a latched or cut-short answer) read no rollup at all:
         # partial, so no wait calls it "nothing reported" or green (check_verdict, wait_step's deadline)
         **({"checksPageError": "graphql: no head commit in the read (rollup unread)"}
@@ -13396,6 +13423,8 @@ class Daemon:
             return "not-open-whole"
         if not isinstance(c.get("fullAt"), (int, float)):
             return "no-full"
+        if data.get("checksPageError") in STABLE_PARTIAL and not c.get("wholeAt", 0) >= SUITES_PAGED_SINCE:
+            return "partial-before-paging"
         if self.now - c["fullAt"] >= (PR_FULL_PENDING_EVERY if self.queued_pending(e) or self.queued_red(e)
                                       else PR_FULL_BEHIND_EVERY if self.pr_behind(c) else PR_FULL_EVERY):
             return "full-due"
@@ -18943,6 +18972,13 @@ LAND_FORWARD_READ_WAIT = 900.0
 # verdict". Now a fresh hold past the bound sends no quiet notice (forward_hold_fresh), and the take-back's fyi names
 # the far host's last answer (land_far_hold_words). Detector: test-glaeda-gh.py
 # test_a_judgment_bound_take_back_tells_once_with_the_far_hosts_answer.
+# LAND_FORWARD_CHECKS_DONE: a forwarded row the far queue holds on checks_running is judged again once its checks
+# finish. The far row's wait sleeps to its own wake, and no check-completed event crosses the hand-off, so the near
+# side, which gets those events, takes it back and lands it again pinned under a new request id; the far queue
+# applies a new hand-off by judging it now (LAND_REREQUEST_KEEPS' comment). manaflow-ai/cmux#66126, 2026-11-30:
+# handed to cmux-cp-2 at 02:42:56Z, every check green before 03:28Z, its row still "forward_quiet_held held at
+# cmux-cp-2: checks_running (step wait_pr) waited=1977" until its owner merged it by hand at 03:25:51Z.
+# Detector: test-glaeda-gh.py test_a_forward_held_on_checks_running_is_landed_again_once_its_checks_finish.
 LAND_FORWARD_READS = 8  # one-off reads a pass asks for these rows at most (a deploy over 73 old forwards: 10 passes)
 # A cached read that never lands was the end of it: forward_quiet read=False told=False, and the row sat until the
 # give-up. 2026-11-27, two lands: manaflow-ai/cmux#60557 (53 min) and one in a private repo (~45 min) ended
@@ -19967,21 +20003,23 @@ LAND_LANDER_VERDICT = re.compile(r"autoland\s*/\s*verdict$", re.IGNORECASE)
 
 def land_update_held(data: dict, head: str) -> bool:
     """Whether a base merge at HEAD waits for checks still running there: land_checks_running less another lander's
-    pending verdict (LAND_LANDER_VERDICT's comment). A truncated rollup's pending statuses past page one have no
-    names here, so they still hold it."""
+    pending verdict (LAND_LANDER_VERDICT's comment). A truncated rollup's statuses are read from the commit's own list
+    (commit_statuses); a copy without it still holds on any pending status past page one, which it cannot name."""
     if not land_checks_running(data, head):
         return False
     if land_runs_running(data, head):
         return True
     counts = data.get("checkCounts")
-    if data.get("checksTruncated") and isinstance(counts, dict) \
+    every = data.get("statusesAll")
+    if data.get("checksTruncated") and not isinstance(every, list) and isinstance(counts, dict) \
             and sum(n for state, n in (counts.get("statuses") or {}).items() if state in COUNT_PENDING) > 0:
-        return True
+        return True  # an older copy, with no status list: the pending statuses past page one have no names
+    statuses = every if data.get("checksTruncated") and isinstance(every, list) else data.get("checks") or []
     return any(not c.get("workflow") and "id" not in c
                and str(c.get("status") or "").upper() not in ("COMPLETED", "")
                and not (isinstance(c.get("description"), str) and LAND_GATE_SAID.search(c["description"]))
                and not LAND_LANDER_VERDICT.search(str(c.get("name") or "").strip())
-               for c in data.get("checks") or [])
+               for c in statuses)
 
 
 # A deferred check says in its own description which label starts it: "Cheap tier: this check runs when ready-to-land
@@ -22316,6 +22354,31 @@ class LandQueue:
             return ""
         return f", its last answer ({round((self.now - at) / 60)} min ago): {land_far_hold_words(held, to)}"
 
+    def forward_checks_done(self, e: dict) -> bool:
+        """Under the lock. Whether forwarded E's far host last held it waiting on its checks (forwardHeld code
+        checks_running) and, at its pin, a check-completed event came after that verdict and the controller's rollup
+        shows every check finished (LAND_FORWARD_CHECKS_DONE). Once per event (forwardChecksDone)."""
+        held = e.get("forwardHeld") if isinstance(e.get("forwardHeld"), dict) else {}
+        pin = self.forward_pin(e)
+        if held.get("code") != "checks_running" or not SHA40.fullmatch(pin) \
+                or float(held.get("at") or 0) < self.forwarded_since(e):
+            return False
+        at = self.feed_done(e["key"], pin)
+        if not isinstance(at, (int, float)) or isinstance(at, bool):
+            return False
+        judged = float(held.get("judgedAt") or 0)
+        seen = float((e.get("forwardChecksDone") or {}).get("event") or 0)
+        if at <= judged or at <= seen:
+            return False
+        e["forwardChecksDone"] = {"event": at, "head": pin, "at": self.now}
+        self.save(e)
+        if self.checks_done(e["key"], pin) is not True:
+            return False
+        self.count("forward_checks_done")
+        self.history(e, "forward_checks_done", head=pin[:12], lag=round(max(0.0, self.now - at), 1),
+                     to=str(e.get("forwardedTo") or ""))
+        return True
+
     def forward_pin(self, e: dict) -> str:
         """The head E was handed off at (its pin), lowercased."""
         return str((e.get("handedOff") or {}).get("head") or e.get("pinSha") or e.get("head") or "").lower()
@@ -23021,6 +23084,13 @@ class LandQueue:
             return past or self.forward_state_wanted(e)  # a copy older than the row: read live
         # 3: past the give-up a moved pin is forward_settle's to stop, as an fyi
         if state == "OPEN" and not past and self.stop_moved_pin(e, c, data):
+            return False
+        if state == "OPEN" and not past and not over and self.forward_checks_done(e):
+            # LAND_FORWARD_CHECKS_DONE: the far queue holds it on checks_running and every check at the pin has
+            # finished since: landed again here, pinned, under a new request id, so the far queue judges it now
+            self.forward_reland(e, self.forward_pin(e), host, executor,
+                                why=f"{host} held it checks_running; its checks at the pin finished since: "
+                                    f"landed here again, pinned, to be judged now")
             return False
         if isinstance(answer, dict) and self.forward_answered(e, answer, host, since, c, executor) \
                 and not (over and e["state"] == LAND_FORWARDED and e.get("forwardHeld")):
@@ -32864,7 +32934,7 @@ def land_far_hold(answer: dict, row: dict | None, st: str, now: float) -> dict:
     j = (row or {}).get("judged") if isinstance((row or {}).get("judged"), dict) else {}
     return {"at": float(answer.get("at") or now), "state": st, "code": str(j.get("code") or ""),
             "step": str(j.get("step") or ""), "mergeable": bool(j.get("ok")) and j.get("step") == "merge",
-            "train": str(j.get("train") or ""), "judged": bool(j)}
+            "train": str(j.get("train") or ""), "judged": bool(j), "judgedAt": float(j.get("at") or 0)}
 
 
 def land_far_hold_words(held: dict, host: str) -> str:
