@@ -1096,7 +1096,7 @@ class MiniSetupTest(unittest.TestCase):
         self.assertTrue(receipt["ready"], receipt["blocking"])
         self.assertEqual(receipt["profile"], "update")
         self.assertEqual(sorted(p.name for p in unrelated.parent.iterdir()),
-                         ["glaeda-custom.service", "cmux-update.service", "cmux-update.timer"])
+                         ["cmux-update.service", "cmux-update.timer", "glaeda-custom.service"])
         self.assertEqual(unrelated.read_bytes(), before)
         self.assertEqual(sorted(p.name for p in (self.home / ".local/bin").iterdir()), ["glaeda-update"])
         config = json.loads((self.home / ".config/glaeda/update.json").read_text())
@@ -1254,6 +1254,41 @@ class MiniSetupTest(unittest.TestCase):
         self.assertEqual(by_path["cmux-worktree-reclaim.timer"], "remove")
         self.assertEqual([p.name for p in units.iterdir()], ["cmux-disk-pressure.timer"])
 
+    def test_linux_install_retires_the_glaeda_named_units_it_owned(self) -> None:
+        # Leo, 2026-11-30: "we can start transitioning to cmux-aliased names and whatnot". A host set up before the
+        # rename has glaeda-X.timer files this setup owned: they go, the cmux-X units take their place (systemctl
+        # enable writes the old name back as the Alias= link), and an Alias= link is never treated as a stale file.
+        self.linux()
+        self.invoke("--apply")
+        units = self.home / ".config/systemd/user"
+        receipt_file = next(self.home.rglob("mini-setup/receipt.json"))
+        receipt = json.loads(receipt_file.read_text())
+        for act in receipt["actions"]:
+            if act["kind"] == "agent" and act["label"].startswith("cmux-"):
+                old = "glaeda-" + act["label"][len("cmux-"):]
+                (units / act["label"]).rename(units / old)
+                act["label"], act["path"] = old, os.fspath(units / old)
+        receipt_file.write_text(json.dumps(receipt))
+        (units / "glaeda-update.timer").unlink()
+        (units / "glaeda-update.timer").symlink_to(units / "glaeda-update.service")  # an alias link: left alone
+        again = self.invoke("--apply")
+        states = {a["label"]: a["state"] for a in again["actions"] if a["kind"] == "agent"}
+        self.assertEqual(states["glaeda-disk-pressure.timer"], "remove")
+        self.assertEqual(states["glaeda-gh.service"], "remove")
+        self.assertNotIn("glaeda-update.timer", states)
+        self.assertEqual(states["cmux-disk-pressure.timer"], "create")
+        names = {p.name for p in units.iterdir()}
+        self.assertIn("cmux-gh.service", names)
+        self.assertNotIn("glaeda-disk-pressure.timer", names)
+
+    def test_every_linux_unit_keeps_its_glaeda_name_as_an_alias(self) -> None:
+        for name in ms.LINUX_UNITS:
+            self.assertTrue(name.startswith("cmux-"), name)
+            text = (ms.SYSTEMD_UNITS_DIR / name).read_text()
+            self.assertIn("\n[Install]\n", text, name)
+            self.assertIn(f"Alias={ms.legacy_unit_name(name)}\n", text, name)
+        self.assertEqual(sorted(p.name for p in ms.SYSTEMD_UNITS_DIR.iterdir()), sorted(ms.LINUX_UNITS))
+
     def test_linux_reclaim_units_block_without_a_reclaim_binary(self) -> None:
         self.linux()
         out = io.StringIO()
@@ -1290,6 +1325,9 @@ class MiniSetupTest(unittest.TestCase):
             ["--user", "daemon-reload"],
             ["--user", "restart", "cmux-worktree-reclaim.timer"],
             ["--user", "enable", "cmux-worktree-reclaim.timer"],
+            # a timer's service is enabled for its Alias= link: the old glaeda-* name still resolves
+            ["--user", "enable", "cmux-disk-pressure.service"],
+            ["--user", "enable", "cmux-worktree-reclaim.service"],
         ])
         commands.clear()
         fresh = [agent("cmux-disk-pressure.timer", "create", True, False),
@@ -1340,7 +1378,8 @@ class MiniSetupTest(unittest.TestCase):
             commands.clear()
             ms.apply_uninstall(ctx, actions)
         self.assertIn(["--user", "disable", "--now", "cmux-worktree-reclaim.timer"], commands)
-        self.assertIn(["--user", "stop", "cmux-worktree-reclaim.service"], commands)
+        # enabled for its glaeda-* Alias= link, so disabled (which removes the link) as well as stopped
+        self.assertIn(["--user", "disable", "--now", "cmux-worktree-reclaim.service"], commands)
         self.assertIn(["--user", "disable", "--now", "cmux-gh.service"], commands)
         self.assertEqual(commands[-1], ["--user", "daemon-reload"])
 
