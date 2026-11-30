@@ -418,7 +418,11 @@ def load_manifest(path: Path, text: str | None = None) -> dict[str, Any]:
         if name.startswith("-") or not name:
             raise Failure(f"{path}: host name {name!r} is not usable as an SSH destination")
         if host_key(name) in never or host_key(host.get("hostname") or "") in never:
-            raise Failure(f"{path}: host {name} is also in never_touch")
+            # HQ keeps personal Macs in its inventory for display. They may be described here,
+            # but never selected, probed or changed by the fleet operator.
+            if host.get("roles") != [] or host.get("overrides", {}).get("apply") is not False:
+                raise Failure(f"{path}: host {name} is also in never_touch; inventory-only hosts need "
+                              "roles: [] and overrides.apply: false")
         alias = host.get("alias")
         if alias is not None:
             if not isinstance(alias, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", alias):
@@ -803,6 +807,19 @@ def host_key(name: str) -> str:
     return name[: -len(".local")] if name.endswith(".local") else name
 
 
+def protected_host(manifest: dict[str, Any], name: str) -> bool:
+    """Never-touch covers the inventory key, SSH hostname and operator alias."""
+    never = {host_key(n) for n in manifest.get("never_touch", [])}
+    wanted = host_key(name)
+    if wanted in never:
+        return True
+    for key, host in manifest.get("hosts", {}).items():
+        identities = {host_key(n) for n in (key, host.get("hostname") or "", host.get("alias") or "")}
+        if wanted in identities and identities & never:
+            return True
+    return False
+
+
 def host_ssh_user(manifest: dict[str, Any], name: str) -> str:
     """SSH login for one host, allowing non-office nodes such as AWS EC2 Macs to declare theirs."""
     host = manifest["hosts"].get(name) or {}
@@ -838,7 +855,7 @@ def lan_fallback(manifest: dict[str, Any], names: list[str]) -> tuple[str | None
     name answers. A host with a jump route (the AWS Macs) keeps its route."""
     hosts = manifest.get("hosts") or {}
     want = [n for n in names if isinstance(hosts.get(n), dict) and hosts[n].get("lan_ip")
-            and not hosts[n].get("ssh_jump_host")]
+            and not protected_host(manifest, n) and not hosts[n].get("ssh_jump_host")]
 
     def down(name: str) -> bool:
         try:
@@ -985,7 +1002,7 @@ def ssh_result(manifest: dict[str, Any], name: str, proc: subprocess.CompletedPr
 
 
 def select_hosts(manifest: dict[str, Any], wanted: list[str] | None) -> list[str]:
-    names = list(manifest["hosts"])
+    names = [n for n in manifest["hosts"] if not protected_host(manifest, n)]
     if not wanted:
         return names
     never = {host_key(n) for n in manifest.get("never_touch", [])}
@@ -995,6 +1012,8 @@ def select_hosts(manifest: dict[str, Any], wanted: list[str] | None) -> list[str
         if host_key(name) in never:
             raise Failure(f"{name} is in never_touch; this tool does not connect to it")
         name = aliases.get(host_key(name), name)
+        if protected_host(manifest, name):
+            raise Failure(f"{name} is in never_touch; this tool does not connect to it")
         if name not in manifest["hosts"]:
             raise Failure(f"{name} is not in the manifest")
         resolved.add(name)
@@ -6087,6 +6106,9 @@ def cmd_admit(path: Path, manifest: dict[str, Any], names: list[str], observed: 
               hardware: str | None, write: bool) -> int:
     if not names:
         raise Failure("admit needs the new hosts' names")
+    for name in names:
+        if protected_host(manifest, name):
+            raise Failure(f"{name} is in never_touch; this tool does not connect to it")
     if observed is None:
         # Probe the new names as stub members, so they get the fleet's ssh user.
         scratch = {**manifest, "hosts": {**manifest["hosts"], **{n: {} for n in names if n not in manifest["hosts"]}}}
