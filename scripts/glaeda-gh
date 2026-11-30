@@ -18356,7 +18356,13 @@ LAND_UPDATE_LOCAL = "update_noop"
 # compare BASE...HEAD decides it (update_noop): behind by 0, the head already holds the base, so the update had nothing
 # to merge and the PR is judged again at once (a second update named there stops update_branch_noop, naming the
 # rule's explain); behind by more, GitHub's answer changed nothing and it stops update_branch_no_new_head at once,
-# naming the hand update. A send that timed out (124, unanswered) or a compare that fails keeps the bounded wait.
+# naming the hand update. A compare that fails keeps the bounded wait.
+# A send that timed out (124: "the broker sent no answer", unknown, not failed) is read the same way: the compare and
+# the branch tip are the update's result, whatever was or was not answered. manaflow-ai/cmux#69653 and #66007,
+# 2026-11-30: the update-branch step exited 124, updateSent was kept without an answer, and each row waited out
+# LAND_UPDATE_ONCE (about 60 min) for a head that never came before stopping update_branch_no_new_head. Such a send
+# whose compare cannot be read either (the same dark broker drops reads) is read again each LAND_HEAD_TIMEOUT up to
+# LAND_UPDATE_ONCE, never one wait for the whole hour.
 # A ci_never_ran refusal at a head this land itself made is a "not yet", not a refusal to act on. GitHub creates a
 # push's workflow runs asynchronously, and a fast pull_request_target run can be the only run at a head for minutes
 # after the push; land_judge's ci_never_ran compares the runs it reads at the head against what PRs into the base run
@@ -29290,7 +29296,7 @@ class LandQueue:
         behind = doc.get("b") if isinstance(doc, dict) else None
         if not isinstance(behind, int) or isinstance(behind, bool):
             return False
-        said = land_trim(sent.get("answered"), 160)
+        said = land_trim(sent.get("answered"), 160) or "no answer: the send timed out, its result unknown"
         # The compare above is of the head this queue last read, not of the branch. hq#26227, lw#11062 (13:16Z) and
         # hq#26324 (15:06Z), 2026-11-25: GitHub made the update's merge commit within seconds each time, while the
         # cache and land_judge read the old head past LAND_HEAD_TIMEOUT, so this stopped saying "the update changed
@@ -29385,7 +29391,10 @@ class LandQueue:
                           f"then glaeda-gh land {name}")
                 return True
             reason = (f"GitHub answered the update-branch sent at {head[:12]} {waited:.0f} s ago ({said}), and the head "
-                      f"is still {head[:12]}, {behind} commit(s) behind {base}: the update changed nothing")
+                      f"is still {head[:12]}, {behind} commit(s) behind {base}: the update changed nothing"
+                      if sent.get("answered") else
+                      f"the update-branch sent at {head[:12]} {waited:.0f} s ago got no answer ({said}), and GitHub's "
+                      f"compare reads the head still {head[:12]}, {behind} commit(s) behind {base}: it made no new head")
             nxt = f"gh pr update-branch {number} -R {repo} --match-head-commit {head}, then glaeda-gh land {name}"
             if not self.update_local_due(e, head):
                 self.stop(e, "update_branch_no_new_head", reason, nxt)
@@ -29649,7 +29658,8 @@ class LandQueue:
             # Once per head (LAND_UPDATE_ONCE's comment): never a second update at this head. Wait for the new head
             # it makes; with none by the bound, stop and say so.
             waited = self.now - float(sent.get("at") or 0)
-            if sent.get("answered") and self.update_noop(e, head, sent, waited):
+            # Answered or not (a 124 is unknown, not failed: LAND_UPDATE_ONCE's comments), its result is read
+            if (sent.get("answered") or not sent.get("union")) and self.update_noop(e, head, sent, waited):
                 return
             if sent.get("union") and waited >= LAND_HEAD_TIMEOUT:
                 self.union_push_again(e, head, sent, waited)
@@ -29662,10 +29672,16 @@ class LandQueue:
                         self.stop(e, "update_branch_no_new_head", reason, f"glaeda-gh status pr {repo}#{number}")
                         return
                 else:
+                    unknown = not sent.get("answered") and not sent.get("union")
                     self.history(e, "update_once", head=head[:12],
-                                 why="already sent at this head: waiting for the new one")
+                                 why="sent at this head with no answer and its result unread: read again"
+                                 if unknown else "already sent at this head: waiting for the new one")
                     self.nudge(e["key"])
-                    self.wait(e, {"kind": "head_change", "before": head, "since": self.now}, LAND_UPDATE_ONCE - waited)
+                    # An unanswered send whose result could not be read is read again soon, not waited out for the
+                    # hour (LAND_UPDATE_ONCE's comments)
+                    self.wait(e, {"kind": "head_change", "before": head, "since": self.now},
+                              min(LAND_HEAD_TIMEOUT, LAND_UPDATE_ONCE - waited) if unknown
+                              else LAND_UPDATE_ONCE - waited)
                     return
             self.base_merge_first(e, head, LAND_UPDATE_LOCAL, reason, f"glaeda-gh status pr {repo}#{number}")
             return

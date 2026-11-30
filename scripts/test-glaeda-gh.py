@@ -35152,6 +35152,48 @@ class LandTest(Base):
         self.assertIn("3 commit(s) behind main", e["stop"]["reason"])
         self.assertIn(f"gh pr update-branch 1 -R o/r --match-head-commit {LA}", e["stop"]["next"])
 
+    def test_an_unanswered_update_with_no_new_head_is_read_and_stops_at_once(self):
+        # manaflow-ai/cmux#69653, 2026-11-30: the update-branch step exited 124 ("the broker sent no answer"), the
+        # head never moved, and the row waited 3,669 s before stopping update_branch_no_new_head. A send with no
+        # answer is read like an answered one: after the head wait, one compare decides it, not the hour.
+        self.noop_update_pr(json.dumps({"s": "diverged", "b": 3}))
+        self.w.gh_rc["update"] = 124
+        start = self.t
+        e = self.run_hour(lambda: refusal("tip_merge", LA, {"kind": "update_branch", "expected_head_sha": LA}),
+                          seconds=gg.LAND_UPDATE_ONCE, step=30.0)
+        updates = [c for c in self.w.gh_calls("api") if "update-branch" in " ".join(c)]
+        self.assertEqual((len(updates), e["state"], e["stop"]["code"]), (1, "stopped", "update_branch_no_new_head"))
+        self.assertLess(self.t - start, gg.LAND_HEAD_TIMEOUT + 120)  # not the hour
+        self.assertIn("got no answer", e["stop"]["reason"])
+        self.assertIn("3 commit(s) behind main", e["stop"]["reason"])
+
+    def test_an_unanswered_update_at_a_head_that_holds_its_base_is_judged_again_at_once(self):
+        # The same 124, where GitHub's compare reads the head already holding its base: nothing to update, so the
+        # same head is judged again within minutes, never a wait for a head change.
+        self.noop_update_pr(json.dumps({"s": "ahead", "b": 0}))
+        self.w.gh_rc["update"] = 124
+        e = self.run_hour(lambda: refusal("tip_merge", LA, {"kind": "update_branch", "expected_head_sha": LA}),
+                          seconds=gg.LAND_HEAD_TIMEOUT + 120, step=30.0)
+        self.assertIn("update_noop", [h["event"] for h in e["history"]], e.get("stop"))
+        updates = [c for c in self.w.gh_calls("api") if "update-branch" in " ".join(c)]
+        self.assertEqual(len(updates), 1)
+
+    def test_an_unanswered_update_whose_result_cannot_be_read_is_read_again_not_waited_out(self):
+        # A 124 whose compare fails too (the same dark broker drops reads) is read again each LAND_HEAD_TIMEOUT,
+        # and still stops at LAND_UPDATE_ONCE (the stop is kept).
+        self.noop_update_pr(None)
+        self.w.gh_rc["update"] = 124
+        e = self.run_hour(lambda: refusal("tip_merge", LA, {"kind": "update_branch", "expected_head_sha": LA}),
+                          seconds=gg.LAND_UPDATE_ONCE / 2, step=30.0)
+        compares = [c for c in self.w.gh_calls("api") if "compare/main..." in " ".join(c)]
+        self.assertGreaterEqual(len(compares), 3, compares)
+        self.assertNotEqual(e["state"], "stopped", e.get("stop"))
+        e = self.run_hour(lambda: refusal("tip_merge", LA, {"kind": "update_branch", "expected_head_sha": LA}),
+                          seconds=gg.LAND_UPDATE_ONCE, step=30.0)
+        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "update_branch_no_new_head"))
+        updates = [c for c in self.w.gh_calls("api") if "update-branch" in " ".join(c)]
+        self.assertEqual(len(updates), 1)
+
     def queued_update_origin(self, main_path: str, attrs: str = "goals/*.md merge=union\n") -> tuple[str, str]:
         """A real origin (union_origin, MAIN_PATH as there), the PR pinned at its head with base main, and the
         update-branch answered the way the gh-quota shim answers a write it holds on the login's pace: exit 0 and
