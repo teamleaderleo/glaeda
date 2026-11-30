@@ -39416,6 +39416,47 @@ class LandTest(Base):
             self.tick(120)
         self.assertEqual(len(self.quiet_notices()), 1, self.q.entries[self.KEY]["history"][-4:])
 
+    def test_a_forward_held_on_checks_running_is_landed_again_once_its_checks_finish(self):
+        # LAND_FORWARD_CHECKS_DONE: manaflow-ai/cmux#66126, 2026-11-30: the far host held it checks_running; its checks
+        # all finished, and the row sat held until its owner merged it by hand. Now the finish lands it again, pinned.
+        e = self.handed_off()
+        rid = e["requestId"]
+        done: dict = {}
+        self.q.feed_done = lambda key, sha: done.get(sha)
+        self.q.checks_done = lambda key, sha: True if sha in done else None
+        held = {"state": "waiting", "updated": self.t, "stop": None,
+                "judged": {"code": "checks_running", "step": "wait_pr", "ok": False, "head": LA[:12], "at": self.t}}
+        for _ in range(5):  # held, checks still running: nothing taken back
+            self.w.outcomes = {"o/r#1": {**held, "updated": self.t}}
+            self.pr(LA)
+            e = self.tick(120)
+        self.assertEqual(e["state"], "forwarded")
+        self.assertEqual(e["forwardHeld"]["code"], "checks_running")
+        self.assertNotIn("forwardRelanded", e)
+        done[LA] = self.t  # the last check at the pin completes
+        for _ in range(3):
+            self.w.outcomes = {"o/r#1": {**held, "updated": self.t}}
+            self.pr(LA)
+            e = self.tick(120)
+        self.assertEqual([h["event"] for h in e["history"] if h["event"] == "forward_checks_done"],
+                         ["forward_checks_done"], e["history"][-6:])
+        self.assertEqual(e["forwardRelanded"]["head"], LA)
+        self.assertNotEqual(e["requestId"], rid, "a new request id: the far queue applies it and judges it now")
+        self.assertEqual(e.get("pinSha"), LA)
+
+    def test_a_forward_held_on_checks_running_with_no_finish_event_is_not_landed_again(self):
+        e = self.handed_off()
+        self.q.feed_done = lambda key, sha: None
+        self.q.checks_done = lambda key, sha: True
+        held = {"state": "waiting", "stop": None,
+                "judged": {"code": "checks_running", "step": "wait_pr", "ok": False, "head": LA[:12], "at": self.t}}
+        for _ in range(8):
+            self.w.outcomes = {"o/r#1": {**held, "updated": self.t}}
+            self.pr(LA)
+            e = self.tick(120)
+        self.assertNotIn("forwardRelanded", e)
+        self.assertEqual(e["state"], "forwarded")
+
     def test_a_no_verdict_fyi_after_a_lapsed_hold_names_the_far_hosts_last_answer(self):
         # LAND_FORWARD_LAST_HOLD: manaflow-ai/cmux#66085, 2026-11-29: the far host held it red_not_excused (step retry,
         # merge train boarded) at 2225 s, then stopped answering; the fyi at 3605 s said only "no verdict has come back"
