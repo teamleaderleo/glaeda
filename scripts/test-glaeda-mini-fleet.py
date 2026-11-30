@@ -4207,6 +4207,26 @@ class RepairTests(unittest.TestCase):
         self.assertEqual((code, calls), (0, []))
         self.assertIn("would: renew and adopt the class receipt", out)
 
+    def test_node_mode_refuses_a_host_whose_class_records_a_receipt(self) -> None:
+        # 2026-11-30: a node-mode renewal left two minis eligible with no class link; the runner gate then refused
+        # every job on them. Only the node the class receipt came from may accept on its own.
+        manifest = pinned_manifest(self.tmp.name)
+        loaded = mf.load_manifest(manifest)
+        with mock.patch.object(mf, "PINNED_CANDIDATE", loaded["candidate"]):
+            for extra in ((), ("--yes",)):
+                code, out, calls = run_command({"build-mini-1": on_candidate()}, "--acceptance", "node", *extra,
+                                               command="repair", manifest=manifest)
+                self.assertEqual(calls_to(calls, ENROLL), [], out)
+                self.assertIn("refused: --acceptance node would enroll it without class m4pro-48's receipt", out)
+                self.assertIn("repair build-mini-1 --acceptance class --yes", out)
+            data = json.loads(manifest.read_text())
+            data["hardware"]["m4pro-48"]["acceptance"]["node"] = loaded["hosts"]["build-mini-1"]["node_id"]
+            manifest.write_text(json.dumps(data))
+            code, out, calls = run_command({"build-mini-1": on_candidate()}, "--acceptance", "node",
+                                           command="repair", manifest=manifest)
+            self.assertNotIn("refused: --acceptance node", out)
+            self.assertIn("would: renew and accept-local", out)
+
     def test_class_mode_relinks_a_current_node_before_adopting(self) -> None:
         manifest = pinned_manifest(self.tmp.name)
         code, out, calls = run_command(
