@@ -26207,11 +26207,37 @@ class GitShimTest(unittest.TestCase):
         result = self.shim("fetch", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.git(self.ws, "rev-parse", "refs/remotes/origin/main"), self.pr_sha)  # github's tip
-        self.assertEqual(self.log(), ["github"])
+        self.assertEqual(self.log(), ["seed", "github"])  # still github's answer, seeded from the mirror first
         self.git(self.ws, "remote", "add", "other", "https://github.com/manaflow-ai/cmux-platform")
         self.shim("fetch", "other", self.main_sha)
-        self.assertEqual(self.log(), ["github"])  # not cmux: passed through, not counted
+        self.assertEqual(self.log(), ["seed", "github"])  # not cmux: passed through, not counted
         self.assertEqual(self.shim("--version").returncode, 0)
+
+    def test_a_full_history_fetch_takes_the_mirrors_objects_first_and_github_only_the_rest(self) -> None:
+        """2026-11-30: two fetch-depth: 0 checkouts pulled the whole repository over the shared uplink while the
+        mini's mirror held the same history. github.com still answers the pattern, told the mirror's commits are here."""
+        self.install()
+        trace = self.dir / "packet-trace"
+        result = self.shim("-c", "protocol.version=2", "fetch", "--no-tags", "--prune", "--no-recurse-submodules",
+                           "origin", "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*",
+                           env={"GIT_TRACE_PACKET": os.fspath(trace)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("seeded this full-history fetch from the mirror", result.stderr)
+        self.assertEqual(self.git(self.ws, "rev-parse", "refs/remotes/origin/main"), self.pr_sha)  # github's tip
+        self.assertEqual(self.log(), ["seed", "github"])
+        self.assertIn(f"have {self.main_sha}", trace.read_text())  # github.com sends only the commit after it
+        self.assertEqual(self.git(self.ws, "for-each-ref", "refs/glaeda-mirror/"), "")  # the seed's refs are gone
+        self.assertEqual(hook.git_fetch_summary(self.job_env), "github.com git fetches: 1 (the mirror served 0)")
+
+    def test_no_seed_for_a_shallow_fetch_an_unverified_mirror_or_the_switch(self) -> None:
+        self.install()
+        pattern = ("fetch", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        self.assertEqual(self.shim(*pattern, env={"GLAEDA_GIT_SHIM_SEED": "0"}).returncode, 0)
+        self.assertEqual(self.shim("fetch", "--no-tags", "--depth=1", "origin",
+                                   "+refs/heads/*:refs/remotes/origin/*").returncode, 0)
+        (self.mirror / "glaeda-verified").unlink()
+        self.assertEqual(self.shim(*pattern).returncode, 0)
+        self.assertEqual(self.log(), ["github", "github", "github"])
 
     def test_a_refusal_backs_off_and_the_mirror_serves_once_it_has_the_commit(self) -> None:
         self.install()
