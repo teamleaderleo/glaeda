@@ -80,16 +80,34 @@ host_drain() {  # hold new jobs off the fleet host lock until stdin closes (glae
   # A host.lock.waiters entry <pid>-onboard, live while perl's pid is: the build worker then leases no new job or
   # step here, and what runs finishes, so the lock frees between jobs. It takes no lock itself. The caller closes
   # stdin (or its ssh drops) to remove the entry; no waiters dir means nothing to drain.
+  # Bounded: an operator whose ssh vanished without the remote seeing EOF (Mac asleep, network gone) left the entry
+  # live and the host's worker paused on host_lock_waiter for hours with no lock holder (2026-11-30). The caller
+  # writes a byte every DRAIN_KEEPALIVE_S; once one has come, silence past DRAIN_SILENCE_S ends the drain, and no
+  # drain outlives DRAIN_MAX_S (for callers that send no keepalive).
   [ -d "$GLAEDA_FLEET_DIR/host.lock.waiters" ] || { say "no host.lock.waiters here, nothing to drain"; return 0; }
   perl -e '
-    my $waiter = "$ARGV[0]/host.lock.waiters/$$-onboard";
+    my ($dir, $silence, $max) = @ARGV;
+    my $waiter = "$dir/host.lock.waiters/$$-onboard";
     open(my $w, ">", $waiter) or do { print STDERR "glaeda-mini-fleet: cannot write $waiter ($!)\n"; exit 3 };
     close($w);
     $SIG{$_} = sub { unlink $waiter; exit 0 } for qw(TERM INT HUP);
     $| = 1; print "draining\n";
-    my $buf; 1 while sysread(STDIN, $buf, 4096);
+    my ($start, $heard, $buf) = (time, 0, "");
+    while (1) {
+      my $left = $start + $max - time;
+      if ($left <= 0) { print STDERR "glaeda-mini-fleet: drain ended at its ${max}s bound\n"; last }
+      my $wait = $heard ? $heard + $silence - time : $left;
+      if ($wait <= 0) { print STDERR "glaeda-mini-fleet: drain ended, no keepalive for ${silence}s\n"; last }
+      $wait = $left if $left < $wait;
+      my $rin = ""; vec($rin, fileno(STDIN), 1) = 1;
+      my $n = select(my $rout = $rin, undef, undef, $wait);
+      next if $n <= 0;
+      my $got = sysread(STDIN, $buf, 4096);
+      last unless $got;
+      $heard = time;
+    }
     unlink $waiter;
-  ' "$GLAEDA_FLEET_DIR"
+  ' "$GLAEDA_FLEET_DIR" "${DRAIN_SILENCE_S:-120}" "${DRAIN_MAX_S:-18000}"
 }
 
 # One changing step at a time per host: an SSH timeout on the operator side does not stop the remote

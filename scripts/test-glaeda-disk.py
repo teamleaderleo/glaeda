@@ -9618,6 +9618,16 @@ class SimDeviceTest(unittest.TestCase):
         self.assertEqual(v["pushopen-kit"], ("kept", ["simctl lists it unavailable"]))
 
     @twelve_hour_ages
+    def test_the_warm_pool_is_never_erased(self) -> None:
+        """hq#42384: a shutdown, idle, large cmux-ci-warm device is the worker's warm pool, not stale data."""
+        replay = json.loads(json.dumps(SIM_REPLAY))
+        dev = replay["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-5"][0]
+        dev["name"] = "cmux-ci-warm"
+        items = gd.sim_device_items(replay, "", frozenset(), SIM_NOW, "")
+        warm = next(i for i in items if i.path == dev["udid"])
+        self.assertEqual((warm.verdict, warm.reasons[1:]), ("kept", ["cmux CI's warm simulator pool owns it"]))
+
+    @twelve_hour_ages
     def test_no_last_boot_time_falls_back_to_the_device_plist(self) -> None:
         """cmux21 2026-11-27 (Xcode 26.6, macOS 27): simctl listed no lastBootedAt for any of 32 devices, so 16 GB of
         shutdown devices were never erased. The device.plist's mtime (rewritten on every boot, shutdown and erase)
