@@ -72,6 +72,7 @@ SHIPPED_UPSTREAM_DOWN_GRACE = gg.UPSTREAM_DOWN_GRACE
 os.environ["GLAEDA_FAST_PATCH_WATCH"] = "0"  # a daemon a test starts never fast-patches this host
 os.environ.pop("CLAUDECODE", None)  # the suite run from a Claude Code shell is the CI run: CacheWarmCapTest sets it
 os.environ["GLAEDA_LAND_AGENT_WAIT_CAP"] = "0"  # likewise for an agent shell's session variables: LandAgentWaitCapTest
+os.environ["GLAEDA_LAND_MERGE_NOW"] = "0"  # `land` reads GitHub itself only in LandMergeNowTest, never this host's
 gg.UPSTREAM_CONFIG = Path(tempfile.gettempdir()) / f"glaeda-gh-test-no-upstream-{os.getpid()}.json"
 # Nor may a host's own gh-daemon.json change the pacing the tests expect.
 gg.DAEMON_CONFIG = Path(tempfile.gettempdir()) / f"glaeda-gh-test-no-daemon-config-{os.getpid()}.json"
@@ -55006,6 +55007,162 @@ class NoTopLevelNameDefinedTwiceTest(unittest.TestCase):
         seen = collections.Counter(node.name for node in tree.body
                                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
         self.assertEqual(sorted(name for name, n in seen.items() if n > 1), [])
+
+
+class LandMergeNowTest(unittest.TestCase):
+    """Leo, 2026-11-30: "IF YOU CAN MERGE WHY NOT JUST FUCKING MERGE". A `land --sha` whose PR is open, MERGEABLE, at
+    that head and green merges in the calling process, in the same call, and prints its merge commit; one whose checks
+    still run (or that GitHub or land_judge refuses) is queued as before."""
+    HEAD = "c" * 40
+    MERGE = "d" * 40
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        shim = Path(self.tmp.name) / "gh"
+        shim.write_text("#!/bin/sh\nexit 0\n")
+        shim.chmod(0o755)
+        self.shim = os.fspath(shim)
+        self.calls: list[list[str]] = []
+        self.envs: list[dict] = []
+
+    def gh(self, view: dict, required: list | None, every: list | None = None, merge_rc: int = 0,
+           merge_err: str = "", merged: bool = True):
+        def run(argv, timeout=None, input_text=None, env=None):
+            self.calls.append(list(argv))
+            args = argv[1:]
+            if args[:2] == ["pr", "view"] and "state,mergeCommit" in args:
+                doc = {"state": "MERGED" if merged else "OPEN",
+                       "mergeCommit": {"oid": self.MERGE} if merged else None}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(doc), "")
+            if args[:2] == ["pr", "view"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps(view), "")
+            if args[:2] == ["pr", "checks"]:
+                rows = required if "--required" in args else every
+                if rows is None:
+                    return subprocess.CompletedProcess(argv, 1, "", "no required checks reported on the 'x' branch")
+                return subprocess.CompletedProcess(argv, 8 if any(r["bucket"] == "pending" for r in rows) else 0,
+                                                   json.dumps(rows), "")
+            if args[:2] == ["pr", "merge"]:
+                self.envs.append(dict(env or {}))
+                return subprocess.CompletedProcess(argv, merge_rc, "", merge_err)
+            raise AssertionError(f"unexpected call {argv}")
+        return run
+
+    def view(self, **kw) -> dict:
+        return {"state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                "headRefOid": self.HEAD, **kw}
+
+    def now(self, run) -> dict:
+        with mock.patch.dict(os.environ, {"GLAEDA_LAND_MERGE_NOW": "1"}), \
+                mock.patch.object(gg, "land_config", return_value={"gh": self.shim}), \
+                mock.patch.object(gg, "run_bounded", side_effect=run):
+            return gg.land_merge_now("o/r", "7", self.HEAD)
+
+    def test_a_green_mergeable_pr_at_its_pin_merges_now_pinned_through_the_shim(self):
+        got = self.now(self.gh(self.view(), [{"name": "ci", "bucket": "pass"}]))
+        self.assertEqual(got, {"merged": self.MERGE})
+        merge = [c for c in self.calls if c[1:3] == ["pr", "merge"]]
+        self.assertEqual(merge, [[self.shim, "pr", "merge", "7", "-R", "o/r", "--squash", "--match-head-commit",
+                                  self.HEAD]])
+
+    def test_optional_checks_still_running_do_not_hold_a_pr_whose_required_checks_passed(self):
+        got = self.now(self.gh(self.view(mergeStateStatus="UNSTABLE"), [{"name": "ci", "bucket": "pass"}]))
+        self.assertEqual(got, {"merged": self.MERGE})
+
+    def test_required_checks_running_or_red_queue_it_with_no_merge(self):
+        for bucket in ("pending", "fail", "cancel"):
+            self.calls.clear()
+            got = self.now(self.gh(self.view(mergeStateStatus="BLOCKED"), [{"name": "ci", "bucket": bucket}]))
+            self.assertNotIn("merged", got, bucket)
+            self.calls.clear()
+            got = self.now(self.gh(self.view(), [{"name": "ci", "bucket": bucket}]))
+            self.assertIn("required checks not green yet: ci", got["why"], bucket)
+            self.assertFalse([c for c in self.calls if c[1:3] == ["pr", "merge"]], bucket)
+
+    def test_a_base_that_requires_none_needs_every_check_finished_green_and_at_least_one(self):
+        self.assertIn("no check has reported", self.now(self.gh(self.view(), None, []))["why"])
+        self.assertIn("checks not green yet", self.now(self.gh(
+            self.view(mergeStateStatus="UNSTABLE"), None, [{"name": "a", "bucket": "pass"},
+                                                           {"name": "b", "bucket": "pending"}]))["why"])
+        self.assertEqual(self.now(self.gh(self.view(), None, [{"name": "a", "bucket": "pass"},
+                                                              {"name": "b", "bucket": "skipping"}])),
+                         {"merged": self.MERGE})
+
+    def test_a_moved_head_a_draft_a_conflict_or_a_closed_pr_is_never_merged_here(self):
+        for kw, said in (({"headRefOid": "e" * 40}, "not the pin"), ({"isDraft": True}, "draft"),
+                         ({"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}, "CONFLICTING"),
+                         ({"mergeStateStatus": "BEHIND"}, "BEHIND"), ({"state": "CLOSED"}, "closed")):
+            self.calls.clear()
+            got = self.now(self.gh(self.view(**kw), [{"name": "ci", "bucket": "pass"}]))
+            self.assertIn(said, got["why"], kw)
+            self.assertFalse([c for c in self.calls if c[1:3] == ["pr", "merge"]], kw)
+
+    def test_a_refused_merge_is_queued_with_its_first_line(self):
+        got = self.now(self.gh(self.view(), [{"name": "ci", "bucket": "pass"}], merge_rc=3,
+                               merge_err="land-judge: refused o/r 7: red_not_excused\nmore", merged=False))
+        self.assertEqual(got["refused"], "land-judge: refused o/r 7: red_not_excused")
+
+    def test_a_base_modified_race_is_merged_again_once(self):
+        tries = []
+
+        def run(argv, timeout=None, input_text=None, env=None):
+            if argv[1:3] == ["pr", "merge"]:
+                tries.append(argv)
+                if len(tries) == 1:
+                    return subprocess.CompletedProcess(argv, 1, "", "GraphQL: Base branch was modified. Review and try")
+            return base(argv, timeout, input_text, env)
+        base = self.gh(self.view(), [{"name": "ci", "bucket": "pass"}])
+        self.assertEqual(self.now(run), {"merged": self.MERGE})
+        self.assertEqual(len(tries), 2)
+
+    def test_off_or_no_shim_reads_nothing(self):
+        with mock.patch.dict(os.environ, {"GLAEDA_LAND_MERGE_NOW": "0"}), \
+                mock.patch.object(gg, "run_bounded", side_effect=AssertionError("no read")):
+            self.assertIn("GLAEDA_LAND_MERGE_NOW=0", gg.land_merge_now("o/r", "7", self.HEAD)["why"])
+        with mock.patch.dict(os.environ, {"GLAEDA_LAND_MERGE_NOW": "1"}), \
+                mock.patch.object(gg, "land_config", return_value={"gh": self.shim + ".missing"}), \
+                mock.patch.object(gg, "run_bounded", side_effect=AssertionError("no read")):
+            self.assertIn("no gh-quota shim", gg.land_merge_now("o/r", "7", self.HEAD)["why"])
+
+    def test_override_rides_the_merge(self):
+        with mock.patch.dict(os.environ, {"GLAEDA_LAND_MERGE_NOW": "1"}), \
+                mock.patch.object(gg, "land_config", return_value={"gh": self.shim}), \
+                mock.patch.object(gg, "run_bounded", side_effect=self.gh(self.view(), [{"name": "ci", "bucket": "pass"}])):
+            gg.land_merge_now("o/r", "7", self.HEAD, {"reason": "Leo: x", "receipt": "r"})
+        self.assertEqual((self.envs[-1].get("LAND_JUDGE_OVERRIDE"), self.envs[-1].get("LAND_JUDGE_OVERRIDE_RECEIPT")),
+                         ("Leo: x", "r"))
+
+    def test_cmd_land_prints_the_merge_commit_and_queues_nothing(self):
+        out = io.StringIO()
+        with mock.patch.object(gg, "land_merge_now", return_value={"merged": self.MERGE}) as now, \
+                mock.patch.object(gg, "check_land_pin", return_value=None), \
+                mock.patch.object(gg, "land_cached_head", return_value=""), \
+                mock.patch.object(gg, "land_pin_local_head", return_value=""), \
+                mock.patch.object(gg, "land_ready_at_request", return_value=("", None)), \
+                mock.patch.object(gg, "land_executor", side_effect=AssertionError("not forwarded")), \
+                mock.patch.object(gg, "land_request", side_effect=AssertionError("not queued")), \
+                contextlib.redirect_stdout(out):
+            rc = gg.cmd_land("o/r#7", [], "host/lane", 0, True, self.HEAD)
+        doc = json.loads(out.getvalue())
+        self.assertEqual((rc, doc["state"], doc["mergeSha"], doc["via"]), (gg.EXIT_OK, "merged", self.MERGE,
+                                                                            "merge-now"))
+        self.assertEqual(now.call_args.args[:3], ("o/r", "7", self.HEAD))
+
+    def test_cmd_land_queues_what_cannot_merge_now(self):
+        said: list[str] = []
+        with mock.patch.object(gg, "land_merge_now", return_value={"why": "x", "refused": "land-judge: refused"}), \
+                mock.patch.object(gg, "check_land_pin", return_value=None), \
+                mock.patch.object(gg, "land_cached_head", return_value=""), \
+                mock.patch.object(gg, "land_pin_local_head", return_value=""), \
+                mock.patch.object(gg, "land_ready_at_request", return_value=("", None)), \
+                mock.patch.object(gg, "say_waiting", side_effect=said.append), \
+                mock.patch.object(gg, "land_executor", return_value=["fake"]), \
+                mock.patch.object(gg, "cmd_land_forwarded", return_value=gg.EXIT_OK) as fwd:
+            rc = gg.cmd_land("o/r#7", [], "host/lane", 0, False, self.HEAD)
+        self.assertEqual(rc, gg.EXIT_OK)
+        fwd.assert_called_once()
+        self.assertTrue(any("not merged now (land-judge: refused)" in s for s in said), said)
 
 
 if __name__ == "__main__":

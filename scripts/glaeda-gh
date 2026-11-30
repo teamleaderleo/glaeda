@@ -306,8 +306,11 @@ GraphQL answering 5xx (or not at all) sends its reads to REST: at once for an en
 split further, and for every entry while GraphQL is out (GQL_DOWN_AFTER, "graphqlDown"). The daemon re-executes itself
 when this file changes, so an update takes effect without a restart.
 
-- `land` is the land queue. A lane says `glaeda-gh land OWNER/REPO#N` once (idempotent per PR: again updates
-  --after and --notify) and the daemon lands it: it asks `land-judge explain R N --sha HEAD --json` at the head the
+- `land` merges now when it can: with --sha, a PR that is open, MERGEABLE, at that head, with its required checks
+  finished and green (a base that requires none: every check), merges in the calling process, in that same call,
+  through the gh-quota shim, and `land` prints its merge commit (LAND_MERGE_NOW_ENV; GLAEDA_LAND_MERGE_NOW=0: off).
+  Only a PR that cannot merge yet goes to the land queue. A lane says `glaeda-gh land OWNER/REPO#N` once (idempotent
+  per PR: again updates --after and --notify) and the daemon lands it: it asks `land-judge explain R N --sha HEAD --json` at the head the
   cache shows, and takes the step the answer's "action" names, from an allowlist, as argv lists, every `gh` through
   the gh-quota shim (~/.local/lib/gh-quota/bin/gh; without it nothing is merged): a pinned squash merge, a pinned
   update-branch, `gh run rerun ID --failed`, a base change, `router-review R N --post` once per head, or a wait on
@@ -32694,6 +32697,128 @@ def land_carry(repo: str, number: int, sha: str) -> tuple[str, str]:
     return f"{upstream}#{twin}", head
 
 
+# Merge now (Leo, 2026-11-30 ~18:25Z: "WHY DO WE HAVE THIS LAND QUEUE" / "IF YOU CAN MERGE WHY NOT JUST FUCKING MERGE").
+# A `land --sha SHA` whose PR can merge now merges in the calling process, in the same call, and says its merge commit:
+# open, not a draft, GitHub's mergeable MERGEABLE, its head SHA, and its required checks finished and green (a base that
+# requires none: every check finished and none red, at least one reported). The merge is the pinned squash the queue
+# sends, through the same gh-quota shim, so land_judge judges it exactly as it judges the queue's. Anything else (checks
+# still running, a conflict, a head behind, a land_judge refusal, an unread PR) is queued as before, and the queue
+# merges it once its last check is green. The land queue on cmux-cp-1, 7 days to 2026-11-30 18:30Z: 4,309 of 19,945
+# requests were green and judged "ok" at their first judgment, and still waited p50 206 s, p95 3,834 s for the queue's
+# merge (queued -> merged), 651 of them behind the next-autoland train's 40-min join.
+# GLAEDA_LAND_MERGE_NOW=0 queues every land as before.
+LAND_MERGE_NOW_ENV = "GLAEDA_LAND_MERGE_NOW"
+LAND_MERGE_NOW_READ_S = 60.0  # one `pr view` and one `pr checks` read
+LAND_MERGE_NOW_MERGE_S = 900.0  # the shim's land_judge judges the merge before it sends it
+LAND_MERGE_NOW_STATES = frozenset({"CLEAN", "UNSTABLE", "HAS_HOOKS"})  # GitHub merges these (BLOCKED, BEHIND, DIRTY: not)
+LAND_MERGE_NOW_PASS = frozenset({"pass", "skipping"})  # `gh pr checks --json bucket`
+LAND_MERGE_NOW_RETRY = re.compile(r"Base branch was modified", re.I)  # GitHub's race with another merge: once more
+
+
+def land_merge_now_on() -> bool:
+    return str(os.environ.get(LAND_MERGE_NOW_ENV, "1")).strip().lower() not in ("0", "off", "false", "no")
+
+
+def land_merge_now_gh() -> str | None:
+    """The gh-quota shim the merge goes through (land.json "gh", else LAND_GH), or None: no merge past land_judge."""
+    said = land_config().get("gh")
+    p = Path(os.path.expanduser(str(said))) if isinstance(said, str) and said else LAND_GH
+    return os.fspath(p) if p.is_file() and os.access(p, os.X_OK) else None
+
+
+def land_merge_now_green(checks: list, required: list | None) -> tuple[bool, str]:
+    """(green, why not) from `gh pr checks --json name,bucket` of every check (CHECKS) and of the required ones
+    (REQUIRED; None: the base requires none). Green: every required check passed; with none required, at least one
+    check reported and every one finished and none red."""
+    def named(rows: list) -> list[str]:
+        return [f"{r.get('name') or '?'} ({r.get('bucket') or '?'})" for r in rows]
+    if required:
+        bad = [r for r in required if str(r.get("bucket") or "") not in LAND_MERGE_NOW_PASS]
+        return (not bad, "" if not bad else f"required checks not green yet: {', '.join(named(bad)[:5])}")
+    if not checks:
+        return False, "no check has reported on this head yet"
+    bad = [r for r in checks if str(r.get("bucket") or "") not in LAND_MERGE_NOW_PASS]
+    return (not bad, "" if not bad else f"checks not green yet (this base requires none): {', '.join(named(bad)[:5])}")
+
+
+def land_merge_now_checks(gh: str, repo: str, number: str, required: bool) -> list | None:
+    """`gh pr checks N --json name,bucket` (--required: only those the base requires), or None when unread. Its exit
+    code says pending (8) or red (1) too: the rows decide, not the code. A base that requires none answers no rows."""
+    argv = [gh, "pr", "checks", number, "-R", repo, "--json", "name,bucket"] + (["--required"] if required else [])
+    try:
+        got = run_bounded(argv, LAND_MERGE_NOW_READ_S)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    try:
+        rows = json.loads(got.stdout or "")
+    except ValueError:
+        said = f"{got.stderr or ''}"
+        return [] if required and re.search(r"no required checks", said, re.I) else None
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else None
+
+
+def land_merge_now(repo: str, number: str, sha: str, override: dict | None = None) -> dict:
+    """Merge REPO#NUMBER pinned to SHA now when it can merge now (the comment above LAND_MERGE_NOW_ENV), in this
+    process. {"merged": MERGE_SHA} on a merge read back; else {"why": WHY NOT} (it is queued then) and, for a merge
+    land_judge or GitHub refused, "refused": its first line. Never raises."""
+    if not land_merge_now_on():
+        return {"why": f"{LAND_MERGE_NOW_ENV}=0"}
+    if not SHA40.fullmatch(sha or ""):
+        return {"why": "no full --sha to pin the merge to"}
+    gh = land_merge_now_gh()
+    if gh is None:
+        return {"why": f"no gh-quota shim at {LAND_GH}: a merge is never sent past land_judge"}
+    fields = "state,isDraft,mergeable,mergeStateStatus,headRefOid"
+    try:
+        got = run_bounded([gh, "pr", "view", number, "-R", repo, "--json", fields], LAND_MERGE_NOW_READ_S)
+        doc = json.loads(got.stdout or "") if got.returncode == 0 else None
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        doc = None
+    if not isinstance(doc, dict):
+        return {"why": "the PR could not be read now"}
+    head = str(doc.get("headRefOid") or "").lower()
+    if str(doc.get("state") or "") != "OPEN":
+        return {"why": f"it is {str(doc.get('state') or 'unread').lower()}"}
+    if doc.get("isDraft"):
+        return {"why": "it is a draft"}
+    if head != sha.lower():
+        return {"why": f"its head is {head[:12] or 'unread'}, not the pin {sha[:12]}"}
+    if doc.get("mergeable") != "MERGEABLE" or doc.get("mergeStateStatus") not in LAND_MERGE_NOW_STATES:
+        return {"why": f"GitHub says mergeable {doc.get('mergeable')}, {doc.get('mergeStateStatus')}"}
+    required = land_merge_now_checks(gh, repo, number, True)
+    every = land_merge_now_checks(gh, repo, number, False) if not required else []
+    if required is None or every is None:
+        return {"why": "its checks could not be read now"}
+    green, why = land_merge_now_green(every, required)
+    if not green:
+        return {"why": why}
+    env = {**os.environ, **land_override_env({"override": override})}
+    argv = [gh, "pr", "merge", number, "-R", repo, "--squash", "--match-head-commit", sha]
+    merged = None
+    for attempt in range(2):
+        try:
+            merged = run_bounded(argv, LAND_MERGE_NOW_MERGE_S, env=env)
+        except (subprocess.TimeoutExpired, OSError) as error:
+            return {"why": f"the merge did not answer ({describe(error) if isinstance(error, OSError) else 'timed out'})",
+                    "refused": "timed out"}
+        said = f"{merged.stderr or ''} {merged.stdout or ''}"
+        if merged.returncode == 0 or attempt or not LAND_MERGE_NOW_RETRY.search(said):
+            break
+    try:
+        view = run_bounded([gh, "pr", "view", number, "-R", repo, "--json", "state,mergeCommit"],
+                           LAND_MERGE_NOW_READ_S)
+        after = json.loads(view.stdout or "") if view.returncode == 0 else {}
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        after = {}
+    after = after if isinstance(after, dict) else {}
+    merge_sha = str((after.get("mergeCommit") or {}).get("oid") or "")
+    if after.get("state") == "MERGED" and merge_sha:
+        return {"merged": merge_sha}
+    first = next((line.strip() for line in f"{merged.stderr or ''}\n{merged.stdout or ''}".splitlines()
+                  if line.strip()), f"exit {merged.returncode}")
+    return {"why": "the merge was not made now", "refused": land_redact(first)[:400]}
+
+
 def cmd_land(target: str, after: list[str], notify: str | None, wait: float, as_json: bool,
              pin: str | None = None, override: dict | None = None, ceiling: float | None = None,
              nominated: dict | None = None) -> int:
@@ -32745,6 +32870,17 @@ def cmd_land(target: str, after: list[str], notify: str | None, wait: float, as_
     if behind is not None:
         # Same place, same reason as the draft answer: a pin the head has already passed can only stop later.
         return land_request_refused(key, "land_pin_behind", *behind, as_json=as_json)
+    now = land_merge_now(repo, str(number), sha, override) if sha else {"why": "no --sha"}
+    if now.get("merged"):
+        # merged here, in this call: no queue row, no executor, no wait (LAND_MERGE_NOW_ENV's comment)
+        if as_json:
+            print(json.dumps({"ok": True, "key": key, "state": "merged", "mergeSha": now["merged"], "head": sha,
+                              "via": "merge-now"}, sort_keys=True))
+        else:
+            print(f"{key_name(key)} merged now at {sha[:12]}: merge commit {now['merged']}", flush=True)
+        return EXIT_OK
+    if now.get("refused") and not as_json:
+        say_waiting(f"glaeda-gh land: not merged now ({now['refused']}); queued, the queue merges it when it can")
     requester, source = land_requester_from(notify)
     executor = land_executor()
     if executor is not None:
