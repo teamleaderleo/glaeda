@@ -46,7 +46,7 @@ jobs:
     concurrency:
       group: ota-stable
       cancel-in-progress: false
-    runs-on: ${{ github.repository == 'manaflow-ai/cmux-ci' && 'cmux-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository == 'manaflow-ai/cmux-ci' && 'cmux-fleet-linux-x64' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     env:
       GH_TOKEN: ${{ github.token }}
