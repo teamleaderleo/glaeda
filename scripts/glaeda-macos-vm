@@ -305,6 +305,8 @@ if __name__ == "__main__":
         _cmux_names_spec = _cmux_names_util.spec_from_file_location(
             "cmux_names", _cmux_names_path.join(_cmux_names_path.dirname(_cmux_names_path.abspath(__file__)), "cmux_names.py"))
         _cmux_names = _cmux_names_util.module_from_spec(_cmux_names_spec)
+        import sys
+        sys.modules["cmux_names"] = _cmux_names
         _cmux_names_spec.loader.exec_module(_cmux_names)
         _cmux_names.count_old_name("glaeda-macos-vm", "cmux-macos-vm")
     except Exception:  # noqa: BLE001  a missing or failing counter never costs the call
