@@ -186,7 +186,9 @@ def run(
         "LC_ALL": "C",
         "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
     }
-    for name in ("HOME", "CARGO_HOME", "RUSTUP_HOME", "DEVELOPER_DIR"):
+    # RUSTUP_TOOLCHAIN names the toolchain to observe (class adoption sets it from the class receipt), so
+    # the probes do not follow the shared rustup default that CI jobs flip.
+    for name in ("HOME", "CARGO_HOME", "RUSTUP_HOME", "DEVELOPER_DIR", "RUSTUP_TOOLCHAIN"):
         value = os.environ.get(name)
         if value:
             environment[name] = value
