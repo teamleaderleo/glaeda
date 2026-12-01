@@ -39144,6 +39144,47 @@ class LandTest(Base):
         self.assertEqual(e["state"], "forwarded")
         self.broker = False
 
+    # cmux#70110 and glaeda#3337, 2026-11-30/12-01: land_judge's label write fell back to plain gh, which the VM's gh
+    # refuses before sending, the same on every call; three judgments stopped each green land "3 identical refusals".
+    TIER_ADD_UNSENT = ("land-judge: refused: cmux/land-tier is pending and the PR needs ready-to-land at " + LA + ". "
+                       "Could not add ready-to-land: gh: not sent: nothing left this VM for this call gh: gh api -X POST: "
+                       "only GET reads go through the broker")
+    TIER_REMOVE_UNSENT = ("land-judge: refused: glaeda/land-tier is pending and the PR needs ready-to-land added again at "
+                          + LA + ": a push after the label ran the cheap tier there, and only a new `labeled` event "
+                          "starts the full tier at the head land lands. Could not remove ready-to-land: gh: not sent: "
+                          "nothing left this VM for this call gh: gh api -X DELETE: onl\u2026")
+
+    def test_a_land_tier_stop_whose_label_write_the_vms_gh_refused_hands_the_land_off(self):
+        self.broker = True
+        self.pr(LA)
+        with mock.patch.object(gg, "policy_host", lambda: "host"):
+            self.land(requester="host/lane")
+            self.w.answers.append(refusal("land_tier_pending", LA, {"kind": "stop"}, reason=self.TIER_ADD_UNSENT))
+            e = self.tick()
+        [call] = self.handoffs()  # the first judgment, at its full head: never the 3-identical-refusals stop
+        self.assertEqual(json.loads(call[4]), {"number": 1, "sha": LA, "requester": "host/lane"})
+        self.assertEqual(e["state"], "forwarded")
+        self.assertFalse(e.get("stop"))
+        self.broker = False
+
+    def test_only_the_vms_gh_refusing_the_label_write_hands_a_land_tier_stop_off(self):
+        self.broker = True
+        e = {"state": "waiting"}
+        with mock.patch.object(gg, "policy_host", lambda: "host"):
+            for why in (self.TIER_ADD_UNSENT, self.TIER_REMOVE_UNSENT,  # the store's text, cut mid-word
+                        "land-judge: refused: x. Could not add ready-to-land: gh: gh api -X POST: only GET reads go "
+                        "through the broker"):
+                self.assertTrue(self.q.unjudgeable_here(e, {"code": "land_tier_pending", "reason": why}, {}, LA), why)
+            for why in ("land-judge: refused: x. Could not add ready-to-land: HTTP 502",
+                        "land-judge: refused: cmux/land-tier is pending on the cheap tier",
+                        "land-judge: refused: x. gh: not sent: nothing left this VM for this call"):
+                self.assertEqual(self.q.unjudgeable_here(e, {"code": "land_tier_pending", "reason": why}, {}, LA), "",
+                                 why)
+            self.assertEqual(self.q.unjudgeable_here(e, {"code": "ci", "reason": self.TIER_ADD_UNSENT}, {}, LA), "")
+        self.broker = False  # a host with its own login cycles the label itself, as before
+        self.assertEqual(self.q.unjudgeable_here(e, {"code": "land_tier_pending", "reason": self.TIER_ADD_UNSENT},
+                                                 {}, LA), "")
+
     def test_a_tool_error_naming_no_broker_refusal_or_off_a_lane_vm_stays_a_stop_here(self):
         self.broker = True
         e = {"state": "waiting"}
@@ -48899,6 +48940,78 @@ class StragglerTest(unittest.TestCase):
         ledger = [json.loads(x) for x in (gg.BASE / gg.INCIDENT_LEDGER).read_text().splitlines()]
         self.assertEqual(sorted((x["thread"], x["event"]) for x in ledger),
                          [("overflow-16vcpu-linux", "open"), ("overflow-8vcpu-linux", "open")])
+
+
+def wf_check(name: str, workflow: str, status: str = "COMPLETED", conclusion: str | None = "SUCCESS",
+             required: bool = False) -> dict:
+    return {**check_run(name, status, conclusion), "isRequired": required,
+            "checkSuite": {"workflowRun": {"workflow": {"name": workflow}}}}
+
+
+class LandableWaitTest(unittest.TestCase):
+    """2026-12-01: five cmux heads with 0 required and 0 failed checks held `wait --until done` 35 to 60 minutes, one
+    to its 3300 s ceiling (232 passed, 0 failed, 3 pending), on advisory checks queued with no runner or cancelled by a
+    second event at the head: `warn`, `PR checks (advisory)`, `risk evidence`. land_judge never waits for those.
+    `--until landable` is done without them, and names them."""
+
+    HEAD = StragglerTest.HEAD
+    setUp, tearDown, head = StragglerTest.setUp, StragglerTest.tearDown, StragglerTest.head
+    STRAGGLERS = (("warn", 134322701364, "Familiar intent review warning (advisory)", "jit-x64"),
+                  ("PR checks (advisory)", 134322701365, "PR checks", "jit-x64"),
+                  ("risk evidence", 134319923131, "risk tier", "jit-x64"))
+
+    def page(self, *extra: dict) -> dict:
+        shown = [wf_check(f"c{i}", "CI") for i in range(5)] + list(extra)
+        return gg.parse_pr(pr_node(70727, rollup="PENDING", checks=shown))
+
+    def advisory(self) -> list[dict]:
+        return [wf_check("warn", "Familiar intent review warning (advisory)", "QUEUED", None),
+                wf_check("PR checks (advisory)", "PR checks", "COMPLETED", "CANCELLED"),
+                wf_check("risk evidence", "risk tier", "IN_PROGRESS", None)]
+
+    def test_only_advisory_checks_left_is_landable_and_named(self) -> None:
+        data = self.page(*self.advisory())
+        self.assertIsNone(gg.check_verdict(data, "done", self.now))
+        self.assertEqual(gg.check_verdict(data, "landable", self.now), gg.EXIT_OK)
+        said = gg.summary("pr:o/r#70727", {"data": data}, "landable")
+        self.assertIn("not waited for (advisory", said)
+        self.assertIn("PR checks (advisory), risk evidence, warn", said)
+
+    def test_a_compile_check_still_running_holds_it(self) -> None:
+        data = self.page(*self.advisory(), wf_check("compile", "cmux-next", "IN_PROGRESS", None))
+        self.assertIsNone(gg.check_verdict(data, "landable", self.now))
+
+    def test_a_red_still_fails_it(self) -> None:
+        data = self.page(*self.advisory(), wf_check("tests", "cmux-next", "COMPLETED", "FAILURE"))
+        self.assertEqual(gg.check_verdict(data, "landable", self.now), gg.EXIT_FAIL)
+
+    def test_a_required_check_is_never_advisory(self) -> None:
+        data = self.page(wf_check("gate (advisory)", "gate", "QUEUED", None, required=True))
+        self.assertIsNone(gg.check_verdict(data, "landable", self.now))
+
+    def test_advisory_runs_queued_past_page_one_end_a_landable_wait_at_once(self) -> None:
+        # the cmux shape: hundreds of contexts, the advisory runs queued past page 1, 3 minutes old
+        data, get = self.head(queued_ago=3 * 60)
+        for _ in range(3):
+            data = gg.straggler_pass("pr:o/r#45147", data, self.now, get, read_bound=0)
+        self.assertIsNone(gg.verdict("pr", data, "done", now=self.now))
+        self.assertEqual(gg.verdict("pr", data, "landable", now=self.now), gg.EXIT_OK)
+
+    def test_a_non_advisory_run_queued_past_page_one_holds_it(self) -> None:
+        self.STRAGGLERS = (*self.STRAGGLERS[:2], ("web / react-apps-check", 134319923131, "CI", "jit-x64"))
+        data, get = self.head(queued_ago=3 * 60)
+        for _ in range(3):
+            data = gg.straggler_pass("pr:o/r#45147", data, self.now, get, read_bound=0)
+        self.assertIsNone(gg.verdict("pr", data, "landable", now=self.now))
+
+    def test_the_head_runs_of_advisory_workflows_do_not_hold_it(self) -> None:
+        cut = gg.landable_cut(self.page(*self.advisory()), self.now)
+        self.assertEqual(gg.landable_runs(["Familiar intent review warning (advisory)", "PR checks", "risk tier",
+                                           "cmux-next"], cut), ["cmux-next"])
+
+    def test_the_cli_takes_it(self) -> None:
+        for argv in (["--until", "landable"], ["--landable"]):
+            self.assertEqual(gg.parser().parse_args(["wait", "pr", "o/r#1", *argv]).until, "landable")
 
 
 class FleetOnceStragglerTest(unittest.TestCase):

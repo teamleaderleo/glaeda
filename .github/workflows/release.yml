@@ -15,16 +15,20 @@ jobs:
   build:
     # only main of this repository publishes (the manaflow-ai/glaeda mirror copies, never builds);
     # a dispatch on another ref must never reach a host
-    if: github.repository == 'teamleaderleo/glaeda' && github.ref == 'refs/heads/main'
+    if: (github.repository == 'teamleaderleo/glaeda' || github.repository == 'manaflow-ai/cmux-ci') && github.ref == 'refs/heads/main'
     strategy:
       fail-fast: true
       matrix:
         include:
           - runner: macos-15
+            private: mac-light
             target: aarch64-apple-darwin
           - runner: ubuntu-24.04
+            private: cmux-linux
             target: x86_64-unknown-linux-gnu
-    runs-on: ${{ matrix.runner }}
+    # manaflow-ai/cmux-ci (private, glaeda's home since 2026-12-01) builds on the org's own runners: private
+    # repositories spend no GitHub-hosted minutes
+    runs-on: ${{ github.repository == 'manaflow-ai/cmux-ci' && matrix.private || matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -155,9 +159,9 @@ jobs:
 
   publish:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.repository == 'manaflow-ai/cmux-ci' && 'cmux-linux' || 'ubuntu-24.04' }}
     timeout-minutes: 15
-    if: github.repository == 'teamleaderleo/glaeda' && github.ref == 'refs/heads/main'
+    if: (github.repository == 'teamleaderleo/glaeda' || github.repository == 'manaflow-ai/cmux-ci') && github.ref == 'refs/heads/main'
     # One group per commit: every push gets its durable release, and a newer push never replaces an
     # older pending publish (a shared group did). canary.json moves in the canary job below.
     concurrency:
@@ -189,8 +193,22 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           cat release-assets/release.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        # GitHub attests only public repositories on this plan; the private home signs instead (next step)
+        if: github.repository == 'teamleaderleo/glaeda'
         with:
           subject-path: release-assets/*
+      - name: Sign release.json (private home)
+        # glaeda-update checks release.json.sig against the public key it ships (SIGNING_KEY) before installing a
+        # release from manaflow-ai/cmux-ci; every asset is pinned by release.json's digests.
+        if: github.repository == 'manaflow-ai/cmux-ci'
+        env:
+          OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          key=$(mktemp); trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$OTA_SIGNING_KEY" > "$key"
+          ssh-keygen -Y sign -q -f "$key" -n glaeda-release release-assets/release.json
+          test -s release-assets/release.json.sig
       - name: Publish the release
         env:
           TAG: ${{ steps.manifest.outputs.tag }}
@@ -209,9 +227,9 @@ jobs:
   # scripts/test-delivery-concurrency.py holds the group.
   canary:
     needs: publish
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.repository == 'manaflow-ai/cmux-ci' && 'cmux-linux' || 'ubuntu-24.04' }}
     timeout-minutes: 15
-    if: github.repository == 'teamleaderleo/glaeda' && github.ref == 'refs/heads/main'
+    if: (github.repository == 'teamleaderleo/glaeda' || github.repository == 'manaflow-ai/cmux-ci') && github.ref == 'refs/heads/main'
     concurrency:
       group: ota-canary
       cancel-in-progress: false

@@ -144,8 +144,17 @@ import urllib.request
 from pathlib import Path
 
 REPOSITORY = "teamleaderleo/glaeda"
-# where a host may download releases from: the repository itself, or the fleet's mirror of it
-SOURCES = (REPOSITORY, "manaflow-ai/glaeda")
+# The private home of glaeda's fleet tools since 2026-12-01 (Leo, 2026-11-30: "not everything hould be in the public
+# repos"). A host reads it only through its controller's release proxy (cmuxterm-hq build-fleet/cmd/controller
+# github_release_proxy.go, an App token on the controller), so no fleet Mac holds a GitHub token for it. Its releases
+# carry release.json.sig, an SSH signature by the key below, in place of GitHub's build-provenance attestation
+# (attestations need GitHub Enterprise for a private repository). Anything it cannot answer falls back to REPOSITORY.
+PRIVATE = "manaflow-ai/cmux-ci"
+# where a host may download releases from: the repository itself, the fleet's public mirror, or the private home
+SOURCES = (REPOSITORY, "manaflow-ai/glaeda", PRIVATE)
+# The public half of cmux-ci's release signing key (its secret OTA_SIGNING_KEY, used by release.yml there only).
+SIGNING_NAMESPACE = "glaeda-release"
+SIGNING_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINoM2oieSrE50LVVnB8u3DK6H2oO+lm8yShoHgw1mBJF"
 CHANNEL_SCHEMA = "glaeda-ota-channel/v1"
 CONTROL_SCHEMA = "glaeda-ota-control/v1"
 SIGNER_WORKFLOW = f"{REPOSITORY}/.github/workflows/release.yml"
@@ -157,9 +166,11 @@ MAX_EXTRACTED = 1024 * 1024 * 1024
 TOOLS = ("glaeda-disk", "glaeda-worktree", "glaeda-projects", "glaeda-runner-hygiene", "glaeda-procs", "glaeda-local-guard", "glaeda-worktree-reclaim", "glaeda-worktree-reclaim-all",
          "glaeda-fleet-cas-prune", "glaeda-seed-prefetch", "glaeda-git-mirror", "glaeda-idle-warm", "glaeda-mini-health", "glaeda-update", "glaeda-gh",
          "cmux-gh", "cmux-disk", "cmux-procs", "cmux-disk-registry", "cmux-idle-repair", "cmux-mini-health",
-         "cmux-local-guard", "cmux-update", "cmux-git-mirror", "cmux-fleet-cas-prune")  # the cmux-* primary names (glaeda-mini-setup TOOL_ALIASES)
+         "cmux-local-guard", "cmux-worktree", "cmux-projects", "cmux-runner-hygiene", "cmux-worktree-reclaim",
+         "cmux-worktree-reclaim-all", "cmux-fleet-cas-prune", "cmux-seed-prefetch", "cmux-git-mirror", "cmux-idle-warm",
+         "cmux-update", "cmux_names.py")  # the cmux-* primary names (glaeda-mini-setup TOOL_ALIASES) and their use counter
 # what a --gh-only host installs (glaeda-mini-setup GH_ONLY_TOOLS): its health and drift checks cover only these
-GH_ONLY_TOOLS = ("glaeda-update", "glaeda-gh", "glaeda-disk", "cmux-gh", "cmux-disk")
+GH_ONLY_TOOLS = ("glaeda-update", "glaeda-gh", "glaeda-disk", "cmux-gh", "cmux-disk", "cmux-update", "cmux_names.py")
 RELEASE_SCHEMA = "glaeda-release/v1"
 STATUS_PREFIX = "glaeda-ota/"
 MAX_ASSET = 200 * 1024 * 1024
@@ -311,6 +322,11 @@ def load_config(path: Path = CONFIG) -> dict:
     source = doc.get("source", REPOSITORY)
     if source not in SOURCES:
         raise UpdateError(f"{path}: source must be one of {', '.join(SOURCES)}")
+    # Every host with a controller reads the private home first (Leo, 2026-11-30: "not everything hould be in the
+    # public repos"), whatever update.json was written with; channel_sources falls back to the public repository
+    # while it still publishes. GLAEDA_OTA_PRIVATE=0 keeps a host on its written source.
+    if os.environ.get("GLAEDA_OTA_PRIVATE", "1") != "0" and probe_controller():
+        source = PRIVATE
     return {"ring": ring, "setupArgs": args, "host": host, "source": source,
             "reportStatus": bool(doc.get("reportStatus", ring == "canary"))}
 
@@ -352,7 +368,16 @@ def save_state(state: dict, state_dir: Path = STATE_DIR) -> None:
     os.replace(tmp, state_dir / "state.json")
 
 
+class NoPrivateRoute(urllib.error.URLError):
+    """PRIVATE cannot be read from this host (no controller): the caller falls back to the public repository."""
+
+
 def release_url(tag: str, name: str, source: str = REPOSITORY) -> str:
+    if source == PRIVATE:
+        base = probe_controller()
+        if not base:
+            raise NoPrivateRoute(f"{PRIVATE} is read only through a controller, and this host has none")
+        return f"{base}/v1/github-release/{source}/{tag}/{name}"
     return f"https://github.com/{source}/releases/download/{tag}/{name}"
 
 
@@ -375,6 +400,8 @@ def channel_sources(source: str) -> tuple[str, ...]:
     """Where the channel files are read, in order. This repository first: it is their one writer, so a mirror host
     sees a promotion (or a pause) at once instead of after the mirror's next 15-minute copy; the mirror when this
     repository cannot be read, so the fleet still does not depend on it."""
+    if source == PRIVATE:
+        return (PRIVATE, REPOSITORY)  # the private home writes its own channel; the public one while it still runs
     return (REPOSITORY,) if source == REPOSITORY else (REPOSITORY, source)
 
 
@@ -382,6 +409,18 @@ def asset_sources(source: str) -> tuple[str, ...]:
     """Where a release's files are downloaded, in order: the host's source, then this repository for a release the
     mirror has not copied yet. Both serve the same bytes, and each is checked against the channel's digest."""
     return (source,) if source == REPOSITORY else (source, REPOSITORY)
+
+
+def home_of(source: str) -> str:
+    """The repository whose channel and releases a host on SOURCE installs: PRIVATE or REPOSITORY (the public mirror
+    copies REPOSITORY's)."""
+    return PRIVATE if source == PRIVATE else REPOSITORY
+
+
+# Which repository answered the last fetch_channel: a release's files come from the same one, since the same tag in
+# REPOSITORY and PRIVATE has two release.json files (each names its own repository), and a crossed fallback would
+# fail the channel's digest.
+CHANNEL_FROM: dict[str, str] = {}
 
 
 def fetch_channel(ring: str, source: str = REPOSITORY) -> tuple[bytes, bytes | None]:
@@ -395,6 +434,9 @@ def fetch_channel(ring: str, source: str = REPOSITORY) -> tuple[bytes, bytes | N
                 if e.code != 404:
                     raise
                 ring_raw = None  # stable before the first promotion
+            if repo == PRIVATE and ring_raw is None:
+                raise NoPrivateRoute(f"{PRIVATE} has no {ring} channel yet")  # the public one still names a release
+            CHANNEL_FROM["last"] = repo
             return control, ring_raw
         except (urllib.error.URLError, TimeoutError) as e:
             error = e
@@ -404,7 +446,11 @@ def fetch_channel(ring: str, source: str = REPOSITORY) -> tuple[bytes, bytes | N
 
 def fetch_release_file(tag: str, name: str, limit: int, source: str = REPOSITORY) -> bytes:
     error: Exception | None = None
-    for repo in asset_sources(source):
+    sources = asset_sources(source)
+    if source == PRIVATE:
+        # the repository whose channel named this release, only (CHANNEL_FROM); PRIVATE when none was read here
+        sources = (CHANNEL_FROM["last"],) if CHANNEL_FROM.get("last") in (PRIVATE, REPOSITORY) else (PRIVATE, REPOSITORY)
+    for repo in sources:
         try:
             return fetch(release_url(tag, name, repo), limit)
         except (urllib.error.URLError, TimeoutError) as e:
@@ -470,6 +516,8 @@ def channel_fingerprint(ring: str, source: str = REPOSITORY, home: Path | None =
     for its next full run."""
     repo = channel_sources(source)[0]
     base = probe_controller(home)
+    if repo == PRIVATE and not base:
+        repo = REPOSITORY  # the private home is read only through a controller
     if base:
         return controller_fingerprint(base, ring, repo)
     opener = urllib.request.build_opener(_NoRedirect)
@@ -556,7 +604,7 @@ def check_release(raw: bytes, entry: dict) -> dict:
     if sha256(raw) != entry["releaseSha256"]:
         raise UpdateError("release.json does not match the channel")
     doc = json.loads(raw)
-    if (doc.get("schema") != RELEASE_SCHEMA or doc.get("repository") != REPOSITORY
+    if (doc.get("schema") != RELEASE_SCHEMA or doc.get("repository") not in (REPOSITORY, PRIVATE)
             or doc.get("tag") != entry["tag"] or doc.get("source") != entry["source"]):
         raise UpdateError("release.json does not describe the channel's release")
     return doc
@@ -720,6 +768,26 @@ def attestation(path: Path) -> tuple[bool | None, str]:
         # cannot ask, which is not a failed verification. gh says so while parsing argv, before reading the archive.
         return None, f"gh is too old to verify attestations: {message.splitlines()[0]}"
     return False, message
+
+
+def signature(raw: bytes, sig: bytes) -> tuple[bool | None, str]:
+    """(True/False, why) for release.json RAW against its SSH signature SIG by SIGNING_KEY; (None, why) when this host
+    cannot check (no ssh-keygen). A PRIVATE release must pass it: it has no GitHub attestation."""
+    keygen = shutil.which("ssh-keygen", path=CHILD_PATH) or shutil.which("ssh-keygen")
+    if not keygen:
+        return None, "no ssh-keygen on this host"
+    with tempfile.TemporaryDirectory() as d:
+        allowed, sig_path = Path(d) / "allowed", Path(d) / "release.json.sig"
+        allowed.write_text(f"{SIGNING_NAMESPACE} {SIGNING_KEY}\n")
+        sig_path.write_bytes(sig)
+        try:
+            done = subprocess.run([keygen, "-Y", "verify", "-f", str(allowed), "-I", SIGNING_NAMESPACE,
+                                   "-n", SIGNING_NAMESPACE, "-s", str(sig_path)], input=raw,
+                                  capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return None, f"ssh-keygen did not run ({type(e).__name__})"
+    said = (done.stderr or done.stdout).decode(errors="replace").strip()[:200]
+    return (True, "signed") if done.returncode == 0 else (False, said or f"ssh-keygen exited {done.returncode}")
 
 
 def generation(state_dir: Path, tag: str) -> Path:
@@ -942,7 +1010,7 @@ def report(config: dict, entry: dict, ok: bool | None, detail: str) -> str:
         return "not reported (no gh)"
     state = "success" if ok is True else "failure" if ok is False else "pending"
     # Commit statuses have no GraphQL mutation, so a spent REST quota is ridden out, not routed around.
-    result, why = gh_call(gh, ["api", "-X", "POST", f"repos/{REPOSITORY}/statuses/{entry['source']}",
+    result, why = gh_call(gh, ["api", "-X", "POST", f"repos/{home_of(config.get('source', REPOSITORY))}/statuses/{entry['source']}",
                                "-f", f"state={state}", "-f", f"context={STATUS_PREFIX}{config['host']}",
                                "-f", f"description={entry['tag']}: {detail}"[:140]], 60,
                          FAILURE_WAIT_MAX if ok is False else RATE_WAIT_MAX)
@@ -1031,7 +1099,7 @@ def nudge_promotion(config: dict) -> str:
     if not gh:
         return "no gh"
     try:
-        result = subprocess.run([gh, "workflow", "run", "promote.yml", "--repo", REPOSITORY],
+        result = subprocess.run([gh, "workflow", "run", "promote.yml", "--repo", home_of(config.get("source", REPOSITORY))],
                                 capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"not dispatched ({e})"
@@ -1054,6 +1122,12 @@ def download(state_dir: Path, entry: dict, target: str, ring: str, source: str =
         return gen
     release_raw = fetch_release_file(entry["tag"], "release.json", MAX_META, source)
     release = check_release(release_raw, entry)
+    signed = release.get("repository") == PRIVATE
+    if signed:
+        # the private home's provenance: its signature, from where the release itself came (never the public repo)
+        ok, why = signature(release_raw, fetch(release_url(entry["tag"], "release.json.sig", PRIVATE), MAX_META))
+        if ok is not True:
+            raise UpdateError(f"release.json's signature did not verify: {why}")
     name = f"glaeda-hygiene-{target}.tar.gz"
     meta = release.get("assets", {}).get(name)
     raw = fetch_release_file(entry["tag"], name, MAX_ASSET, source)
@@ -1063,7 +1137,7 @@ def download(state_dir: Path, entry: dict, target: str, ring: str, source: str =
     partial.mkdir(parents=True, mode=0o700)
     archive = partial / name
     archive.write_bytes(raw)
-    attested, why = attestation(archive)
+    attested, why = (True, "signed") if signed else attestation(archive)
     if attested is False:
         shutil.rmtree(partial, ignore_errors=True)
         raise UpdateError(f"build-provenance attestation did not verify: {why}")

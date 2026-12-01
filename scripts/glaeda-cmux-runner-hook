@@ -3808,12 +3808,16 @@ HQ_DISPATCH_REF = "refs/heads/main"
 # 2026-11-29: screen-share-viewer-only-probe.yml's record job (cmuxterm-hq#38965) dispatches the slot again when its
 # measure step found no worker (input `retry`, a count 1-2, never code); left out, that dispatch was refused at setup
 # (hq run 46239993725, 07:5xZ), so the viewer-only latency number waited for the next cron (goal screen-share-fast).
+# 2026-12-01: cloud-last-seen-probe.yml (no inputs; runs-on the app_probe pool) too. Left out, every main dispatch
+# was refused at setup (hq runs 46511765425, 46554852752), each a no_path row on probe cloud-last-seen-cold-start, so a
+# probe fix (cmuxterm-hq#43619) read back only at the next cron (goal cloud-machines-last-seen-cold-start).
 HQ_DISPATCH_WORKFLOWS = ("fleet-reconciler-*", "fleet-selfheal.yml", "freestyle-runners.yml", "next-dogfood.yml",
                          "synthetic-probes.yml", "synthetic-probes-environments-production.yml",
                          "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml",
                          "freestyle-loop.yml", "freestyle-pool.yml", "freestyle-template-store.yml",
                          "cloud-click-canary.yml", "ios-cold-launch-probe.yml", "ios-read-first-probe.yml",
-                         "screen-share-viewer-only-probe.yml", "app-chat-fault-production.yml")
+                         "screen-share-viewer-only-probe.yml", "app-chat-fault-production.yml",
+                         "cloud-last-seen-probe.yml")
 
 
 def hq_dispatch_workflow(workflow_path: str) -> bool:
@@ -3856,19 +3860,60 @@ def ios_internal_sha(event: Any) -> str | None:
     return sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) else None
 
 
+# GitHub reads through the build controller (cmuxterm-hq build-fleet/cmd/controller/github_api_read.go): it reads
+# GitHub with an installation token, so a mini's public REST read no longer spends the 60/h anonymous limit of the
+# address it leaves from (cmux14 had 0 of 60 left through WARP on 2026-11-30, hq#44388). The minis hold no GitHub
+# credential by design. The anonymous read stays the fallback when the controller cannot answer.
+CONTROLLER_READ_S = 10.0
+GITHUB_API = "https://api.github.com/"
+
+
+def controller_github_read(endpoint: str) -> tuple[int, bytes, Any] | None:
+    """(GitHub's status, body, headers) for REST `endpoint` read by the build controller, or None when the controller
+    cannot answer it (unreachable, an older controller without the route, no token there)."""
+    import urllib.error
+    import urllib.request
+    base = load_cap_controller()
+    if base is None:
+        return None
+    request = urllib.request.Request(f"{base}/v1/github/api/{endpoint.lstrip('/')}",
+                                     headers={"Accept": "application/vnd.github+json", "User-Agent": "glaeda-runner-gate"})
+    try:
+        with urllib.request.urlopen(request, timeout=CONTROLLER_READ_S) as response:
+            return response.status, response.read(1 << 22), response.headers
+    except urllib.error.HTTPError as error:
+        if error.headers.get("X-Cmux-GitHub-Read"):  # GitHub's own status, passed on
+            return error.code, error.read(1 << 20), error.headers
+        return None
+    except Exception:  # noqa: BLE001 - an unreachable controller: the caller reads as before
+        return None
+
+
+def github_read_json(url: str, timeout: float) -> Any:
+    """The parsed JSON at api.github.com `url`: the controller's authenticated read, else one anonymous read. Raises
+    urllib.error.HTTPError for a non-200 answer either way, as urlopen does."""
+    import urllib.error
+    import urllib.request
+    via = controller_github_read(url[len(GITHUB_API):]) if url.startswith(GITHUB_API) else None
+    if via is not None:
+        status, body, headers = via
+        if status != 200:
+            raise urllib.error.HTTPError(url, status, "via controller", headers, None)
+        return json.loads(body)
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
+                                                   "User-Agent": "glaeda-runner-gate"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read(1 << 22))
+
+
 def ios_internal_unmerged(sha: str, fetch: Any = None) -> str | None:
     """Why `sha` is not on cmux's feat-cmux-next, or None when it is. One unauthenticated read of GitHub's compare
     (cmux is public); a failed read, a rate limit or any other answer refuses (fail closed). `fetch(url)` returns the
     parsed JSON (tests); the default reads GitHub."""
     url = IOS_INTERNAL_COMPARE_URL.format(repo=IOS_INTERNAL_REPO, sha=sha, branch=IOS_INTERNAL_SOURCE_BRANCH)
     if fetch is None:
-        import urllib.request
-
         def fetch(target: str) -> Any:
-            request = urllib.request.Request(target, headers={"Accept": "application/vnd.github+json",
-                                                              "User-Agent": "glaeda-runner-gate"})
-            with urllib.request.urlopen(request, timeout=IOS_INTERNAL_COMPARE_TIMEOUT_S) as response:
-                return json.loads(response.read(1 << 22))
+            return github_read_json(target, IOS_INTERNAL_COMPARE_TIMEOUT_S)
     try:
         doc = fetch(url)
     except Exception as error:  # noqa: BLE001 - an unreadable answer refuses
@@ -11557,11 +11602,8 @@ def starved_confirm(job_id: Any, now: float | None = None) -> tuple[bool | None,
     if not isinstance(job_id, int) or isinstance(job_id, bool) or job_id <= 0:
         return None, None
     url = STARVED_CONFIRM_URL.format(repo=HOST_LOAD_CAP_REPO, id=job_id)
-    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
-                                                   "User-Agent": "glaeda-runner-gate"})
     try:
-        with urllib.request.urlopen(request, timeout=STARVED_CONFIRM_TIMEOUT_S) as response:
-            doc = json.loads(response.read(1 << 20))
+        doc = github_read_json(url, STARVED_CONFIRM_TIMEOUT_S)
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return False, None
@@ -19333,4 +19375,16 @@ def install_staged_hook(hook_dir: Path) -> str | None:
 
 
 if __name__ == "__main__":
+    try:  # the rename to cmux-runner-hook (cmuxterm-hq docs/design/glaeda-into-cmux.md): an old-name use is counted, silently
+        import importlib.util as _cmux_names_util
+        import os.path as _cmux_names_path
+        _cmux_names_spec = _cmux_names_util.spec_from_file_location(
+            "cmux_names", _cmux_names_path.join(_cmux_names_path.dirname(_cmux_names_path.abspath(__file__)), "cmux_names.py"))
+        _cmux_names = _cmux_names_util.module_from_spec(_cmux_names_spec)
+        import sys
+        sys.modules["cmux_names"] = _cmux_names
+        _cmux_names_spec.loader.exec_module(_cmux_names)
+        _cmux_names.count_old_name("glaeda-cmux-runner-hook", "cmux-runner-hook")
+    except Exception:  # noqa: BLE001  a missing or failing counter never costs the call
+        pass
     raise SystemExit(main())
