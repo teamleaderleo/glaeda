@@ -73,6 +73,9 @@ def tar_gz(files: dict[str, tuple[bytes, int]]) -> bytes:
     return out.getvalue()
 
 
+REAL_PROBE_CONTROLLER = gu.probe_controller
+
+
 class Server:
     """Serves the release files glaeda-update fetches, keyed by URL."""
 
@@ -154,6 +157,11 @@ class UpdateTest(unittest.TestCase):
         egress = mock.patch.object(gu, "shared_egress", return_value=False)
         egress.start()
         self.addCleanup(egress.stop)
+        # no controller unless a test gives one: the private home (gu.PRIVATE) is read only through it
+        controller = mock.patch.object(gu, "probe_controller", return_value=None)
+        controller.start()
+        self.addCleanup(controller.stop)
+        gu.CHANNEL_FROM.clear()
 
     def tearDown(self) -> None:
         gu.fetch, gu.attestation, gu.local_target, test_bin = self.saved
@@ -1306,6 +1314,102 @@ class UpdateTest(unittest.TestCase):
         with self.assertRaises(urllib.error.URLError):
             gu.fetch_channel("stable", gu.REPOSITORY)
 
+    def private_release(self, entry_source: str, sign: bool = True, key: str | None = None) -> tuple[dict, list[str]]:
+        """A release in gu.PRIVATE through a stand-in controller, signed by a fresh key that SIGNING_KEY is set to."""
+        ctl = "http://controller.test:18765"
+        self.enterContext(mock.patch.object(gu, "probe_controller", return_value=ctl))
+        keydir = Path(self.tmp.name) / "key"
+        keydir.mkdir(exist_ok=True)
+        if not (keydir / "k").exists():
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(keydir / "k")], check=True)
+        pub = " ".join((keydir / "k.pub").read_text().split()[:2])
+        self.enterContext(mock.patch.object(gu, "SIGNING_KEY", key or pub))
+        self.server.source = gu.PRIVATE
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": gu.PRIVATE}), \
+                mock.patch.object(gr, "HOME_REPOSITORY", gu.PRIVATE):
+            entry = self.server.publish(entry_source)
+        release_url = gu.release_url(entry["tag"], "release.json", gu.PRIVATE)
+        self.assertTrue(release_url.startswith(f"{ctl}/v1/github-release/{gu.PRIVATE}/"), release_url)
+        raw = self.server.files[release_url]
+        self.assertEqual(json.loads(raw)["repository"], gu.PRIVATE)
+        if sign:
+            (keydir / "release.json").write_bytes(raw)
+            subprocess.run(["ssh-keygen", "-Y", "sign", "-q", "-f", str(keydir / "k"), "-n", gu.SIGNING_NAMESPACE,
+                            str(keydir / "release.json")], check=True)
+            self.server.files[gu.release_url(entry["tag"], "release.json.sig", gu.PRIVATE)] = \
+                (keydir / "release.json.sig").read_bytes()
+        control, ring = self.server.channel("canary")
+        self.server.files[gu.release_url("ota-channels", "control.json", gu.PRIVATE)] = control
+        self.server.files[gu.release_url("ota-channels", "canary.json", gu.PRIVATE)] = ring
+        asked: list[str] = []
+
+        def fetch(url: str, limit: int) -> bytes:
+            asked.append(url)
+            if url not in self.server.files:
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            return self.server.files[url]
+        gu.fetch = fetch
+        return entry, asked
+
+    # Leo, 2026-11-30: "not everything hould be in the public repos". glaeda's home is private manaflow-ai/cmux-ci;
+    # a host reads it through its controller only, and a release there is trusted by its SSH signature.
+    def test_a_controller_host_installs_a_signed_release_from_the_private_home_with_no_attestation(self) -> None:
+        entry, asked = self.private_release(SOURCES[0])
+        gu.attestation = lambda path: self.fail("a private release is never checked by GitHub attestation")
+        self.config["source"] = gu.PRIVATE
+        done = gu.update(True, self.config, self.state, gu.fetch_channel("canary", gu.PRIVATE), self.bin)
+        self.assertEqual(done["result"], "updated", done)
+        self.assertEqual(gu.load_state(self.state)["current"], entry["tag"])
+        self.assertTrue(asked and all(u.startswith("http://controller.test:18765/v1/github-release/manaflow-ai/cmux-ci/")
+                                      for u in asked), asked)  # never github.com, never the public repository
+
+    def test_an_unsigned_or_wrongly_signed_private_release_is_refused(self) -> None:
+        gu.attestation = lambda path: self.fail("a private release is never checked by GitHub attestation")
+        self.private_release(SOURCES[0], sign=False)
+        self.config["source"] = gu.PRIVATE
+        done = gu.update(True, self.config, self.state, gu.fetch_channel("canary", gu.PRIVATE), self.bin)
+        self.assertNotEqual(done["result"], "updated", done)
+        self.assertIsNone(gu.load_state(self.state).get("current"))
+        other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINoM2oieSrE50LVVnB8u3DK6H2oO+lm8yShoHgw1mBJF"
+        self.private_release(SOURCES[1], key=other)  # signed, by a key glaeda-update does not trust
+        done = gu.update(True, self.config, self.root / "state-b", gu.fetch_channel("canary", gu.PRIVATE), self.bin)
+        self.assertEqual(done["result"], "refused", done)
+        self.assertIn("signature did not verify", done["detail"])
+
+    def test_a_private_host_falls_back_to_the_public_repository(self) -> None:
+        # no controller: the private home is not asked at all, and the public channel serves
+        self.assertEqual(gu.channel_sources(gu.PRIVATE), (gu.PRIVATE, gu.REPOSITORY))
+        entry = self.server.publish(SOURCES[0])
+        control, ring = self.server.channel("canary")
+        self.server.files[gu.release_url("ota-channels", "control.json")] = control
+        self.server.files[gu.release_url("ota-channels", "canary.json")] = ring
+        self.assertEqual(gu.fetch_channel("canary", gu.PRIVATE), (control, ring))
+        self.config["source"] = gu.PRIVATE
+        done = gu.update(True, self.config, self.state, gu.fetch_channel("canary", gu.PRIVATE), self.bin)
+        self.assertEqual(done["result"], "updated", done)
+        self.assertEqual(gu.load_state(self.state)["current"], entry["tag"])
+        # with a controller whose private channel is not there yet (the proxy answers 404), the public one serves too
+        public = gu.fetch
+
+        def fetch(url: str, limit: int) -> bytes:
+            if url.startswith("http://controller.test:18765/"):
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            return public(url, limit)
+        gu.fetch = fetch
+        with mock.patch.object(gu, "probe_controller", return_value="http://controller.test:18765"):
+            gu.CHANNEL_FROM.clear()
+            self.assertEqual(gu.fetch_channel("canary", gu.PRIVATE), (control, ring))
+            self.assertEqual(gu.CHANNEL_FROM["last"], gu.REPOSITORY)
+
+    def test_a_controller_host_defaults_to_the_private_home_unless_told_not_to(self) -> None:
+        path = self.root / "update.json"
+        path.write_text(json.dumps({"source": "manaflow-ai/glaeda"}))
+        with mock.patch.object(gu, "probe_controller", return_value="http://controller.test:18765"):
+            self.assertEqual(gu.load_config(path)["source"], gu.PRIVATE)
+            with mock.patch.dict(os.environ, {"GLAEDA_OTA_PRIVATE": "0"}):
+                self.assertEqual(gu.load_config(path)["source"], "manaflow-ai/glaeda")
+        self.assertEqual(gu.load_config(path)["source"], "manaflow-ai/glaeda")  # no controller: as written
+
     def headers(self, code: int, **fields: str) -> mock.MagicMock:
         response = mock.MagicMock()
         response.status, response.headers = code, dict(fields)
@@ -1313,6 +1417,7 @@ class UpdateTest(unittest.TestCase):
         return response
 
     def test_a_host_with_a_controller_probes_through_it_and_never_asks_github(self) -> None:
+        self.enterContext(mock.patch.object(gu, "probe_controller", REAL_PROBE_CONTROLLER))  # setUp stubs it out
         answer = {"repo": "teamleaderleo/glaeda", "tag": "ota-channels", "status": 200,
                   "assets": {"control.json": "1:2026-11-27T00:00:00Z:10", "stable.json": "2:2026-11-27T00:00:00Z:20"}}
         asked = []

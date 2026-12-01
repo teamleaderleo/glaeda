@@ -58,6 +58,10 @@ import tarfile
 from pathlib import Path
 
 REPOSITORY = "teamleaderleo/glaeda"
+# glaeda's private home since 2026-12-01 (glaeda-update PRIVATE): a release built there names it, and is signed
+PRIVATE = "manaflow-ai/cmux-ci"
+# the repository this run publishes for: GITHUB_REPOSITORY in a workflow, else the public one
+HOME_REPOSITORY = PRIVATE if os.environ.get("GITHUB_REPOSITORY") == PRIVATE else REPOSITORY
 CHANNELS_TAG = "ota-channels"
 CHANNEL_SCHEMA = "glaeda-ota-channel/v1"
 CONTROL_SCHEMA = "glaeda-ota-control/v1"
@@ -294,7 +298,7 @@ def parse_policy(value: object, *, legacy: bool = False) -> dict:
 def release_manifest(source: str, tag: str, assets: dict[str, bytes], policy: dict | None = None,
                      committed: str | None = None) -> dict:
     out = {
-        "schema": RELEASE_SCHEMA, "repository": REPOSITORY, "tag": tag, "source": source,
+        "schema": RELEASE_SCHEMA, "repository": HOME_REPOSITORY, "tag": tag, "source": source,
         "assets": {name: {"sha256": sha256(raw), "size": len(raw)} for name, raw in sorted(assets.items())},
     }
     if policy is not None:
@@ -318,7 +322,7 @@ def parse_release(raw: bytes, expected_sha256: str) -> dict:
     if sha256(raw) != expected_sha256:
         raise ReleaseError("release.json does not match the channel's digest")
     doc = json.loads(raw)
-    if (doc.get("schema") != RELEASE_SCHEMA or doc.get("repository") != REPOSITORY
+    if (doc.get("schema") != RELEASE_SCHEMA or doc.get("repository") not in (REPOSITORY, PRIVATE)
             or not TAG_RE.fullmatch(str(doc.get("tag"))) or not SHA_RE.fullmatch(str(doc.get("source")))):
         raise ReleaseError("release.json is malformed")
     doc["policy"] = parse_policy(doc.get("policy"), legacy=doc.get("policy") is None)
