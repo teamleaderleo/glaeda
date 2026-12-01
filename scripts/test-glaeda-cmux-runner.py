@@ -52,6 +52,13 @@ NO_ROOTS = "/nonexistent/glaeda-test-canonical-roots"
 sys.path.insert(0, os.fspath(ROOT / "scripts"))
 import glaeda_hook_pin  # noqa: E402
 
+
+def enter_context(case, cm):
+    """TestCase.enterContext is 3.11+; the minis run 3.9 (ci.yml mini-python-tests): enter CM, exit it at cleanup."""
+    value = cm.__enter__()
+    case.addCleanup(cm.__exit__, None, None, None)
+    return value
+
 # Pinning at import, as test-glaeda-disk.py does, so that any run of this file pins the hook - a `-k` selection
 # that did not happen to match DrainPinTest used to leave the pin out of the diff and only CI said so.
 if not glaeda_hook_pin.under_ci():
@@ -9950,9 +9957,9 @@ class XcodeToolchainTest(unittest.TestCase):
                      "gh": "gh version 2", "xcodebuild": "Xcode 26.6\nBuild version 17F113", "xcrun": "26.5",
                      "rustup": "Default host: aarch64-apple-darwin"}.get(argv[0], ""), False)
 
-        self.enterContext(mock.patch.object(hook.Path, "home", return_value=self.tmp))
-        self.enterContext(mock.patch.object(hook, "_probe_answer", side_effect=answer))
-        self.enterContext(mock.patch.object(hook, "toolchain_missing", return_value=None))
+        enter_context(self, mock.patch.object(hook.Path, "home", return_value=self.tmp))
+        enter_context(self, mock.patch.object(hook, "_probe_answer", side_effect=answer))
+        enter_context(self, mock.patch.object(hook, "toolchain_missing", return_value=None))
         why, note = hook.toolchain_refusal("m5pro-24", want, None, align=False)
         self.assertNotIn("is not installed", why or "", "the missing toolchain is installed, not refused")
         self.assertIn("installed rust toolchain 1.100.0-aarch64-apple-darwin", note)
@@ -9989,7 +9996,7 @@ class XcodeToolchainTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"GLAEDA_RUNNER_PROBE_LOAD_PER_CPU": "0.5"}):
                 why, _ = hook.toolchain_refusal("m4pro-48", want, None, align=False)
                 self.assertIn("timed out after 0 s", why, "on a host with headroom a timeout is a hung tool: refused")
-            self.enterContext(mock.patch.dict(os.environ, {"GLAEDA_RUNNER_PROBE_LOAD_PER_CPU": "14"}))
+            enter_context(self, mock.patch.dict(os.environ, {"GLAEDA_RUNNER_PROBE_LOAD_PER_CPU": "14"}))
             why, note = hook.toolchain_refusal("m4pro-48", want, None, align=False)
             self.assertIsNone(why, "no answer from gh past the budget on a busy host admits")
             self.assertIn("on a busy host (load ", note)
@@ -14096,7 +14103,7 @@ class GateTest(unittest.TestCase):
                 why = self.short(small_gate)
                 self.assertIn("RUNNER_JOBS_DISK", why or "", "10 GiB + 5.3 GiB for its own job is not free at 12")
                 free["gib"] = 7.5
-                self.enterContext(mock.patch.object(hook, "disk_run_log", return_value=self.tmp / "no-runs.jsonl"))
+                enter_context(self, mock.patch.object(hook, "disk_run_log", return_value=self.tmp / "no-runs.jsonl"))
                 # under its own 8 GiB peak and the hard floor no small job fits: a full disk, held (DISK_FULL_NO_LISTEN)
                 self.assertEqual(small_gate.low_disk(),
                                  "disk full: under 8 GiB, where no job of this runner fits; reclaiming "
@@ -15807,7 +15814,7 @@ class GateTest(unittest.TestCase):
                 mock.patch.object(gate, "evict_in_background") as cleanup, \
                 mock.patch.dict(os.environ, {hook.DISK_JOB_PEAK_ENV: "20", hook.RUNNER_JOB_DISK_ENV: os.fspath(disk)}):
             self.assertEqual(hook.full_disk_gib(), 15.3)
-            self.enterContext(mock.patch.object(hook, "disk_run_log", return_value=self.tmp / "no-runs.jsonl"))
+            enter_context(self, mock.patch.object(hook, "disk_run_log", return_value=self.tmp / "no-runs.jsonl"))
             full = "disk full: under 15.3 GiB, where no job of this runner fits; reclaiming (DISK_FULL_NO_LISTEN)"
             self.assertEqual(gate.low_disk(), full, "above the hard floor, under the fleet's pause line: held")
             self.assertEqual(cleanup.call_args.args[1], 30.0, "reclaim aims at the runner's floor")
