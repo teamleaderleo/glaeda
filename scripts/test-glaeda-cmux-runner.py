@@ -21101,6 +21101,34 @@ print(json.dumps({{"actions": [{{"kind": "register", "labels": {labels!r}}}]}}))
         with self.sources(None):
             self.assertEqual(self.invoke()["scriptCopy"]["against"], "staged")
 
+    def test_two_stamps_of_one_day_are_ordered_by_commit_time(self) -> None:
+        # Xcode 27.2, 2026-12-01: `fleet runner relabel` staged main 2ea06b4 (04:35Z) beside a copy runner-apply had
+        # staged from an earlier commit that day, and preflight scriptCopy refused every label plan on those hosts.
+        self.staged_copy(["self-hosted"], source="f" * 40)
+        stamp = self.home / cr.STAGED_DIR / cr.SOURCE_STAMP
+        stamp.write_text(json.dumps({"by": "glaeda-cmux-runner-fleet", "date": "2026-11-29", "source": "f" * 40,
+                                     "commitTime": "2026-11-29T04:11:40Z"}))
+        newer = {"date": "2026-11-29", "source": "b" * 40, "tag": None, "via": "stamp by fleet runner",
+                 "commitTime": "2026-11-29T04:35:01Z"}
+        with self.sources(newer):
+            self.assertNotIn("scriptCopy", self.invoke())
+        older = {**newer, "commitTime": "2026-11-29T03:00:00Z"}
+        with self.sources(older):
+            self.assertEqual(self.invoke()["scriptCopy"]["state"], "stale")
+        untimed = {**newer, "commitTime": None}
+        with self.sources(untimed):
+            self.assertEqual(self.invoke()["scriptCopy"]["state"], "stale")
+
+    def test_script_source_reads_a_stamps_commit_time(self) -> None:
+        staged = Path(self.tmp.name) / "timed/scripts"
+        staged.mkdir(parents=True)
+        (staged / cr.SOURCE_STAMP).write_text(json.dumps({"date": "2026-12-01", "source": "d" * 40,
+                                                          "commitTime": "2026-12-01T04:35:01Z"}))
+        self.assertEqual(cr.script_source(staged)["commitTime"], "2026-12-01T04:35:01Z")
+        (staged / cr.SOURCE_STAMP).write_text(json.dumps({"date": "2026-12-01", "source": "d" * 40,
+                                                          "commitTime": "noon"}))
+        self.assertIsNone(cr.script_source(staged)["commitTime"])
+
     def test_the_staged_copy_itself_or_an_unstamped_one_is_never_checked(self) -> None:
         scripts = self.home / cr.STAGED_DIR
         scripts.mkdir(parents=True)
