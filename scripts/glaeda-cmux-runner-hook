@@ -5561,7 +5561,9 @@ def export_job_claim(capacity_units: int, taken: dict[str, Any], note: str) -> s
     when there is no $GITHUB_ENV. Returns a note, or ''."""
     if capacity_units > 0:
         whole = (taken.get("class") == EXCLUSIVE_CLASS
-                 and taken.get("units") == capacity_units - int(taken.get("reserve") or 0))
+                 and (taken.get("units") == capacity_units - int(taken.get("reserve") or 0)
+                      # SIGNING_PACK: a packed signer shares the mini only with other signing jobs (SIGNER_TOKEN)
+                      or (taken.get("packed") is True and SIGNER_TOKEN in (taken.get("tokens") or ()))))
     else:
         whole = note.startswith(HOST_LOCK_HELD)  # take_host_lock's own note: never a dedicated runner's, which holds nothing
     target = os.environ.get("GITHUB_ENV")
@@ -9128,6 +9130,8 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
                      "here, so it runs, and the build gets the host when it ends")
         if held and taken_out is not None:
             taken_out.update(units=units, units_total=total, tokens=list(taken), reserve=reserve, **{"class": klass})
+            if packed is not None:  # SIGNING_PACK: export_job_claim still tells the job it holds the key's guard
+                taken_out.update(packed=True)
             if mem_total:
                 taken_out.update(mem_gib=chunks, mem_total_gib=mem_total, need_source=need.source)
         if held and gui_token in taken:
