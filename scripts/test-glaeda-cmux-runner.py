@@ -199,31 +199,39 @@ dest = argv[argv.index("-o") + 1]
 open(dest, "wb").write(open(os.path.join(state, "runner.tar.gz"), "rb").read())
 '''
 
+def gui_service(label: str) -> str:
+    return f"gui/{os.getuid()}/{label}"
+
+
 FAKE_LAUNCHCTL = FAKE_LOG_HEADER + r'''
 argv = sys.argv[1:]
 log("launchctl", argv)
-# launchd's disabled overrides live in disabled.json (labels); bootstrap refuses a disabled one, as launchd does.
+# A service identity includes its domain: GUI agents and system daemons with the same label are independent.
 path = os.path.join(state, "disabled.json")
 disabled = json.load(open(path)) if os.path.exists(path) else []
 if argv[0] == "print-disabled":
     extra = open(os.path.join(state, "print-disabled-extra")).read() if os.path.exists(os.path.join(state, "print-disabled-extra")) else ""
-    print("disabled services = {\n" + extra + "".join(f'\t"{l}" => disabled\n' for l in disabled) + "}"); sys.exit(0)
+    prefix = argv[1] + "/"
+    print("disabled services = {\n" + extra + "".join(
+        f'\t"{service[len(prefix):]}" => disabled\n' for service in disabled if service.startswith(prefix)) + "}"); sys.exit(0)
 if argv[0] in ("enable", "disable"):
-    label = argv[1].rsplit("/", 1)[1]
-    disabled = [l for l in disabled if l != label] + ([label] if argv[0] == "disable" else [])
+    service = argv[1]
+    disabled = [s for s in disabled if s != service] + ([service] if argv[0] == "disable" else [])
     json.dump(disabled, open(path, "w")); sys.exit(0)
-if argv[0] == "bootstrap" and os.path.basename(argv[2])[:-len(".plist")] in disabled:
+if argv[0] == "bootstrap" and argv[1] + "/" + os.path.basename(argv[2])[:-len(".plist")] in disabled:
     print("Bootstrap failed: 5: Input/output error"); sys.exit(5)
-# With loaded.json present, the fake tracks which labels are loaded; otherwise print always says not loaded.
+# With loaded.json present, track complete service targets; otherwise print always says not loaded.
 lpath = os.path.join(state, "loaded.json")
 if os.path.exists(lpath):
     loaded = json.load(open(lpath))
     if argv[0] == "print":
-        sys.exit(0 if argv[1].rsplit("/", 1)[1] in loaded else 113)  # launchctl's "Could not find service"
+        sys.exit(0 if argv[1] in loaded else 113)  # launchctl's "Could not find service"
     if argv[0] == "bootstrap":
-        loaded.append(os.path.basename(argv[2])[:-len(".plist")])
+        service = argv[1] + "/" + os.path.basename(argv[2])[:-len(".plist")]
+        if service not in loaded:
+            loaded.append(service)
     if argv[0] == "bootout":
-        loaded = [l for l in loaded if l != argv[1].rsplit("/", 1)[1]]
+        loaded = [s for s in loaded if s != argv[1]]
     json.dump(loaded, open(lpath, "w"))
 sys.exit(113 if argv[0] == "print" else 0)
 '''
@@ -19349,6 +19357,34 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(sorted((Path(r["runnerDir"]).name, r["state"]) for r in done["runners"]),
                          [("actions-runner-glaeda", "updated"), ("actions-runner-glaeda-2", "updated")])
 
+    def test_launchctl_fixture_keeps_same_label_services_and_overrides_in_their_domains(self) -> None:
+        label = "glaeda.fixture.domain-test"
+        gui = gui_service(label)
+        gui_domain = gui.rsplit("/", 1)[0]
+        system = f"system/{label}"
+        plist = self.home / f"{label}.plist"
+        plist.write_text("fixture")
+        (self.state / "loaded.json").write_text(json.dumps([]))
+        def launch(*args):
+            return cr.run([os.fspath(self.launchctl), *args])[0]
+        self.assertEqual(launch("disable", gui), 0)
+        self.assertIn(label, cr.run([os.fspath(self.launchctl), "print-disabled", gui_domain])[1])
+        self.assertNotIn(label, cr.run([os.fspath(self.launchctl), "print-disabled", "system"])[1])
+        self.assertEqual(launch("bootstrap", gui_domain, os.fspath(plist)), 5)
+        self.assertEqual(launch("bootstrap", "system", os.fspath(plist)), 0)
+        self.assertEqual(launch("print", gui), cr.LAUNCHCTL_NOT_FOUND)
+        self.assertEqual(launch("print", system), 0)
+        self.assertEqual(launch("enable", system), 0)
+        self.assertEqual(launch("bootstrap", gui_domain, os.fspath(plist)), 5)
+        self.assertEqual(launch("enable", gui), 0)
+        self.assertEqual(launch("bootstrap", gui_domain, os.fspath(plist)), 0)
+        self.assertEqual(launch("print", gui), 0)
+        self.assertEqual(launch("bootout", gui), 0)
+        self.assertEqual(launch("print", gui), cr.LAUNCHCTL_NOT_FOUND)
+        self.assertEqual(launch("print", system), 0)
+        self.assertEqual(launch("bootout", system), 0)
+        self.assertEqual(json.loads((self.state / "loaded.json").read_text()), [])
+
     def test_apply_installs_registers_and_is_idempotent(self) -> None:
         receipt = self.invoke("--apply", "--labels", "cmux-extra")
         runner = self.home / "actions-runner-glaeda"
@@ -19522,7 +19558,7 @@ class RunnerTest(unittest.TestCase):
     def test_a_disabled_label_is_enabled_before_bootstrap(self) -> None:
         fake_pw = mock.Mock(pw_dir=os.fspath(self.home))
         label = "com.teamleaderleo.glaeda.cmux-runner"
-        (self.state / "disabled.json").write_text(json.dumps([label]))  # a hand `launchctl disable`, no hold mark
+        (self.state / "disabled.json").write_text(json.dumps([gui_service(label)]))  # a hand `launchctl disable`, no hold mark
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw):
             plan = self.invoke()
             self.assertTrue(self.by_kind(plan)["agent"]["disabled"])
@@ -19552,7 +19588,7 @@ class RunnerTest(unittest.TestCase):
             held = self.home / ".local/state/glaeda/mini-fleet/runner-held/actions-runner-glaeda"
             held.parent.mkdir(parents=True)
             held.write_text("")  # runner_hold: mark, disable, bootout
-            (self.state / "disabled.json").write_text(json.dumps([label]))
+            (self.state / "disabled.json").write_text(json.dumps([gui_service(label)]))
             (self.state / "log.jsonl").unlink()
             receipt = self.invoke("--apply")
             agent = self.by_kind(receipt)["agent"]
@@ -19564,7 +19600,7 @@ class RunnerTest(unittest.TestCase):
             verbs = [e["argv"][0] for e in self.log() if e["tool"] == "launchctl"]
             self.assertNotIn("enable", verbs)
             self.assertNotIn("bootstrap", verbs)
-            self.assertEqual(json.loads((self.state / "disabled.json").read_text()), [label])
+            self.assertEqual(json.loads((self.state / "disabled.json").read_text()), [gui_service(label)])
             held.unlink()  # runner_release: enable, bootstrap, drop the mark; or a later --apply once released
             receipt = self.invoke("--apply")
         self.assertTrue(self.by_kind(receipt)["agent"]["bootstrapped"])
@@ -19585,7 +19621,7 @@ class RunnerTest(unittest.TestCase):
 
     def test_print_disabled_is_read_per_exact_label(self) -> None:
         fake_pw = mock.Mock(pw_dir=os.fspath(self.home))
-        (self.state / "disabled.json").write_text(json.dumps(["com.teamleaderleo.glaeda.cmux-runner.1"]))
+        (self.state / "disabled.json").write_text(json.dumps([gui_service("com.teamleaderleo.glaeda.cmux-runner.1")]))
         (self.state / "print-disabled-extra").write_text(
             '\t"com.teamleaderleo.glaeda.cmux-runner" => enabled\n\t"com.teamleaderleo.glaeda.cmux-runner.2" => true\n')
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw):
@@ -19602,11 +19638,11 @@ class RunnerTest(unittest.TestCase):
         fake_pw = mock.Mock(pw_dir=os.fspath(self.home))
         label = "com.teamleaderleo.glaeda.cmux-runner"
         (self.state / "loaded.json").write_text("[]")
-        (self.state / "disabled.json").write_text(json.dumps([label]))
+        (self.state / "disabled.json").write_text(json.dumps([gui_service(label)]))
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw):
             first = self.invoke("--apply", "--labels", "ram48")  # a hand disable: enabled, then started
             self.assertTrue(self.by_kind(first)["agent"]["wasDisabled"])
-            self.assertEqual(json.loads((self.state / "loaded.json").read_text()), [label])
+            self.assertEqual(json.loads((self.state / "loaded.json").read_text()), [gui_service(label)])
             held = self.home / ".local/state/glaeda/mini-fleet/runner-held/actions-runner-glaeda"
             held.parent.mkdir(parents=True)
             held.write_text("")  # marked held, but still loaded (a hold whose bootout did not take)
@@ -19629,7 +19665,7 @@ class RunnerTest(unittest.TestCase):
         label = "com.teamleaderleo.glaeda.cmux-runner"
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw):
             self.invoke("--apply", "--labels", "ram48")
-            (self.state / "disabled.json").write_text(json.dumps([label]))
+            (self.state / "disabled.json").write_text(json.dumps([gui_service(label)]))
             with mock.patch.object(cr, "xcode_present", return_value=True):
                 receipt = self.invoke("--apply", "--manifest", self.manifest(), "--member", "mini-std",
                                       "--name", "mini-test-glaeda")
@@ -19639,7 +19675,7 @@ class RunnerTest(unittest.TestCase):
 
     def test_a_failed_enable_fails_the_agent_step(self) -> None:
         fake_pw = mock.Mock(pw_dir=os.fspath(self.home))
-        (self.state / "disabled.json").write_text(json.dumps(["com.teamleaderleo.glaeda.cmux-runner"]))
+        (self.state / "disabled.json").write_text(json.dumps([gui_service("com.teamleaderleo.glaeda.cmux-runner")]))
         make_executable(self.launchctl, FAKE_LAUNCHCTL.replace(
             'if argv[0] in ("enable", "disable"):', 'if argv[0] == "enable":\n    print("denied"); sys.exit(1)\nif argv[0] in ("enable", "disable"):'))
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw):
@@ -22002,7 +22038,7 @@ class DedicatedRunnerTest(unittest.TestCase):
         # the manifest drops the watch loop and an env key: the agent this install wrote and the key both go
         trimmed = {k: v for k, v in NIGHTLY.items() if k != "watch"}
         trimmed["env"] = {"PATH": "~/.local/bin"}
-        (self.state / "loaded.json").write_text(json.dumps([label, f"{label}.watch"]))  # both agents run
+        (self.state / "loaded.json").write_text(json.dumps([gui_service(label), gui_service(f"{label}.watch")]))  # both agents run
         env_before = (runner / ".env").read_text()
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw), \
                 mock.patch.object(cr, "runner_busy", return_value=True):
@@ -22010,7 +22046,7 @@ class DedicatedRunnerTest(unittest.TestCase):
                                "--dedicated", "nightly-next", expect=1)
         self.assertEqual(self.by_kind(busy)["register"]["state"], "failed", "never restarted under a job")
         self.assertEqual((runner / ".env").read_text(), env_before)
-        self.assertIn(label, json.loads((self.state / "loaded.json").read_text()))
+        self.assertIn(gui_service(label), json.loads((self.state / "loaded.json").read_text()))
         before = [e for e in self.log() if e["tool"] == "launchctl"]
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw):
             self.invoke("--apply", "--manifest", self.manifest(trimmed), "--member", "mini-std",
@@ -22081,12 +22117,12 @@ class DedicatedRunnerTest(unittest.TestCase):
         self.assertEqual(watch["state"], "failed")
         self.assertTrue((self.home / "Library/LaunchAgents" / f"{label}.watch.plist").exists())
         # bootout_watch itself: True only once launchd says it no longer has the agent
-        (self.state / "loaded.json").write_text(json.dumps([f"{label}.watch"]))
+        (self.state / "loaded.json").write_text(json.dumps([gui_service(f"{label}.watch")]))
         ctx = mock.Mock(uid=os.getuid())
         self.assertTrue(cr.bootout_watch(ctx, f"{label}.watch"))
         make_executable(self.launchctl, FAKE_LAUNCHCTL.replace('if argv[0] == "bootout":',
                                                                'if argv[0] == "bootout" and False:'))
-        (self.state / "loaded.json").write_text(json.dumps([f"{label}.watch"]))
+        (self.state / "loaded.json").write_text(json.dumps([gui_service(f"{label}.watch")]))
         self.assertFalse(cr.bootout_watch(ctx, f"{label}.watch", wait_s=0.3))
         make_executable(self.launchctl, FAKE_LAUNCHCTL)
         (self.state / "loaded.json").unlink()
@@ -22246,7 +22282,7 @@ class DedicatedRunnerTest(unittest.TestCase):
                 mock.patch.object(cr, "SOCKET_PATH_MAX", 4096):
             self.invoke("--apply", "--manifest", write(changed), *args)
         # a relay update while the runner has a job (that may be using it) changes nothing
-        (self.state / "loaded.json").write_text(json.dumps([label, f"{label}.relay"]))
+        (self.state / "loaded.json").write_text(json.dumps([gui_service(label), f"system/{label}.relay"]))
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw), \
                 mock.patch.object(cr, "SOCKET_PATH_MAX", 4096), mock.patch.object(cr, "runner_busy", return_value=True):
             busy = self.invoke("--apply", "--manifest", write(relayed), *args, expect=1)
@@ -22268,7 +22304,7 @@ class DedicatedRunnerTest(unittest.TestCase):
         # the manifest drops lanRelay: the relay agent this install wrote is booted out and removed, even when its
         # plist was deleted by hand while launchd still runs it
         (daemons / f"{label}.relay.plist").unlink()
-        (self.state / "loaded.json").write_text(json.dumps([f"{label}.relay"]))
+        (self.state / "loaded.json").write_text(json.dumps([f"system/{label}.relay"]))
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw):
             dropped = self.invoke("--apply", "--manifest", write(route), *args)
         self.assertEqual(self.by_kind(dropped)["relay"]["state"], "remove")
@@ -22322,7 +22358,7 @@ class DedicatedRunnerTest(unittest.TestCase):
             legacy = agents / f"{label}.relay.plist"
             legacy.write_bytes(b"<plist/>")  # what the old installer wrote
             (daemons / f"{label}.relay.plist").unlink()
-            (self.state / "loaded.json").write_text(json.dumps([f"{label}.relay"]))
+            (self.state / "loaded.json").write_text(json.dumps([gui_service(f"{label}.relay")]))
             moved = self.invoke(*args)
             self.assertEqual(self.by_kind(moved)["relay"]["legacyAgent"], os.fspath(legacy))
             self.assertFalse(legacy.exists())
@@ -22330,8 +22366,8 @@ class DedicatedRunnerTest(unittest.TestCase):
             argvs = [e["argv"] for e in self.log() if e["tool"] == "launchctl"]
             self.assertIn(["bootout", f"gui/{os.getuid()}/{label}.relay"], argvs)
             self.assertIn(["bootstrap", "system", os.fspath(daemons / f"{label}.relay.plist")], argvs)
-            # the fake launchctl tracks labels, not domains: say the gui agent is gone for good
-            (self.state / "loaded.json").write_text("[]")
+            self.assertNotIn(gui_service(f"{label}.relay"), json.loads((self.state / "loaded.json").read_text()))
+            self.assertIn(f"system/{label}.relay", json.loads((self.state / "loaded.json").read_text()))
             again = self.invoke(*args)
             self.assertEqual(self.by_kind(again)["relay"]["state"], "unchanged")
             self.assertNotIn("legacyAgent", self.by_kind(again)["relay"])
@@ -22498,7 +22534,7 @@ class DedicatedRunnerTest(unittest.TestCase):
         changed = {**NIGHTLY, "labels": [*NIGHTLY["labels"], "glaeda-extra"],
                    "admit": ["/usr/bin/python3", "~/nightly-builder/nightly_builder.py", "admit", "--strict"]}
         old_wrapper = wrapper.read_text()
-        (self.state / "loaded.json").write_text(json.dumps(["com.teamleaderleo.glaeda.cmux-runner.dedicated.nightly-next"]))
+        (self.state / "loaded.json").write_text(json.dumps([gui_service("com.teamleaderleo.glaeda.cmux-runner.dedicated.nightly-next")]))
         with mock.patch.object(cr.pwd, "getpwuid", return_value=fake_pw), \
                 mock.patch.object(cr, "runner_busy", return_value=True):
             busy = self.invoke("--apply", "--manifest", self.manifest(changed), "--member", "mini-std",
@@ -23084,6 +23120,181 @@ class RoleDaemonTest(unittest.TestCase):
 
     def label(self, k: int) -> str:
         return f"{cr.LABEL}.{k}"
+
+    def test_failed_headless_switch_retained_gui_file_ownership(self) -> None:
+        agent_plist = cr.agent_plist
+        with mock.patch.dict(os.environ, {cr.ROLE_DAEMON_OFF_ENV: "0"}), \
+                mock.patch.object(cr, "agent_plist", side_effect=lambda ctx: {**agent_plist(ctx), "OldVersion": True}):
+            installed = self.run_instance(2, "--apply")
+        gui = next(a for a in installed["actions"] if a["kind"] == "agent")
+        before = Path(gui["path"]).read_bytes()
+        with mock.patch.object(cr, "root_writes", return_value=True), \
+                mock.patch.object(cr, "ensure_headless_helper", side_effect=OSError("sudo requires a password")):
+            failed = self.run_instance(2, "--apply", expect=1)
+        self.assertTrue(failed["headless"])
+        self.assertEqual(Path(gui["path"]).read_bytes(), before)
+        retained = failed["retainedFileActions"]
+        self.assertEqual([(a["path"], a["ownedSha256"]) for a in retained],
+                         [(gui["path"], gui["ownedSha256"])])
+        receipt_path = self.home / ".local/state/glaeda/cmux-runner/instance-2/receipt.json"
+        self.assertEqual(json.loads(receipt_path.read_text())["retainedFileActions"], retained)
+        with mock.patch.object(cr, "root_writes", return_value=False):
+            retried = self.run_instance(2, "--apply", expect=1)  # the explicit root step is still needed
+        agent = next(a for a in retried["actions"] if a["kind"] == "agent")
+        self.assertEqual(agent["state"], "update", agent)
+        self.assertTrue(agent["applied"])
+        self.assertNotEqual(Path(gui["path"]).read_bytes(), before)
+        self.assertEqual(retried["retainedFileActions"], [])
+
+    def test_retained_file_ownership_never_adopts_changed_missing_unowned_or_current_files(self) -> None:
+        path = self.home / "old-agent.plist"
+        path.write_bytes(b"our old agent")
+        act = {"kind": "agent", "path": os.fspath(path), "owned": True,
+               "ownedSha256": cr.sha256_file(path), "label": self.label(2)}
+        receipt = {"actions": [act]}
+        saved = cr.retained_file_actions(receipt, [])
+        self.assertEqual(saved, [act])
+        self.assertEqual(cr.retained_file_actions({"retainedFileActions": saved}, []), saved)
+        self.assertEqual(cr.retained_file_actions(receipt, [{"kind": "agent", "path": os.fspath(path)}]), [])
+        self.assertEqual(cr.retained_file_actions({"actions": [{**act, "owned": False}]}, []), [])
+        path.write_bytes(b"somebody else's bytes")
+        self.assertEqual(cr.retained_file_actions(receipt, []), [])
+        path.unlink()
+        self.assertEqual(cr.retained_file_actions(receipt, []), [])
+        path.mkdir()
+        self.assertEqual(cr.retained_file_actions(receipt, []), [])
+        path.rmdir()
+        os.mkfifo(path)
+        self.assertEqual(cr.retained_file_actions(receipt, []), [])
+        path.unlink()
+        target = self.home / "symlink-target"
+        target.write_bytes(b"our old agent")
+        path.symlink_to(target)
+        self.assertEqual(cr.retained_file_actions(receipt, []), [])
+
+    def retained_domain_pair(self) -> tuple[Path, Path, Path]:
+        (self.state / "loaded.json").write_text(json.dumps([]))
+        with mock.patch.dict(os.environ, {cr.ROLE_DAEMON_OFF_ENV: "0"}):
+            installed = self.run_instance(2, "--apply")
+        gui = next(a for a in installed["actions"] if a["kind"] == "agent")
+        daemon = self.daemons / f"{self.label(2)}.plist"
+        daemon.write_bytes(Path(gui["path"]).read_bytes())
+        # Model the completed root step, including its permission boundary and loaded daemon.
+        (self.state / "sudoers").write_text(f"{cr.LAUNCHCTL} bootstrap system {daemon}")
+        self.assertEqual(cr.run([os.fspath(self.sudo), "-n", cr.LAUNCHCTL, "bootstrap", "system", os.fspath(daemon)])[0], 0)
+        self.assertEqual(set(json.loads((self.state / "loaded.json").read_text())),
+                         {gui_service(self.label(2)), f"system/{self.label(2)}"})
+        receipt_path = self.home / ".local/state/glaeda/cmux-runner/instance-2/receipt.json"
+        receipt = json.loads(receipt_path.read_text())
+        receipt["headless"] = True
+        receipt["retainedFileActions"] = [gui]
+        receipt["actions"] = [a for a in receipt["actions"] if a["kind"] != "agent"] + [
+            {**gui, "path": os.fspath(daemon), "ownedSha256": cr.sha256_file(daemon)}]
+        receipt_path.write_text(json.dumps(receipt))
+        directory = Path(next(a for a in installed["actions"] if a["kind"] == "dir")["path"])
+        return Path(gui["path"]), daemon, directory
+
+    def test_retained_agents_uninstall_both_domains(self) -> None:
+        gui, daemon, directory = self.retained_domain_pair()
+        domains = []
+        bootout = cr.bootout
+        def unload(ctx):
+            domains.append(ctx.headless)
+            return bootout(ctx)
+        with mock.patch.object(cr, "bootout", side_effect=unload):
+            self.run_instance(2, "--uninstall", "--apply")
+        self.assertEqual(domains, [True, False])
+        self.assertEqual(json.loads((self.state / "loaded.json").read_text()), [])
+        self.assertEqual(json.loads((self.state / "runners.json").read_text())["runners"], [])
+        self.assertFalse(gui.exists())
+        self.assertFalse(daemon.exists())
+        self.assertFalse(directory.exists())
+
+    def test_retained_agents_failed_bootout_keeps_both_files_and_directory(self) -> None:
+        gui, daemon, directory = self.retained_domain_pair()
+        bootout = cr.bootout
+        with mock.patch.object(cr, "bootout", side_effect=lambda ctx: bootout(ctx) if ctx.headless else False):
+            self.run_instance(2, "--uninstall", "--apply", expect=1)
+        self.assertEqual(json.loads((self.state / "loaded.json").read_text()), [gui_service(self.label(2))])
+        self.assertTrue(json.loads((self.state / "runners.json").read_text())["runners"])
+        self.assertTrue(gui.exists())
+        self.assertTrue(daemon.exists())
+        self.assertTrue(directory.exists())
+
+    def test_retained_agents_changed_loaded_gui_keeps_daemon_and_directory(self) -> None:
+        gui, daemon, directory = self.retained_domain_pair()
+        gui.write_bytes(b"changed by somebody else")
+        with mock.patch.object(cr, "bootout", wraps=cr.bootout) as boot:
+            self.run_instance(2, "--uninstall", "--apply", expect=1)
+        boot.assert_not_called()
+        self.assertEqual(gui.read_bytes(), b"changed by somebody else")
+        self.assertTrue(daemon.exists())
+        self.assertTrue(directory.exists())
+
+    def test_retained_agents_unowned_loaded_gui_keeps_daemon_and_directory(self) -> None:
+        gui, daemon, directory = self.retained_domain_pair()
+        receipt_path = self.home / ".local/state/glaeda/cmux-runner/instance-2/receipt.json"
+        receipt = json.loads(receipt_path.read_text())
+        receipt["retainedFileActions"][0]["owned"] = False
+        receipt_path.write_text(json.dumps(receipt))
+        with mock.patch.object(cr, "bootout", wraps=cr.bootout) as boot:
+            self.run_instance(2, "--uninstall", "--apply", expect=1)
+        boot.assert_not_called()
+        self.assertTrue(gui.exists())
+        self.assertTrue(daemon.exists())
+        self.assertTrue(directory.exists())
+
+    def test_retained_agents_absent_loaded_gui_keeps_daemon_and_directory(self) -> None:
+        gui, daemon, directory = self.retained_domain_pair()
+        gui.unlink()
+        with mock.patch.object(cr, "bootout", wraps=cr.bootout) as boot:
+            self.run_instance(2, "--uninstall", "--apply", expect=1)
+        boot.assert_not_called()
+        self.assertTrue(daemon.exists())
+        self.assertTrue(directory.exists())
+
+    def test_retained_agent_removal_never_hashes_unproven_or_nonregular_files(self) -> None:
+        path = self.home / "other-agent"
+        digest = cr.hashlib.sha256(b"owned").hexdigest()
+        path.write_bytes(b"owned")
+        with mock.patch.object(cr, "sha256_file", side_effect=AssertionError("unproven read")):
+            self.assertEqual(cr.owned_agent_removal_state(path, None)[0], "kept")
+        path.unlink()
+        os.mkfifo(path)
+        with mock.patch.object(cr, "sha256_file", side_effect=AssertionError("FIFO read")):
+            self.assertEqual(cr.owned_agent_removal_state(path, digest)[0], "kept")
+        path.unlink()
+        target = self.home / "agent-target"
+        target.write_bytes(b"owned")
+        path.symlink_to(target)
+        with mock.patch.object(cr, "sha256_file", side_effect=AssertionError("symlink read")):
+            self.assertEqual(cr.owned_agent_removal_state(path, digest)[0], "kept")
+        path.unlink()
+        path.mkdir()
+        with mock.patch.object(cr, "sha256_file", side_effect=AssertionError("directory read")):
+            self.assertEqual(cr.owned_agent_removal_state(path, digest)[0], "kept")
+
+    def test_retained_agents_system_query_preserves_unprivileged_not_found_and_ambiguity(self) -> None:
+        ctx = mock.Mock(sandbox=False, headless=True, label="glaeda.test")
+        for codes, want, calls in (([cr.LAUNCHCTL_NOT_FOUND], False, 1), ([0], True, 1),
+                                   ([1, cr.LAUNCHCTL_NOT_FOUND], False, 2), ([1, 1], True, 2)):
+            with self.subTest(codes=codes), mock.patch.object(cr, "run", side_effect=[(code, "") for code in codes]) as run:
+                self.assertEqual(cr.service_may_run(ctx), want)
+                self.assertEqual(run.call_count, calls)
+                self.assertEqual(run.call_args_list[0].args[0], [cr.LAUNCHCTL, "print", "system/glaeda.test"])
+                if calls == 2:
+                    self.assertEqual(run.call_args_list[1].args[0][:2], [cr.SUDO, "-n"])
+
+    def test_retained_agents_daemon_remove_failure_keeps_registration_and_directory(self) -> None:
+        gui, daemon, directory = self.retained_domain_pair()
+        run = cr.run
+        def fail_rm(argv, *args, **kwargs):
+            return (1, "permission refused") if "/bin/rm" in argv else run(argv, *args, **kwargs)
+        with mock.patch.object(cr, "run", side_effect=fail_rm):
+            doc = self.run_instance(2, "--uninstall", "--apply", expect=1)
+        self.assertTrue(daemon.exists())
+        self.assertTrue(directory.exists())
+        self.assertEqual(next(a for a in doc["actions"] if a["kind"] == "deregister")["state"], "failed")
 
     def test_only_gateway_and_small_runners_are_role_daemons(self) -> None:
         for gateway, small, extra, want in ((True, False, {}, True), (False, True, {}, True), (False, False, {}, False),
