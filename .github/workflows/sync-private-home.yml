@@ -1,0 +1,55 @@
+name: Sync private home
+
+# Runs only in the private home: it fast-forwards its main to this repository's public main. While agents still push
+# here, the private home follows within minutes, and its own push (a deploy key, which starts workflows, unlike
+# GITHUB_TOKEN) runs release.yml there. It never forces: a main that went its own way fails the run instead.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-private-home
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'manaflow-ai/cmux-ci'
+    runs-on: cmux-fleet-linux-x64
+    timeout-minutes: 10
+    steps:
+      - name: Fast-forward main
+        env:
+          SYNC_KEY: ${{ secrets.SYNC_PUSH_DEPLOY_KEY }}
+          PUBLIC: https://github.com/teamleaderleo/glaeda.git
+        run: |
+          set -euo pipefail
+          test -n "$SYNC_KEY" || { echo "::error::secret SYNC_PUSH_DEPLOY_KEY is not set"; exit 1; }
+          up=$(git ls-remote "$PUBLIC" refs/heads/main | cut -f1)
+          test -n "$up" || { echo "::error::could not read the public main"; exit 1; }
+          key="$RUNNER_TEMP/sync-key"
+          (umask 077; printf '%s\n' "$SYNC_KEY" > "$key")
+          trap 'rm -f "$key"' EXIT
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
+          private="git@github.com:$GITHUB_REPOSITORY.git"
+          here=$(git ls-remote "$private" refs/heads/main | cut -f1)
+          echo "public main $up, private main ${here:-none}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$up" = "$here" ]; then
+            echo "mains equal" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git init -q "$RUNNER_TEMP/sync.git" --bare
+          cd "$RUNNER_TEMP/sync.git"
+          git fetch -q "$PUBLIC" "+refs/heads/main:refs/heads/main"
+          if [ -n "$here" ]; then
+            git fetch -q "$private" "+refs/heads/main:refs/remotes/private/main"
+            git merge-base --is-ancestor refs/remotes/private/main refs/heads/main || {
+              echo "::error::the private main ($here) is not behind the public main ($up); nothing pushed"; exit 1; }
+          fi
+          git push -q "$private" "refs/heads/main:refs/heads/main"
+          echo "pushed $up" >> "$GITHUB_STEP_SUMMARY"
