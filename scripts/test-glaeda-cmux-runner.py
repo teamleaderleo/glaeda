@@ -14264,6 +14264,59 @@ class GateTest(unittest.TestCase):
             self.assertIsNone(gate.low_disk(), "an unreadable record holds nothing")
             self.assertFalse((self.state / hook.OWN_NEED_FILE).exists())
 
+    def test_a_listener_takes_no_job_its_recent_jobs_own_needs_would_refuse(self) -> None:
+        """OWN_NEED_PRETAKE (2026-12-01: a gateway runner took `cmux ios verify` at 12.8 GiB free
+        under its 18.7 GiB own need and refused it at setup, a false red its rerun turned green elsewhere; 27 such reds
+        in 24 h): a listener whose recent jobs all have a learned own peak holds while free disk is under the margin
+        plus the smallest of them, with no refusal first; room, a recent job with no peak, or the off switch lets it
+        listen."""
+        write_hook(self.runner, "exec python3 /hook job-started --min-free-gib 30 --capacity-units 14 --gateway-runner\n")
+        (self.runner / ".runner").write_text(json.dumps({"agentName": "mini-glaeda-14"}))
+
+        def run(job: str, start: float, low: float, runner: str = "mini-glaeda-14") -> dict[str, Any]:
+            return {"schema": hook.JOB_SCHEMA, "event": "completed", "repository": "manaflow-ai/cmux",
+                    "workflow_file": "cmux-ios.yml", "job": job, "runner": runner, "disk_free_start_gib": start,
+                    "disk_free_min_gib": low, "other_runner_jobs": [], "at": 1}
+
+        log = self.tmp / "jobs.jsonl"
+        rows = [run("verify", 40.0, 31.3)] * 3 + [run("big", 60.0, 30.0, "other-runner")] * 3
+        log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        old_log = hook.JOB_LOG
+        hook.JOB_LOG = log
+        self.addCleanup(setattr, hook, "JOB_LOG", old_log)
+        hook._BACKFILL_CACHE.clear()
+        self.assertEqual(hook.own_need_pretake(hook.job_log_tail(), "mini-glaeda-14", 12.8),
+                         {"need_gib": 18.7, "key": "manaflow-ai/cmux/cmux-ios.yml/verify"})
+        self.assertIsNone(hook.own_need_pretake(hook.job_log_tail(), "mini-glaeda-14", 18.7), "room: none")
+        self.assertIsNone(hook.own_need_pretake(hook.job_log_tail(), "nobody", 1.0), "no history here: none")
+        self.assertIsNone(hook.own_need_pretake(hook.job_log_tail(), None, 1.0), "no name: none")
+        gate = hook.Gate(self.runner, os.fspath(self.lock), os.fspath(self.tmp / "none.json"), self.state,
+                         capacity_dir=self.tmp / "capacity")
+        free = {"gib": 12.8}
+        usage = lambda _path: mock.Mock(free=int(free["gib"] * 1024**3))  # noqa: E731
+        notes: list[str] = []
+        with mock.patch.object(hook.shutil, "disk_usage", side_effect=usage), \
+                mock.patch.object(hook, "processes", return_value={}), \
+                mock.patch.object(hook, "gate_log", side_effect=notes.append), \
+                mock.patch.object(gate, "evict_in_background"):
+            why = gate.low_disk() or ""
+            self.assertIn("needs 18.7 GiB free", why)
+            self.assertIn("(OWN_NEED_HOLD)", why)
+            self.assertFalse((self.state / hook.OWN_NEED_FILE).exists(), "held with no refusal first")
+            self.assertEqual([n for n in notes if n.startswith("OWN_NEED_HOLD start")],
+                             ["OWN_NEED_HOLD start free_gib=12.8 need_gib=18.7 key=manaflow-ai/cmux/cmux-ios.yml/verify"])
+            (self.tmp / "capacity").mkdir(exist_ok=True)
+            (self.tmp / "capacity" / hook.RUNNER_JOBS_HOLD_OFF_FILE).touch()
+            self.assertIsNone(gate.low_disk(), "the off switch")
+            (self.tmp / "capacity" / hook.RUNNER_JOBS_HOLD_OFF_FILE).unlink()
+            self.assertIn("OWN_NEED_HOLD", gate.low_disk() or "")
+            free["gib"] = 19.0
+            self.assertIsNone(gate.low_disk(), "room for its smallest own need: listening")
+            free["gib"] = 12.8
+            log.write_text(log.read_text() + json.dumps(run("new-job", 40.0, 39.0)) + "\n")
+            hook._BACKFILL_CACHE.clear()
+            self.assertIsNone(gate.low_disk(), "a recent job with no learned peak is never refused: listening")
+
     def test_a_disk_refusal_holds_a_gateway_listener_too(self) -> None:
         """GATEWAY_OWN_NEED_HOLD (cmux21-glaeda-15, 2026-11-30 17:58-18:25Z: three `cmux ios verify` jobs refused at
         16.6 GiB free under a 20.5 GiB own need, each taken by the same mac-gateway listener): JOB_DISK_OWN_NEED refuses

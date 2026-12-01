@@ -3257,6 +3257,40 @@ def own_need_record(state_dir: Path | None, need_gib: float, key: str, now: floa
         os.replace(tmp, path)
 
 
+# OWN_NEED_PRETAKE (2026-12-01, goal ci-false-reds-under-half-pct): OWN_NEED_HOLD holds a listener only after a
+# JOB_DISK_OWN_NEED refusal, and only OWN_NEED_HOLD_S, so a mini whose reclaim frees nothing still turned one job red
+# per bound: in 11-30 09Z..12-01 09Z, 27 "Set up runner" reds were such refusals, each green on its rerun elsewhere
+# (a gateway runner's `cmux ios verify` taken at 12.8 GiB free under its 18.7 GiB own need, reclaim freed -0.3 GiB; a
+# pool runner's ios-simulator-build taken at 16.5 GiB under 27.4 GiB, freed -0.7 GiB). The
+# listener already knows those needs before it takes a job: they are this runner's own recent jobs' learned peaks in the
+# job log, the same numbers job-started refuses on. So a listener whose recent jobs all have a learned own peak, and
+# whose free disk is under the margin plus the smallest of them, takes no job: whichever of its jobs came would be
+# refused at setup. It reclaims meanwhile and listens again once the smallest fits; a recent job with no learned peak
+# (job-started never refuses it) or no history keeps it listening. Holds like OWN_NEED_HOLD (same off switch, same
+# countable start and end lines), with no time bound: past one, every job it took was refused anyway.
+OWN_NEED_PRETAKE = "OWN_NEED_PRETAKE"
+OWN_NEED_PRETAKE_RECENT = 20  # this runner's newest completed jobs whose kinds it expects next
+
+
+def own_need_pretake(records: list[dict[str, Any]], runner: str | None, free: float | None) -> dict[str, Any] | None:
+    """OWN_NEED_PRETAKE: {need_gib, key} when free disk is under RUNNER_JOBS_FLOOR_GIB plus the smallest learned own
+    peak (learned_job_peaks, own_writes, as job_disk_own_refusal reads it) of this runner's recent jobs, every one of
+    which has such a peak, else None."""
+    if not runner or free is None:
+        return None
+    keys = [key for record in records
+            if record.get("event") == "completed" and record.get("runner") == runner and (key := _job_key(record))]
+    keys = keys[-OWN_NEED_PRETAKE_RECENT:]
+    if not keys:
+        return None
+    peaks = learned_job_peaks(records, own_writes=True)
+    if any(key not in peaks for key in keys):
+        return None
+    key = min(set(keys), key=lambda k: (peaks[k][0], k))
+    need = round(RUNNER_JOBS_FLOOR_GIB + peaks[key][0], 1)
+    return {"need_gib": need, "key": key} if free < need else None
+
+
 def own_need_held(state_dir: Path | None, free: float | None, now: float | None = None) -> dict[str, Any] | None:
     """OWN_NEED_HOLD: the live refusal record ({need_gib, key, at}) while free disk is under its need, else None. A
     record past OWN_NEED_HOLD_S, unreadable, or met by free disk is removed; free None (unread) only reads it."""
@@ -14733,13 +14767,17 @@ class Gate:
         return None
 
     def own_need_hold(self, path: str, scope: Any) -> float | None:
-        """OWN_NEED_HOLD: the need (GiB) this pool listener holds for after a JOB_DISK_OWN_NEED refusal here, or None.
+        """OWN_NEED_HOLD: the need (GiB) this pool listener holds for after a JOB_DISK_OWN_NEED refusal here, or, with
+        no live refusal, the smallest own need of its recent jobs when free disk is under it (OWN_NEED_PRETAKE), or None.
         A small runner and the off switch never hold; the caller already leaves out the nightly's own listeners, a
-        dedicated builder, a gateway runner and a runner with no disk floor. Logs one line at a hold's start and one
-        at its end."""
+        dedicated builder and a runner with no disk floor. Logs one line at a hold's start and one at its end."""
         record = None
         if not scope.small and runner_jobs_hold_off(self.capacity_dir) is None:
-            record = own_need_held(self.state_dir, free_or_none(path))
+            free = free_or_none(path)
+            record = own_need_held(self.state_dir, free)
+            if record is None:
+                with contextlib.suppress(Exception):  # housekeeping: an unreadable log or name holds nothing
+                    record = own_need_pretake(job_log_tail(), runner_config(self.runner_dir)[0], free)
         self.own_need_edge(path, record)
         return None if record is None else record["need_gib"]
 
