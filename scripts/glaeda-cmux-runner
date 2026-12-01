@@ -1439,6 +1439,13 @@ def day(text: object) -> str | None:
     return found.group(0) if found else None
 
 
+def commit_time(text: object) -> str | None:
+    """A stamp's commitTime (its commit's UTC committer time, YYYY-MM-DDTHH:MM:SSZ), or None: what orders two stamps
+    of one day that name different commits."""
+    text = str(text or "")
+    return text if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", text) else None
+
+
 def script_source(script_dir: Path) -> dict[str, Any] | None:
     """Where this copy of the runner scripts came from: {date, source, tag, via}, or None when unknown.
     Its stamp (written by whoever staged it), else the OTA release it sits in, else its git checkout."""
@@ -1448,7 +1455,8 @@ def script_source(script_dir: Path) -> dict[str, Any] | None:
         stamp = None
     if isinstance(stamp, dict) and day(stamp.get("date")):
         return {"date": day(stamp["date"]), "source": str(stamp.get("source") or "")[:40],
-                "tag": str(stamp.get("tag") or "") or None, "via": f"stamp by {str(stamp.get('by') or '?')[:40]}"}
+                "tag": str(stamp.get("tag") or "") or None, "via": f"stamp by {str(stamp.get('by') or '?')[:40]}",
+                "commitTime": commit_time(stamp.get("commitTime"))}
     try:
         release = json.loads((script_dir.parent.parent / "release.json").read_text())
         found = re.fullmatch(RELEASE_TAG_RE, str(release.get("tag")))
@@ -1489,7 +1497,8 @@ def staged_copy(home: Path) -> dict[str, Any] | None:
     source = script_source(scripts)
     if source is None or source.get("via", "").split(" ", 1)[0] != "stamp":
         return None  # a copy with no stamp vouches for nothing newer
-    return {"date": source["date"], "source": source.get("source") or "", "scripts": scripts}
+    return {"date": source["date"], "source": source.get("source") or "", "scripts": scripts,
+            "commitTime": source.get("commitTime")}
 
 
 def has_commit(checkout: Path, ancestor: str, head: str) -> bool | None:
@@ -1508,7 +1517,9 @@ def has_commit(checkout: Path, ancestor: str, head: str) -> bool | None:
 
 def older_than_staged(own: dict[str, Any] | None, staged: dict[str, Any]) -> bool:
     """This copy is older than the fleet's staged copy: unknown origin, an earlier day, or the same day without the
-    staged commit in its history (a ~/glaeda checkout left detached at an older commit of that day)."""
+    staged commit in its history (a ~/glaeda checkout left detached at an older commit of that day), or, for two
+    stamps of one day that both carry commitTime, the earlier commit (Xcode 27.2, 2026-12-01: `fleet runner relabel`
+    staged main 2ea06b4 beside a copy runner-apply staged from an earlier commit that day, and every plan refused)."""
     if own is None or own["date"] < staged["date"]:
         return True
     if own["date"] > staged["date"]:
@@ -1517,7 +1528,9 @@ def older_than_staged(own: dict[str, Any] | None, staged: dict[str, Any]) -> boo
         return False
     if own.get("via") == "git":
         return has_commit(SCRIPT_DIR.parent, staged["source"], own.get("source") or "") is not True
-    return True  # two stamps of one day naming different commits: nothing here says which is newer
+    if own.get("commitTime") and staged.get("commitTime") and own["commitTime"] != staged["commitTime"]:
+        return own["commitTime"] < staged["commitTime"]  # UTC ISO strings sort as times
+    return True  # two stamps of one day naming different commits, no times: nothing here says which is newer
 
 
 def copy_check(ctx: Context) -> dict[str, Any] | None:

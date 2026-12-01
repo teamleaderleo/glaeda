@@ -4475,12 +4475,30 @@ APPLY_DRAIN_IDLE_MAX_S = float(os.environ.get("GLAEDA_APPLY_DRAIN_IDLE_MAX_S") o
 APPLY_DRAIN_STALE = "APPLY_DRAIN_STALE"
 
 
+# HIDDEN_ACCOUNT_NO_MEASURE_DRAIN (2026-12-01, Leo: "i thought every mac was able to run gui tests they all should";
+# cmuxterm-hq RFD 0106, no CI job holds a whole Mac): a runner under a hidden GUI account's home (HIDDEN_ACCOUNT_HOME,
+# `fleet gui-ci-users`: hq-app-probe, hq-two-mac-a and -b, the per-Mac GUI runners) runs as that macOS user in its own
+# GUI session, so cmux-ci's drain of the build user's runners for a measurement, a simulator step or a GUI grant
+# holds it off for nothing. On 2026-12-01 cmux12s's hq-app-probe, app_gui's lead, stopped listening at 03:38Z and
+# 03:57Z for "cmux-ci lend drain: a measurement waits for this mini" and, the marker re-armed each time its bound
+# lifted it, read offline on GitHub from then on while one cmux24 runner carried every GUI probe. cmux-ci's worker no
+# longer writes that marker there (cmuxterm-hq worker runner_pause.go hiddenAccountsOutsideDrain); this gate ignores
+# one an older worker writes, and the host-level pause, the same way. A hand or apply drain still holds it.
+HIDDEN_ACCOUNT_HOME = re.compile(r"/Users/cmuxci-gui-[0-9]+")
+
+
+def hidden_account_runner_dir(runner_dir: Path) -> bool:
+    """Whether runner_dir sits directly under a hidden GUI account's home (HIDDEN_ACCOUNT_NO_MEASURE_DRAIN)."""
+    return HIDDEN_ACCOUNT_HOME.fullmatch(os.path.normpath(os.fspath(runner_dir.parent))) is not None
+
+
 def runner_drain(runner_dir: Path, now: float, fleet_dir: str | None = None) -> str | None:
     """Why this runner is draining (RUNNER_DRAIN, or HOST_RUNNER_PAUSE on any runner but the nightly slot), or None:
-    no marker, an expired one, or one that cannot be read. A gateway runner never drains for cmux-ci's measurement
-    pause (GATEWAY_NO_MEASURE_DRAIN)."""
+    no marker, an expired one, or one that cannot be read. A gateway runner (GATEWAY_NO_MEASURE_DRAIN) and a hidden
+    GUI account's runner (HIDDEN_ACCOUNT_NO_MEASURE_DRAIN) never drain for cmux-ci's measurement pause."""
     doc = runner_drain_doc(runner_dir, now) or host_runner_pause_for(runner_dir, now, fleet_dir)
-    if doc is not None and doc.get("by") == CMUX_CI_DRAIN_BY and gateway_runner_dir(os.fspath(runner_dir)):
+    if doc is not None and doc.get("by") == CMUX_CI_DRAIN_BY and (
+            gateway_runner_dir(os.fspath(runner_dir)) or hidden_account_runner_dir(runner_dir)):
         doc = None
     return None if doc is None else f"draining for {str(doc.get('reason') or 'glaeda-cmux-runner --apply')[:200]}"
 

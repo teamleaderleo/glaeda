@@ -5968,6 +5968,56 @@ def controller_green_rollup(doc: object, sha: str) -> list[dict] | None:
     return nodes
 
 
+# LAND_ROLLUP_SETTLED (2026-12-01). LAND_ROLLUP_READY judges a checks wait at once only on a head the controller calls
+# all green, and every cmux head carries a context that is never green while it lands: the HQ advisory status
+# `next-autoland / verdict` (pending for hours: "did not judge this head within 60m"), a cancelled `warn` or
+# `risk evidence` run, a base-red `pr pipeline / linux` land_judge excuses. So the fast path almost never fired: on
+# the land host, 2026-11-22..30, of 123 merged cmux PRs with a judgment before their last check finished, 5 were judged
+# on the check-completed event and 2 on a green rollup; 23 waited for their wait's timer (checks_woke, a median
+# 20.1 min after the last check, p90 42 min) and 46 for the copy's re-read (fp_moved, 4.7 min, p90 17 min).
+# All five timer-woken heads read back (cmux#70755, #59158, #61023, #62216, #63578) held `next-autoland / verdict`
+# pending. land_judge never waits for it (engine.py ADVISORY_STATUS_PREFIXES, OWN_STATUSES) nor for an unfinished
+# advisory run (advisory_unfinished). A settled head is one where nothing land_judge waits for is unfinished, red or
+# not: the queue asks land_judge then, on its own live read (LAND_EVENT_LIVE), and land_judge decides. It is a
+# trigger only, never a snapshot: controller_green_rollup alone is ever handed to land_judge as its rollup.
+LAND_SETTLED_STATUS_PREFIXES = ("next-autoland / ",)  # land_judge ADVISORY_STATUS_PREFIXES
+LAND_SETTLED_OWN_STATUSES = frozenset({"land-judge", "merge-hold"})  # land_judge OWN_STATUSES: its output, not input
+
+
+def controller_settled(doc: object, sha: str) -> bool | None:
+    """Whether the controller rollup DOC of SHA says nothing land_judge waits for is still unfinished there
+    (LAND_ROLLUP_SETTLED): True when every check run's newest attempt (per app, suite and name) has completed, whatever
+    its conclusion, except one still queued or running whose name is advisory (LANDABLE_ADVISORY), and no commit status
+    is pending except an HQ advisory one (LAND_SETTLED_STATUS_PREFIXES) or land_judge's own. False when another is
+    unfinished; None when the rollup cannot say (incomplete, another commit's, empty, a malformed entry)."""
+    if not isinstance(doc, dict) or doc.get("complete") is not True or str(doc.get("sha") or sha).lower() != sha:
+        return None
+    runs = (doc.get("check_runs") or {}).get("check_runs") if isinstance(doc.get("check_runs"), dict) else None
+    statuses = (doc.get("status") or {}).get("statuses") if isinstance(doc.get("status"), dict) else None
+    if not isinstance(runs, list) or not isinstance(statuses, list) or not runs + statuses:
+        return None
+    newest: dict[tuple, dict] = {}
+    for run in runs:
+        if not isinstance(run, dict) or not isinstance(run.get("id"), int) or not isinstance(run.get("name"), str):
+            return None
+        suite = run.get("check_suite") if isinstance(run.get("check_suite"), dict) else {}
+        app = run.get("app") if isinstance(run.get("app"), dict) else {}
+        key = (app.get("slug"), suite.get("id"), run["name"])
+        if key not in newest or run["id"] > newest[key]["id"]:
+            newest[key] = run
+    for run in newest.values():
+        if run.get("status") != "completed" and not LANDABLE_ADVISORY.search(run["name"]):
+            return False
+    for st in statuses:
+        if not isinstance(st, dict) or not isinstance(st.get("context"), str):
+            return None
+        context = st["context"]
+        if str(st.get("state") or "").lower() in ("pending", "expected", "") \
+                and not context.startswith(LAND_SETTLED_STATUS_PREFIXES) and context not in LAND_SETTLED_OWN_STATUSES:
+            return False
+    return True
+
+
 def suites_path(root: str, sha: str) -> str:
     return f"{root}/commits/{sha}/check-suites?per_page={PR_REST_SUITE_PAGE}"
 
@@ -11775,7 +11825,7 @@ class Daemon:
                                         settle=self.land_settle,
                                         feed_quiet=self.land_feed_quiet, read_room=self.land_read_room,
                                         feed_done=self.land_feed_done, checks_done=self.land_checks_done,
-                                        rollup_nodes=self.land_rollup_nodes)
+                                        rollup_nodes=self.land_rollup_nodes, rollup_settled=self.land_rollup_settled)
         if executor is not None:
             self.land_queue.dispatch_forwards(executor)
             return
@@ -14592,7 +14642,17 @@ class Daemon:
             # the room controller_rollup_doc asks for: a pass left too little for one rollup ask defers the row (asked
             # next pass, not cached), never caches the None the doc read would return
             raise LandRollupDeferred(sha)  # this pass's LAND_ROLLUP_BUDGET is spent: asked next pass, not cached
-        return controller_green_rollup(self.controller_rollup_doc(f"/repos/{owner}/{repo}", sha), sha)
+        doc = self.controller_rollup_doc(f"/repos/{owner}/{repo}", sha)
+        settled = getattr(self, "land_settled", None)
+        if settled is None or len(settled) > 4096:
+            settled = self.land_settled = {}
+        settled[(key, sha)] = controller_settled(doc, sha)  # the same answer, no second ask (land_rollup_settled)
+        return controller_green_rollup(doc, sha)
+
+    def land_rollup_settled(self, key: str, sha: str) -> bool | None:
+        """controller_settled of the rollup land_rollup_nodes last asked for KEY at SHA (LAND_ROLLUP_SETTLED), taken
+        once; None when it asked none."""
+        return (getattr(self, "land_settled", None) or {}).pop((key, str(sha or "").lower()), None)
 
     @contextlib.contextmanager
     def land_controller_budget(self) -> Iterator[None]:
@@ -17659,9 +17719,13 @@ LAND_WAIT_KINDS = frozenset({"wait_pr", "wait_run"})
 # fingerprint -- is the queue working as designed when a bound ran out, and redundant only when it was a change the
 # verdict provably does not depend on. Counting the two together read as waste and invited a hold that would have
 # delayed every recovery (hq#15832 Fix 120: 171 unmoved judgments, 161 of them a bound running out).
+# Judgments an event asked for, which land_judge makes on its own live read with no snapshot wait (judge). Measured on
+# the land host, 2026-11-22..30: 74 of 769 event judgments sat in a snapshot wait first (snapshot_wait to snapshot_missing:
+# p50 192 s, p90 283 s), the wait that LAND_SNAPSHOT_WAIT bounds for timer and copy judgments, which stay as they are.
+LAND_EVENT_LIVE = frozenset({"checks_done", "rollup_settled"})
 LAND_JUDGE_WHY = frozenset({"queued", "woke", "no_data", "repin", "head_moved", "head_timeout", "checks_woke",
                             "run_done", "comment_seen", "reran", "fp_moved", "data_seen", "stuck_carry", "checks_done",
-                            "rollup_ready", ""})
+                            "rollup_ready", "rollup_settled", ""})
 LAND_JUDGE_DUE = frozenset({"queued", "woke", "no_data", "repin", "head_timeout", "checks_woke", "stuck_carry"})
 LAND_WAIT_STUCK = 4 * 3600.0
 # The rest of the waits land_judge names never count toward LAND_STREAK_STOP either: a review still running
@@ -21082,6 +21146,7 @@ class LandQueue:
                  feed_done: Callable[[str, str], float | None] | None = None,
                  checks_done: Callable[[str, str], bool | None] | None = None,
                  rollup_nodes: Callable[[str, str], list[dict] | None] | None = None,
+                 rollup_settled: Callable[[str, str], bool | None] | None = None,
                  create_pause: Callable[[float], float] = land_create_pause_until,
                  settle: Callable[[str, str, float], None] | None = None) -> None:
         # (key, merge sha, when) -> write MERGED into the PR's cache entry at this queue's own merge (LAND_MERGE_SETTLES_CACHE)
@@ -21091,6 +21156,9 @@ class LandQueue:
         # (key, head) -> the controller's green rollup of the head as land_judge's nodes, else None (LAND_ROLLUP_JUDGE)
         self.rollup_nodes = rollup_nodes or (lambda key, sha: None)
         self.rollup_seen: dict[tuple[str, str], tuple[float, list[dict] | None]] = {}
+        # (key, head) -> whether the rollup rollup_nodes just asked is settled (LAND_ROLLUP_SETTLED); kept beside it
+        self.rollup_settled = rollup_settled or (lambda key, sha: None)
+        self.settled_seen: dict[tuple[str, str], bool | None] = {}
         # (key, head) -> when the feed last said a check finished at the head, and whether the controller's rollup
         # shows every check run there completed (LAND_EVENT_JUDGE). None: no feed here, so no event judges.
         self.feed_done = feed_done or (lambda key, sha: None)
@@ -25332,6 +25400,13 @@ class LandQueue:
                     self.count("rollup_ready")
                     self.history(e, "rollup_ready", head=head[:12])
                     self.save(e)
+            elif kind == "pr" and self.rollup_settled_ready(e, head):
+                # not green, but nothing land_judge waits for is unfinished (LAND_ROLLUP_SETTLED): it judges live now
+                if self.judge(e, head, fp, counts=False, why="rollup_settled"):
+                    e["rollupReady"] = {"head": head, "at": self.now}
+                    self.count("rollup_settled")
+                    self.history(e, "rollup_settled", head=head[:12])
+                    self.save(e)
             elif kind != "pr" or w.get("sha") != head:
                 self.wait_running(e, head, fp)
             elif w.get("rerun"):
@@ -25714,6 +25789,21 @@ class LandQueue:
             return False
         return self.rollup_green(e["key"], head) is not None
 
+    def rollup_settled_ready(self, e: dict, head: str) -> bool:
+        """rollup_ready's ask, for a head the controller does not call green but whose rollup is settled: nothing
+        land_judge waits for is unfinished there (LAND_ROLLUP_SETTLED). The same bounds: once per head per
+        LAND_VERDICT_KEEP (rollupReady), and only after the feed showed something for the PR since the last verdict.
+        No ask of its own: it reads what rollup_green's last ask said (settled_seen)."""
+        last = e.get("rollupReady") or {}
+        if not head or (last.get("head") == head and self.now - float(last.get("at") or 0) < LAND_VERDICT_KEEP):
+            return False
+        at = (e.get("explain") or {}).get("at")
+        if isinstance(at, (int, float)) and not isinstance(at, bool) and self.feed_quiet(e["key"], head, at):
+            return False
+        if self.rollup_green(e["key"], head) is not None:
+            return False  # rollup_ready's
+        return self.settled_seen.get((e["key"], str(head).lower())) is True
+
     def feed_holds(self, e: dict, head: str) -> bool:
         """True while E's last wait verdict at HEAD (feedVerdict) still stands because the webhook feed delivered nothing
         for the PR, its head or its branch since that judgment started (feed_quiet), within LAND_FEED_QUIET_MAX of it:
@@ -26074,6 +26164,14 @@ class LandQueue:
         if len(self.rollup_seen) > 4096:
             self.rollup_seen = {kk: v for kk, v in self.rollup_seen.items() if self.now - v[0] < LAND_ROLLUP_SEEN_TTL}
         self.rollup_seen[k] = (self.now, nodes)
+        settled_seen = getattr(self, "settled_seen", None)  # (a stand-in queue may keep none)
+        if settled_seen is not None:
+            if len(settled_seen) > 4096:
+                settled_seen.clear()
+            try:
+                settled_seen[k] = True if nodes is not None else self.rollup_settled(key, k[1])
+            except Exception:  # noqa: BLE001  a trigger only: the timer and the copy paths stand
+                settled_seen[k] = None
         return nodes
 
     def github_snapshot(self, key: str, sha: str) -> tuple[dict | None, str]:
@@ -26916,7 +27014,13 @@ class LandQueue:
                       f"glaeda-gh land {e['repo']}#{e['number']} --sha {sha}")
             return False
         mine = (e.get("snapshotWait") or {}).get("sha") == sha
-        if not mine and not room:
+        if why in LAND_EVENT_LIVE:
+            # an event says the checks just finished: land_judge reads them live now, rather than after a snapshot
+            # wait (LAND_SNAPSHOT_WAIT) for a read that shows the same thing (LAND_EVENT_JUDGE, LAND_ROLLUP_SETTLED)
+            if e.pop("snapshotWait", None) is not None:
+                self.save(e)
+            self.snapshot_waiting.discard(e["key"])
+        elif not mine and not room:
             waits = self.snapshot(e["key"], sha)[1] == "wait"
             if free and waits and self.room_starved(e, sha):
                 waits = False  # judged live on the free worker, as a wait that ran out is (snapshot_wait)
