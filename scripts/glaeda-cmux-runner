@@ -973,6 +973,9 @@ def hook_wrappers(ctx: Context) -> dict[str, bytes]:
         f"export {NO_RUST_GATE_ENV}=0\n"
         if user_entry(ctx) else "") + (
         f"export DEVELOPER_DIR={shlex.quote(os.fspath(Path(xcode_apps[0]) / 'Contents/Developer'))}\n"
+        # the name, resolved through DEVELOPER_DIR: an unset SDKROOT takes the Command Line Tools' SDK (the hook's
+        # POOL_SDKROOT says why)
+        "export SDKROOT=macosx\n"
         if xcode_apps else "")
     home = ctx.home if isinstance(getattr(ctx, "home", None), Path) else Path.home()
     # the gate's default --state-dir and its registration_file()
