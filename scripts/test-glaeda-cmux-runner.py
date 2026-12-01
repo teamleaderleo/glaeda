@@ -25791,6 +25791,41 @@ class StepBackfillTest(unittest.TestCase):
         self.assertIn("light", self.fits())
         self.assertEqual(self.admit()[0], 0)
 
+    def test_fits_why_names_the_term_per_class_left_out(self) -> None:
+        """FITS_WHY: each class left out carries the one term that left it out (2026-12-01 05:0xZ: 10 busy minis read
+        "units beside PR jobs, or no simulator copy" and nothing said which)."""
+        self.hold_units(14 - self.light)  # room for a light step only
+        why: dict[str, str] = {}
+        fits = hook.step_fits(self.capacity, 14, 1, 1, os.fspath(self.dir / "fleet" / "host.lock"),
+                              os.fspath(self.dir / "no-reservation"), self.state, time.time(), why)
+        self.assertIn("light", fits)
+        self.assertNotIn("light", why)
+        self.assertIn(hook.SIMULATOR_STEP_CLASS, why)
+        self.assertEqual(why[hook.SIMULATOR_STEP_CLASS], "not a simulator host")
+        self.assertRegex(why["isolated"], rf"^units: {self.light} of 14 free < \d+ needed \+ \d+ reserved$")
+        self.waiter(8, hook.STEP_BACKFILL_S + 60)
+        why.clear()
+        self.assertEqual(hook.step_fits(self.capacity, 14, 1, 1, os.fspath(self.dir / "fleet" / "host.lock"),
+                                        os.fspath(self.dir / "no-reservation"), self.state, time.time(), why), [])
+        self.assertIn("no step takes a unit until it is admitted", why["light"])
+        self.assertTrue(why["light"].startswith("backfill: "))
+
+    def test_fits_why_names_a_simulator_copy_refusal(self) -> None:
+        with mock.patch.object(hook, "simulator_host", return_value=True), \
+                mock.patch.object(hook, "sim_copies", return_value=2), \
+                mock.patch.object(hook, "sim_copy_room", side_effect=lambda c, *a: "load1 12.0 >= 0.8 x 14 cores"
+                                  if c else None):
+            (self.capacity / f"{hook.SIM_TOKEN}.token").touch()
+            fd = hook.lock_file(self.capacity / f"{hook.SIM_TOKEN}.token", fcntl.LOCK_EX)
+            self.assertIsNotNone(fd)
+            self.held.append(fd)
+            why: dict[str, str] = {}
+            fits = hook.step_fits(self.capacity, 14, 1, 1, os.fspath(self.dir / "fleet" / "host.lock"),
+                                  os.fspath(self.dir / "no-reservation"), self.state, time.time(), why)
+        self.assertNotIn(hook.SIMULATOR_STEP_CLASS, fits)
+        self.assertEqual(why[hook.SIMULATOR_STEP_CLASS],
+                         f"token: {hook.SIM_TOKEN} ({hook.SIM_TOKEN} taken; {hook.SIM_TOKEN}-1: load1 12.0 >= 0.8 x 14 cores)")
+
     def test_old_markers_and_nightly_jobs_keep_the_old_turn(self) -> None:
         self.hold_units(14 - self.light)
         self.waiter(None, 60)  # a hook before STEP_BACKFILL names no need
