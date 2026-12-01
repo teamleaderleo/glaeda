@@ -1758,6 +1758,10 @@ def plan_agents(ctx: Context, actions: list[dict[str, Any]]) -> None:
                        if a.get("kind") == "agent" and a.get("owned")}
     if not ctx.update_only:  # enrollment never retires a service installed by another profile
         actions.extend(stale_agent_actions(ctx, set(agent_names(ctx)), previous_agents))
+    elif ctx.platform == "linux":  # but every profile retires the old name of a unit it installs under its cmux-* name
+        renamed = {legacy_unit_name(label) for label in agent_names(ctx)} - {None}
+        actions.extend(stale_agent_actions(ctx, set(agent_names(ctx)),
+                                           {k: v for k, v in previous_agents.items() if k in renamed}))
         actions.extend(gui_agent_retire_actions(ctx, set(agent_names(ctx))))
     elif ctx.platform == "linux":  # but every profile retires the old name of a unit it installs under its cmux-* name
         renamed = {legacy_unit_name(label) for label in agent_names(ctx)} - {None}
