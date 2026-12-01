@@ -24400,7 +24400,10 @@ class LandQueue:
                     log({"event": "land-unlabel-kept", "key": key, "added": added, "ended": ended})
                     continue
                 argv = land_unlabel_args(str(e["repo"]), str(e["number"]), self.broker_client())
-                got = self.call([gh, *argv], LAND_GH_DEADLINE, None)
+                # The row's lane, as every land write names one: a lane VM's lane-gh refuses a lane-less pr_edit before
+                # the broker sees it ("lease acquisition requires a lane session"). Sent with none, a lane VM's queue failed
+                # every removal (2026-12-01; the stored why kept only the error's tail, lane-gh's tool list). Detector: test_unlabel_on_a_lane_vm_names_the_rows_lane.
+                got = self.call([gh, *argv], LAND_GH_DEADLINE, None, extra=self.lane_env(e))
                 said = f"{got.stderr or ''} {got.stdout or ''}"
                 gone = got.returncode == 0 or "404" in said or "Label does not exist" in said
                 with self.lock:
@@ -27114,11 +27117,14 @@ class LandQueue:
                         if k not in LAND_ENV_TAGS and k != LAND_NOMINATED_ENV})
         env.update(LAND_ENV_TAGS)
         if e is not None:
-            lane = land_lane(e) or (LAND_QUEUE_LANE if self.broker_client() else "")
-            if lane:
-                env[LAND_LANE_ENV] = lane
+            env.update(self.lane_env(e))
             env.update(land_nominated_env(e))  # every step's gh (the merge's land_judge) judges under the nominating path
         return env
+
+    def lane_env(self, e: dict) -> dict[str, str]:
+        """{LAND_LANE_ENV: the lane E's writes name} (land_lane; on a broker host, else the queue's own), or {}."""
+        lane = land_lane(e) or (LAND_QUEUE_LANE if self.broker_client() else "")
+        return {LAND_LANE_ENV: lane} if lane else {}
 
     @staticmethod
     def _run_real(argv: list[str], timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess:
