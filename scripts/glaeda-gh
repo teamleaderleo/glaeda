@@ -18810,7 +18810,7 @@ LAND_FRESH_WAIT = 120.0
 LAND_COMMAND_WAIT_RUN = re.compile(r"\s*glaeda-gh wait run ([\w.-]+/[\w.-]+)/(\d+)((?:\s+--[a-z-]+(?:[ =]\S+)?)*)\s*")
 LAND_COMMAND_WAIT_PR = re.compile(r"\s*glaeda-gh wait pr ([\w.-]+/[\w.-]+)#(\d+)((?:\s+--[a-z-]+(?:[ =]\S+)?)*)\s*")
 LAND_COMMAND_TIMEOUT = re.compile(r"--timeout[ =](\d+)")
-LAND_COMMAND_UNTIL = re.compile(r"--until[ =](green|done|required|merged)\b")
+LAND_COMMAND_UNTIL = re.compile(r"--until[ =](green|done|landable|required|merged)\b")
 # The other half of that same answer: a "command" step that is a rerun, which this queue runs too.
 # land_judge's deferred_daemon_wait answers a head whose `cmux-next path routing` routed the daemon tier with the
 # same-tree cmux-tui deferred with one of two next steps, both carried as a "command" under code `checks_running`:
