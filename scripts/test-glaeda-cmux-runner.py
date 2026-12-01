@@ -95,6 +95,12 @@ os.environ["GLAEDA_RUNNER_GATE_TAILNET"] = "off"
 # turns it on with the load and the feed patched.
 os.environ["CMUX_CI_HOST_LOAD_CAP"] = "off"
 hook = load("glaeda_cmux_runner_hook", HOOK)
+# The controller's authenticated GitHub read (controller_github_read) is tried before every public GitHub read. Tests
+# never reach a real controller: by default it cannot answer, so each read falls back as before; the tests of that
+# route put the real function back (REAL_CONTROLLER_READ).
+REAL_CONTROLLER_READ = (cr.controller_github_read, hook.controller_github_read)
+cr.controller_github_read = lambda *a, **k: None
+hook.controller_github_read = lambda *a, **k: None
 REAL_FIND_DISK = hook.find_disk
 REAL_LEAVE_JOB_WORKSPACE = hook.leave_job_workspace
 
@@ -10983,6 +10989,12 @@ class HostLoadCapTest(unittest.TestCase):
                          "poll left a look running: the next call coalesces into it and does nothing")
 
 
+class FakeControllerAnswer(io.BytesIO):
+    """urlopen's answer from the controller's /v1/github/api route: 200, marked."""
+    status = 200
+    headers = {"X-Cmux-GitHub-Read": "cached"}
+
+
 class StarvedReserveTest(unittest.TestCase):
     """cmux#45614 (STARVED_RESERVE): on 2026-11-17 cmux NEXT DEV's DMG build (glaeda-std-xcode-26.6, a compile: 5
     units) queued 23 min with no std runner listening anywhere. Every std mini had 3 or 4 of 14 units free and the side
@@ -11233,9 +11245,37 @@ class StarvedReserveTest(unittest.TestCase):
             gate.starved_step(units)
         self.assertEqual(hook.starved_reserved(capacity), self.need, "the answer came: held")
 
+    def test_starved_confirm_reads_through_the_controller_and_never_github_then(self) -> None:
+        """cmux14, 2026-11-30 (hq#44388): an anonymous read spent the exit address's 60/h. The controller reads it with
+        its installation token; GitHub's status comes back marked, and a 429's reset quiets the gate as before."""
+        now = 1_800_000_000.0
+        seen = []
+
+        def answer(body=None, code=None, headers=None):
+            def opened(request, timeout):
+                seen.append(request.full_url)
+                self.assertNotIn("api.github.com", request.full_url, "GitHub was read directly")
+                self.assertTrue(request.full_url.endswith("/v1/github/api/repos/manaflow-ai/cmux/actions/jobs/5"))
+                if code is not None:
+                    raise urllib.error.HTTPError(request.full_url, code, "x",
+                                                 {"X-Cmux-GitHub-Read": "fetched", **(headers or {})}, io.BytesIO(b"{}"))
+                return FakeControllerAnswer(json.dumps(body).encode())
+            return mock.patch("urllib.request.urlopen", side_effect=opened)
+        with mock.patch.dict(os.environ, {"CMUX_CI_CONTROLLER": "http://controller.test:18765"}), \
+                mock.patch.object(hook, "controller_github_read", REAL_CONTROLLER_READ[1]):
+            with answer({"status": "queued"}):
+                self.assertEqual(self.REAL_CONFIRM(5, now), (True, None))
+            with answer(code=404):
+                self.assertEqual(self.REAL_CONFIRM(5, now), (False, None))
+            with answer(code=429, headers={"X-RateLimit-Reset": str(int(now + 120))}):
+                self.assertEqual(self.REAL_CONFIRM(5, now), (None, now + 120))
+        self.assertEqual(len(seen), 3)
+
     def test_starved_confirm_reads_the_public_job(self) -> None:
         def answer(body: dict | None = None, code: int | None = None, headers: dict | None = None):
             def opened(request, timeout):
+                if "/v1/github/api/" in request.full_url:  # a controller without the route: read GitHub as before
+                    raise urllib.error.HTTPError(request.full_url, 404, "no route", {}, None)
                 self.assertEqual(request.full_url, "https://api.github.com/repos/manaflow-ai/cmux/actions/jobs/5")
                 if code is not None:
                     raise urllib.error.HTTPError(request.full_url, code, "x", headers or {}, None)
@@ -18553,6 +18593,36 @@ class RunnerTest(unittest.TestCase):
                 with mock.patch.object(cr, "sign_hold_fetch", fetch):
                     self.assertFalse(cr.sign_hold_absent(self.OLD_SHA))
                 self.assertEqual(asked, [list_url], "nothing else is read once the list did not answer 404")
+
+    def test_sign_hold_and_runner_release_read_through_the_controller_first(self) -> None:
+        """The signing hold's runs list and the actions/runner release read through the controller's authenticated
+        route (cmuxterm-hq github_api_read.go); the anonymous read runs only when the controller cannot answer."""
+        urls = []
+
+        def opened(request, timeout):
+            urls.append(request.full_url)
+            return FakeControllerAnswer(b'{"workflow_runs": []}')
+        runs = cr.SIGN_HOLD_RUNS_URL.format(repo=cr.SIGN_HOLD_REPO, workflow="nightly.yml") + "&status=queued&page=1"
+        with mock.patch.dict(os.environ, {"CMUX_CI_CONTROLLER": "http://controller.test:18765"}), \
+                mock.patch.object(cr, "controller_github_read", REAL_CONTROLLER_READ[0]), \
+                mock.patch("urllib.request.urlopen", side_effect=opened), \
+                mock.patch.object(cr, "sign_hold_fetch", side_effect=AssertionError("read GitHub anonymously")):
+            self.assertEqual(cr.sign_hold_read(runs), '{"workflow_runs": []}')
+            ctx = mock.Mock(gh=None)
+            self.assertEqual(cr.gh_json(ctx, "repos/actions/runner/releases/latest", public=True), {"workflow_runs": []})
+        self.assertEqual(urls, [
+            "http://controller.test:18765/v1/github/api/repos/manaflow-ai/cmux/actions/workflows/nightly.yml/runs"
+            "?per_page=100&status=queued&page=1",
+            "http://controller.test:18765/v1/github/api/repos/actions/runner/releases/latest"])
+
+        def no_route(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 404, "no route", {}, None)
+        with mock.patch.dict(os.environ, {"CMUX_CI_CONTROLLER": "http://controller.test:18765"}), \
+                mock.patch.object(cr, "controller_github_read", REAL_CONTROLLER_READ[0]), \
+                mock.patch("urllib.request.urlopen", side_effect=no_route), \
+                mock.patch.object(cr, "sign_hold_fetch", return_value="anon") as anon:
+            self.assertEqual(cr.sign_hold_read(runs), "anon")
+            anon.assert_called_once_with(runs)
 
     def test_sign_hold_fetch_reads_a_status_without_failing_on_it(self) -> None:
         # curl -f turns every status from 400 up into one exit code, so the status read asks curl for the code itself

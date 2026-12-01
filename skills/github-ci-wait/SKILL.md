@@ -23,6 +23,7 @@ controller everything still works by polling, only slower; `cmux-gh budget` says
 
 ```bash
 cmux-gh wait pr OWNER/REPO#N --sha "$(git rev-parse HEAD)"   # until green; 1 at the first failed check
+cmux-gh wait pr OWNER/REPO#N --until landable  # before a merge: done, but advisory checks are not waited for
 cmux-gh wait pr OWNER/REPO#N --until done      # until every check finishes (0 green, 1 red, 4 conflict)
 cmux-gh wait pr OWNER/REPO#N --until required  # only the checks GitHub requires decide (opt-in)
 cmux-gh wait pr OWNER/REPO#N --until merged    # ignores conflicts; 1 if closed without merging
@@ -41,6 +42,12 @@ cmux-gh budget                                 # REST and GraphQL left, the daem
 cmux-gh runners OWNER[/REPO] [--label L] [--json]  # online, busy and idle self-hosted runners per label
 ```
 
+- Waiting to merge, use `--until landable`: it ends 0 once nothing failed and every check that can block
+  passed, leaving out advisory checks nothing requires (a name or workflow ending "(advisory)", the risk tier's
+  `risk evidence`) that are still queued, running or were cancelled by a second event at the head, and names them
+  on a `not waited for` line. land-judge never waits for those either. A compile or test check still pending holds
+  it; a red fails it. `--until done` waits for every check, advisory ones included (2026-12-01: done waits held
+  35 to 60 minutes on queued `warn`, `PR checks (advisory)` and `risk evidence` with 0 failed).
 - `wait` exits 0 on success (or a matching comment), 1 on failure (including a PR closed without
   being merged), 2 on timeout (`--timeout S`, default 3600), 3 when the daemon is down, 4 when the
   PR conflicts with its base, 6 when no CI ever reported on the head, 7 (inconclusive) when `--until done`
