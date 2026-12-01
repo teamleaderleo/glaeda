@@ -1465,7 +1465,10 @@ CMUX_NEXT_DRAIN_HOOK_SHA256 = frozenset({
     "2429497838ad5d2001c90646a8ac361649cb9344023c3f324643a1481adc7c83",
     "47dbc3120d2cbee949e9f5613c48382aeef2a11df9d6929f1d47f304650208b3",
     "09ad14bd4dc22f4947e4fba1902da90420011f083991cb503d1724509112a5e0",
-    "76cf92a66e19a090f45a239642e2eee02807d3c0fc35d4170585c514164a091e",
+    "e50e0c1269fa3080292acb62f9e89f96c0a96c55d7ac723fd68e2e2615579040",
+    "401b1599e667512c99a2c676010b2b37a2c2ae65be2c2c57893c442cd818013d",
+    "23493a0967ca39e9c127c404747777f8e3ce694f1a7590662ebf26194dcc129c",
+    "e60f1cb5fa8426d29351e15ebdb7da7700b3fc2962c5a666904c84747634e2b0",
 })
 CMUX_NEXT_CI_PRESERVED_NAMES = frozenset({
     "SourcePackages", "ModuleCache.noindex", "SDKStatCaches.noindex",
@@ -14781,6 +14784,68 @@ def mounts_over(mount: str, mountinfo: str = "/proc/self/mountinfo") -> collecti
     return collections.Counter(kind for _, parent, point, kind in rows if parent in ids and point != mount)
 
 
+# hosted#1796: three owned OVH boxes filled while glaeda-disk named 45-64 GiB only "under mount points or unmeasured".
+# An owned box shares its one disk with tenants this account's families never size: pool.sh's CI runners
+# (/home/runner, /home/runnerN, /home/ghrun), cmux-vmd's machines and snapshots, docker, and the git mirror. Each is
+# sized as root (`sudo -n du -xs`, bounded) when sudo needs no password, cached OTHER_TENANT_CACHE_S, and named in
+# the gap with its bytes, so the gap says which tenant grew. It never deletes: each tenant has its own cleaner.
+OTHER_TENANT_GLOBS = ("/home/runner", "/home/runner[0-9]*", "/home/ghrun", "/var/lib/cmux-vmd", "/var/lib/docker",
+                      "/var/lib/cmux-git", "/srv/cmux-owned", "/var/lib/lane-data.img")
+OTHER_TENANT_CACHE = HOME / ".cache/glaeda-disk/other-tenants.json"
+OTHER_TENANT_CACHE_S = 6 * 3600
+OTHER_TENANT_DU_TIMEOUT_S = 90
+
+
+def _other_tenant_roots(dev: int) -> list[str]:
+    roots = []
+    for pattern in OTHER_TENANT_GLOBS:
+        for path in sorted(glob.glob(pattern)) if any(c in pattern for c in "*?[") else [pattern]:
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if st.st_dev == dev and not stat.S_ISLNK(st.st_mode) and not Path(HOME).is_relative_to(path):
+                roots.append(path)
+    return roots
+
+
+def _sudo_du_bytes(path: str) -> int | None:
+    try:
+        out = subprocess.run(["sudo", "-n", "timeout", "-k", "5", str(OTHER_TENANT_DU_TIMEOUT_S), "du", "-xsB1", path],
+                             capture_output=True, text=True, timeout=OTHER_TENANT_DU_TIMEOUT_S + 15)
+        return int(out.stdout.split()[0]) if out.returncode == 0 and out.stdout else None
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
+def other_tenant_bytes(fs: "Fs", now: float | None = None) -> list[tuple[str, int]]:
+    """Bytes of each other tenant's root on this filesystem, largest first, runner homes summed as one row."""
+    if DARWIN:
+        return []
+    now = time.time() if now is None else now
+    try:
+        cached = json.loads(OTHER_TENANT_CACHE.read_text())
+        if cached.get("dev") == fs.dev and now - float(cached.get("at", 0)) < OTHER_TENANT_CACHE_S:
+            return [(r, int(b)) for r, b in cached.get("rows", [])]
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    roots = _other_tenant_roots(fs.dev)
+    if not roots or not sudo_reads():
+        return []
+    sizes: dict[str, int] = {}
+    for root in roots:
+        size = _sudo_du_bytes(root)
+        if size is None:
+            continue
+        name = "/home/runner*" if re.fullmatch(r"/home/runner[0-9]*", root) else root
+        sizes[name] = sizes.get(name, 0) + size
+    rows = sorted(((r, b) for r, b in sizes.items() if b >= 2**30), key=lambda rb: -rb[1])
+    with contextlib.suppress(OSError):
+        OTHER_TENANT_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        OTHER_TENANT_CACHE.write_text(json.dumps({"dev": fs.dev, "at": now, "rows": rows}))
+    return rows
+
+
 def linux_gap_residual(fs: "Fs", gap: int, shown: int = 3) -> str:
     """Name a Linux volume's gap by measuring it: open-deleted bytes from /proc with their top holders,
     and the rest as bytes under this filesystem's mount points or unmeasured."""
@@ -14793,6 +14858,11 @@ def linux_gap_residual(fs: "Fs", gap: int, shown: int = 3) -> str:
              + (f" (top holders: {', '.join(f'pid {p} {gib(b).strip()}' for p, b in top)})" if top else "")
              + (f", {denied} pids unreadable" if denied else "")]
     rest = max(0, gap - total)
+    if rest:
+        named = other_tenant_bytes(fs)
+        if named:
+            parts.append("other tenants " + ", ".join(f"{root} {gib(b).strip()}" for root, b in named[:shown + 2]))
+            rest = max(0, rest - sum(b for _, b in named))
     if rest:
         over = mounts_over(fs.mount)
         kinds = ", ".join(f"{n} {k}" for k, n in over.most_common(4))
@@ -16686,6 +16756,47 @@ def acpmux_store_lines() -> list[str]:
             f"(acpmux_store_reclaim takes only {HOME / ACPMUX_SUPERVISED_REL}, the app's daemon; acpmux has no purge command)"]
 
 
+def _proc_age_s(pid: int, proc: Path) -> float | None:
+    """Seconds since pid started, from /proc (None off Linux or when it is gone)."""
+    try:
+        fields = (proc / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+        uptime = float((proc / "uptime").read_text().split()[0])
+        return max(0.0, uptime - int(fields[19]) / os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def cleaner_lock_state(lock: Path, proc: Path = Path("/proc")) -> str:
+    """Who holds the cleaner lock now, read from /proc/locks (never takes the lock).
+
+    hosted#1796: this line used to say "skipped while the hygiene reconciler holds the cleaner lock" on every
+    report, held or not, and a disk-full triage took it as the reason a pressure pass freed nothing."""
+    try:
+        st = lock.stat()
+    except FileNotFoundError:
+        return "the cleaner lock file does not exist yet: nothing holds it"
+    except OSError as err:
+        return f"cleaner lock unreadable: {err.strerror}"
+    try:
+        locks = (proc / "locks").read_text()
+    except OSError:
+        return "cleaner lock holder unknown here (no /proc/locks); a held lock makes the plan wait"
+    want = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    for row in locks.splitlines():
+        parts = row.split()
+        if len(parts) < 6 or "->" in parts or parts[5].lower() != want:
+            continue
+        pid = int(parts[4]) if parts[4].isdigit() else 0
+        try:
+            cmd = (proc / str(pid) / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            cmd = "exited"
+        age = _proc_age_s(pid, proc)
+        aged = f", running {age / 60:.0f} min" if age is not None else ""
+        return f"the cleaner lock is held now by pid {pid} ({cmd[:120] or '?'}{aged}): the plan waits for it"
+    return "the cleaner lock is free now"
+
+
 def owned_elsewhere_lines(now: float | None = None) -> list[str]:
     """The report's 'owned elsewhere' section (see WORKTREE_RECLAIM_STATE_REL)."""
     now = time.time() if now is None else now
@@ -16697,7 +16808,7 @@ def owned_elsewhere_lines(now: float | None = None) -> list[str]:
         out += acpmux_store_lines()
     if (HOME / WORKTREE_RECLAIM_TOOL_REL).is_file():
         tool = os.fspath(HOME / WORKTREE_RECLAIM_TOOL_REL).replace(os.fspath(HOME), "~", 1)
-        out.append(f"  dry run: python3 {tool} plan   (skipped while the hygiene reconciler holds the cleaner lock)")
+        out.append(f"  dry run: python3 {tool} plan   ({cleaner_lock_state(HOME / WORKTREE_RECLAIM_STATE_REL / 'lock')})")
         out.append(f"  apply:   python3 {tool} pressure   (its timer: ai.leo-workspace.hygiene-reconciler)")
     else:
         out.append(f"  worktree_reclaim is not installed here ({HOME / WORKTREE_RECLAIM_TOOL_REL})")

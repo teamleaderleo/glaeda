@@ -21,10 +21,10 @@ jobs:
       matrix:
         include:
           - runner: macos-15
-            private: mac-light
+            private: mac-std
             target: aarch64-apple-darwin
           - runner: ubuntu-24.04
-            private: cmux-linux
+            private: cmux-fleet-linux-x64
             target: x86_64-unknown-linux-gnu
     # manaflow-ai/cmux-ci (private, glaeda's home since 2026-12-01) builds on the org's own runners: private
     # repositories spend no GitHub-hosted minutes
@@ -159,7 +159,7 @@ jobs:
 
   publish:
     needs: build
-    runs-on: ${{ github.repository == 'manaflow-ai/cmux-ci' && 'cmux-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository == 'manaflow-ai/cmux-ci' && 'cmux-fleet-linux-x64' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     if: (github.repository == 'teamleaderleo/glaeda' || github.repository == 'manaflow-ai/cmux-ci') && github.ref == 'refs/heads/main'
     # One group per commit: every push gets its durable release, and a newer push never replaces an
@@ -227,7 +227,7 @@ jobs:
   # scripts/test-delivery-concurrency.py holds the group.
   canary:
     needs: publish
-    runs-on: ${{ github.repository == 'manaflow-ai/cmux-ci' && 'cmux-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository == 'manaflow-ai/cmux-ci' && 'cmux-fleet-linux-x64' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     if: (github.repository == 'teamleaderleo/glaeda' || github.repository == 'manaflow-ai/cmux-ci') && github.ref == 'refs/heads/main'
     concurrency:
