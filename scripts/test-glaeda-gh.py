@@ -50290,6 +50290,28 @@ class AppPoolTest(Base):
             left = self.daemon.batched("pr", app, lambda chunk: sent.append([e["key"] for e in chunk]) or None)
         self.assertEqual((sent, left), ([[e["key"] for e in app]], []), "the login's stop does not hold the App")
 
+    def test_a_login_stop_on_both_buckets_defers_only_what_no_app_answers(self) -> None:
+        """cmux-cp-1, 2026-12-01 00:00Z: "344 pr reads deferred ... the login's REST latch holds until 00:07:59Z"
+        while the App pools had their hour. read_rest hands to_graphql everything after the first entry it cannot
+        admit, and to_graphql deferred all of it on the login's GraphQL stop: one watch no App serves held every App PR
+        behind it. Only that watch is deferred now; the App's PRs are read on its GraphQL this tick."""
+        app = [{"key": f"pr:manaflow-ai/cmux#{i}", "cache": None, "touched": NOW} for i in range(1, 6)]
+        other = [{"key": "pr:o/r#1", "cache": None, "touched": NOW}]
+        sent: list[list[str]] = []
+        fetch = {k: (lambda chunk: sent.append([e["key"] for e in chunk]) or None) for k in ("pr", "comment", "run",
+                                                                                              "head")}
+        with mock.patch.object(self.daemon, "mode", lambda bucket: "stop"), \
+                mock.patch.object(type(self.daemon), "graphql_fetch", new_callable=mock.PropertyMock,
+                                  return_value=fetch):
+            self.daemon.to_graphql(other + app, [])
+            # batched: a non-App chunk ahead of App chunks hands back only itself
+            left = self.daemon.batched("pr", other + app, fetch["pr"])
+        self.assertEqual(sorted(k for k in self.daemon.deferred if k.startswith("pr:")), ["pr:o/r#1"],
+                         "before: all 6 deferred; after: only the watch no App serves")
+        self.assertEqual([k for chunk in sent for k in chunk], [e["key"] for e in app] * 2)
+        self.assertEqual(left, other)
+        self.assertIn("GraphQL is stopped", self.daemon.defer_why["pr"][1])
+
     def test_the_login_pace_never_defers_a_batch_the_app_answers(self) -> None:
         """2026-11-22, one host: the PR batches all went on the App, but the login's head and check-page queries filled
         the minute's 40 points, and 1,242 PR reads sat deferred behind "42 of 40 points this minute"."""

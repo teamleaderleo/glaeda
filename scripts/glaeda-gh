@@ -11462,7 +11462,25 @@ class Daemon:
         is not stopped (and they did not just come from it); the rest go first next tick."""
         came = {e["key"] for e in spilled}
         if self.mode("graphql") == "stop":
-            return self.defer(left, f"REST {self.rest_hold()} and GraphQL is stopped (under its reserve)")
+            # The login's stop holds the login's reads only: what an App's GraphQL answers goes there this tick
+            # (batched lets an App chunk past the login's stop). read_rest hands over everything after the first
+            # entry it could not admit, so one watch no App serves (or one benched node) deferred every App-servable
+            # PR behind it. cmux-cp-1, 2026-12-01 00:00Z: "344 pr reads deferred ... the login's REST latch holds
+            # until 00:07:59Z" while the host's App pools had their hour. Leo: "we litearlly have 20 fuckign quota
+            # goblis. how are our calls not getting shimed".
+            on_app: list[dict] = []
+            for kind in ("pr", "comment", "run", "head"):
+                mine = [e for e in left if e["key"].startswith(kind + ":") and e["key"] not in came]
+                picked = self.app_eligible_by_owner(kind, mine, "graphql") if mine else []
+                if picked:
+                    log({"event": "fallback", "to": "graphql-app", "kind": kind, "entries": len(picked)})
+                    on_app += picked
+                    self.defer(self.batched(kind, picked, self.graphql_fetch[kind]),
+                               f"REST {self.rest_hold()} and the App's GraphQL stopped partway")
+            sent = {e["key"] for e in on_app}
+            rest = [e for e in left if e["key"] not in sent]
+            return self.defer(rest, f"REST {self.rest_hold()} and GraphQL is stopped (under its reserve)") \
+                if rest else None
         held = [e for e in left if e["key"] in came]
         for kind in ("pr", "comment", "run", "head"):
             mine = [e for e in left if e["key"].startswith(kind + ":") and e["key"] not in came]
@@ -12570,8 +12588,13 @@ class Daemon:
                 to_rest += chunk
                 continue
             on_app = bool(self.app_entries_eligible(kind, chunk, "graphql"))
-            if (self.mode("graphql") == "stop" and not on_app) or self.gql_down():
+            if self.gql_down():
                 return to_rest + chunk + [e for c in queue for e in c]
+            if self.mode("graphql") == "stop" and not on_app:
+                # Only this chunk has nowhere to go: one an App answers, queued behind it, still goes this tick (the
+                # chunks are one repository each, so one repo with no App used to hand every App chunk back unread).
+                to_rest += chunk
+                continue
             # The pace is the login's (gql_minute_points counts no App point), so a chunk the App answers is never
             # held by it. One host, 2026-11-22: every PR batch went on the App (12,500 an hour, under 5% spent) while
             # the login's head and check-page queries filled the minute, and 1,242 PR reads sat deferred behind
