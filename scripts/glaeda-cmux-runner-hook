@@ -1110,6 +1110,20 @@ GATEWAY_CAPACITY_WAIT_S = 600.0  # SIGNING_DRAIN_WAIT_S: the longest a nightly s
 # beside a job of every unit).
 EXCLUSIVE_UNITS = 1 << 16
 EXCLUSIVE_CLASS = "exclusive"
+# SIGNING_PACK (Leo, 2026-11-30, ask-27012b7c27: stop holding single minis for jobs when they can pack more without
+# affecting others): a signing job with its own measured row (glaeda-job-needs.json) takes its measured cores and RAM,
+# not the whole mini. Nightly signing jobs use under one core at p90 (11-08..11-21, 14-core minis: publish-nightly
+# 0.2, keep-published-dsyms 0.37, build-sign-notarize-nightly 0.57, generate-nightly-deltas 0.94) yet each took all
+# 14 units. What the whole-mini claim guards stays: no untrusted job runs beside the signing key. The first packed
+# signer drains the mini as before (every unit and exclusive token free), then holds SIGNER_TOKEN shared; while any
+# packed signer holds it, only signing jobs (and the prebuild guest) are admitted, every other runner's gate holds
+# its listener off (Gate.signer_pack_hold, exclusive_claim), and the idle fuzzer stays off (glaeda-idle-warm). The
+# trusted signing listener and the nightly slot keep listening, so sibling signing jobs share the mini instead of
+# each draining one. An explicit class (a promotion lease), the reserved nightly-next-one (PREBUILD_RESERVE) and a
+# job with no measured row keep the whole mini. GLAEDA_SIGNING_PACK=0 turns it off (every signing job whole again).
+SIGNER_TOKEN = "signer"
+SIGNING_PACK_ENV = "GLAEDA_SIGNING_PACK"
+SIGNER_PACK_HOLDS = "packed signing jobs hold this mini; only signing jobs join them (SIGNING_PACK)"
 EXCLUSIVE_CAPACITY_WAIT_S = 300.0  # NIGHTLY_CAPACITY_WAIT_S: the same owned-pool rescue window
 # SIGNING_DRAIN: a nightly signing job on the nightly slot drains a busy mini. cmux's picker sends a nightly-next
 # signing job to a mini's idle nightly slot when no mini is drained (under steady PR load none ever was, so legacy
@@ -1470,6 +1484,18 @@ def job_need(klass: str, job: str, repo: str | None, home_repo: str = DEFAULT_HO
     own_mib = row[1] if row else None
     mib = own_mib if own_mib is not None else (crow[1] if crow else None)
     return Need(cores, math.ceil(mib or 0), source, own_mib is not None)
+
+
+def packed_signing_need(job: str, repo: str | None, home_repo: str = DEFAULT_HOME_REPO, workflow: str = "",
+                        needs: Any = _LOAD) -> Need | None:
+    """SIGNING_PACK: the measured need a signing job packs with, or None when it keeps the whole mini (packing off, not
+    a SIGNING_JOBS pair, a guest repository, or no cores and RAM row of its own)."""
+    if os.environ.get(SIGNING_PACK_ENV, "1").strip() == "0":
+        return None
+    if (workflow, job) not in SIGNING_JOBS or is_guest(repo, home_repo):
+        return None
+    need = job_need("light", job, repo, home_repo, workflow, needs)
+    return need if need.source == "job" and need.own_mib else None
 
 
 def class_need(klass: str, needs: Any = _LOAD) -> Need:
@@ -5580,7 +5606,9 @@ def export_job_claim(capacity_units: int, taken: dict[str, Any], note: str) -> s
     when there is no $GITHUB_ENV. Returns a note, or ''."""
     if capacity_units > 0:
         whole = (taken.get("class") == EXCLUSIVE_CLASS
-                 and taken.get("units") == capacity_units - int(taken.get("reserve") or 0))
+                 and (taken.get("units") == capacity_units - int(taken.get("reserve") or 0)
+                      # SIGNING_PACK: a packed signer shares the mini only with other signing jobs (SIGNER_TOKEN)
+                      or (taken.get("packed") is True and SIGNER_TOKEN in (taken.get("tokens") or ()))))
     else:
         whole = note.startswith(HOST_LOCK_HELD)  # take_host_lock's own note: never a dedicated runner's, which holds nothing
     target = os.environ.get("GITHUB_ENV")
@@ -8806,6 +8834,7 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
     takes it exclusively, so the build worker and our jobs exclude each other; a gateway client takes none,
     GATEWAY_NO_HOST_LOCK), `units` unit files and
     the job class's tokens. Everything is a flock, so a holder that dies releases all of it."""
+    explicit = bool(klass)  # SIGNING_PACK: a class given outright (a promotion lease) keeps what it names
     if klass:  # a class given outright (a ci-step, the fast tier, a console skipper admitted as light) costs its own
         pinned, need = False, class_need(klass)
     else:
@@ -8822,6 +8851,10 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
     if reserve:  # PREBUILD_RESERVE: every token, but R units stay free for the one prebuild guest
         units = total - reserve
         tokens = (*tokens, RESERVE_TOKEN)
+    packed = (packed_signing_need(job, repo, home_repo, workflow)
+              if klass == EXCLUSIVE_CLASS and not explicit and not reserve and not busy and total > 0 else None)
+    if packed is not None:  # SIGNING_PACK: its measured cores and SIGNER_TOKEN (taken below), not the whole mini
+        units, tokens, uses_gui = max(1, min(packed.cores, total)), (), False
     if busy and klass != EXCLUSIVE_CLASS:  # FAST_TIER_BUSY: nothing shared is taken; a signing job never runs busy
         if signing := exclusive_claim(capacity_dir):  # and nothing runs busy beside one (SIGNING_DRAIN)
             return False, f"capacity: {signing}"
@@ -8830,7 +8863,8 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
     mem_total = mem_chunks_total()
     # A 0-unit token class (fast, gateway: thin clients bounded by their tokens, whose gates never look at the shared
     # ledger) takes none, so it never waits behind a waiter for units.
-    chunks = mem_total if klass == EXCLUSIVE_CLASS else mem_chunks(need.mib) if units > 0 else 0
+    chunks = (mem_total if klass == EXCLUSIVE_CLASS and packed is None
+              else mem_chunks(packed.mib if packed is not None else need.mib) if units > 0 else 0)
     if mem_total and total > 0 and klass == PREBUILD_CLASS:  # PREBUILD_RESERVE: its units' share of the RAM
         chunks = min(mem_total, math.ceil(mem_total * units / total))
     elif mem_total and reserve:  # and the reserved signer leaves that share free
@@ -8888,6 +8922,12 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
             if taken_out is not None:
                 taken_out["wants"] = ["units"]
             return False, f"capacity: a signing job holds this mini (its spare units are the prebuild guest's) ({job or 'unknown job'} is {klass})"
+        signer_held = not probe(capacity_dir / f"{SIGNER_TOKEN}.token")
+        if signer_held and klass not in (PREBUILD_CLASS, EXCLUSIVE_CLASS):
+            # SIGNING_PACK: no untrusted job runs beside the signing key, however many units the packed signers leave
+            if taken_out is not None:
+                taken_out["wants"] = ["units"]
+            return False, f"capacity: {SIGNER_PACK_HOLDS} ({job or 'unknown job'} is {klass})"
         # the gui runner's job that fits in the reserve its gate holds takes the reserved unit, which no waiter here
         # could take
         own_reserve = gui_token if gui_runner else FRESH_RESERVE_TOKEN if fresh_runner else None
@@ -9094,6 +9134,32 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
                 taken_out["wants"] = ["units"]
             return refused(f"capacity: {mem_got + mem_spare} of {mem_total} GiB of RAM free, "
                            f"{job or 'an unknown job'} ({klass}) needs {chunks} GiB")
+        if packed is not None:
+            if not signer_held:
+                # the first packed signer drains the mini as a whole-mini signer does: every unit and every token the
+                # exclusive class takes is free (no job runs here), and only then do the others join it
+                busy_tokens = [token for token in CLASS_COST[EXCLUSIVE_CLASS][1]
+                               if not probe(capacity_dir / f"{token}.token")]
+                if got + spare < total or busy_tokens:
+                    if taken_out is not None:
+                        taken_out.update(wants=["units"], need=total)
+                    return refused(f"capacity: {got + spare} of {total} units free"
+                                   + (f", {'+'.join(busy_tokens)} held" if busy_tokens else "")
+                                   + f"; the first packed signing job ({job or 'unknown job'}) waits for this mini "
+                                   "to drain (SIGNING_PACK)")
+            signer = lock_file(capacity_dir / f"{SIGNER_TOKEN}.token", fcntl.LOCK_SH)
+            if signer is None:  # a whole-mini signer took it exclusively (it never does today): wait as for units
+                if taken_out is not None:
+                    taken_out["wants"] = ["units"]
+                return refused(f"capacity: the {SIGNER_TOKEN} token is taken ({job or 'unknown job'} is {klass})")
+            fds.append(signer)
+            taken.append(SIGNER_TOKEN)
+            # the idle fuzzer looks at the signer token before it starts its app (glaeda-idle-warm gui_refusal); one
+            # that looked between the yield above and this token missed it, so stop it again now
+            again = yield_idle_fuzz(capacity_dir)
+            if "did not stop" in again:
+                return refused(f"capacity: {again.lstrip('; ')}, and a signing job runs beside nothing")
+            yielded += again
         if backfill and (why := step_backfill_refusal(admission_waiters(capacity_dir), got + spare,
                                                       mem_got + mem_spare if chunks else
                                                       mem_free(capacity_dir, mem_total), units, chunks, time.time())):
@@ -9127,6 +9193,8 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
                      "here, so it runs, and the build gets the host when it ends")
         if held and taken_out is not None:
             taken_out.update(units=units, units_total=total, tokens=list(taken), reserve=reserve, **{"class": klass})
+            if packed is not None:  # SIGNING_PACK: export_job_claim still tells the job it holds the key's guard
+                taken_out.update(packed=True)
             if mem_total:
                 taken_out.update(mem_gib=chunks, mem_total_gib=mem_total, need_source=need.source)
         if held and gui_token in taken:
@@ -10196,8 +10264,9 @@ ABANDONED = "abandoned"
 # admits as before: a job already handed here is never refused for a waiter (HANDED_JOBS_NEVER_FAIL_FOR_A_WAITER).
 
 
-def exclusive_claim(capacity_dir: Path) -> str | None:
-    """Why a yielding dedicated runner holds off now (a signing job waits for this mini or holds it), or None."""
+def exclusive_claim(capacity_dir: Path, packable: bool = False) -> str | None:
+    """Why a yielding dedicated runner holds off now (a signing job waits for this mini or holds it), or None.
+    packable (a trusted signing listener) ignores packed signers (SIGNING_PACK): its own job joins them."""
     with contextlib.suppress(OSError):
         for waiter in admission_waiters(capacity_dir):
             if waiter.get("class") == EXCLUSIVE_CLASS:
@@ -10207,6 +10276,8 @@ def exclusive_claim(capacity_dir: Path) -> str | None:
     if all((capacity_dir / f"{token}.token").exists() and not probe(capacity_dir / f"{token}.token")
            for token in CLASS_COST[EXCLUSIVE_CLASS][1]):
         return "a signing job holds this mini (every unit and token)"
+    if not packable and (capacity_dir / f"{SIGNER_TOKEN}.token").exists() and not probe(capacity_dir / f"{SIGNER_TOKEN}.token"):
+        return SIGNER_PACK_HOLDS
     return None
 
 
@@ -13483,7 +13554,7 @@ class Gate:
         if why:
             self.load_since = None  # the fleet's claim, not load, is holding this gate
             self.yield_to_fleet()
-        return (why or self.role_mismatch() or self.signer_yield() or self.shed(self.saturated()) or self.load_capped() or self.memory_capped() or self.full() or self.shed(self.hot()) or self.stalled()
+        return (why or self.role_mismatch() or self.signer_yield() or self.signer_pack_hold() or self.shed(self.saturated()) or self.load_capped() or self.memory_capped() or self.full() or self.shed(self.hot()) or self.stalled()
                 or self.locked() or self.low_disk() or self.suite_first() or self.ineligible() or self.off_tailnet())
 
     def host_claim(self) -> str | None:
@@ -13583,10 +13654,24 @@ class Gate:
         if self.capacity_dir is None or not runner_scope(self.runner_dir).trusted_signing:
             return None
         try:
-            why = exclusive_claim(self.capacity_dir)
+            why = exclusive_claim(self.capacity_dir, packable=True)
         except Exception:  # noqa: BLE001
             return None
         return f"{why}; the next signing job goes to the other signing Mac" if why else None
+
+    def signer_pack_hold(self) -> str | None:
+        """SIGNING_PACK at a pool listener: why it takes no job now (packed signing jobs hold this mini, and admission
+        refuses every other job beside them), or None. The trusted signing listener and the nightly slot keep
+        listening: their signing jobs join the packed ones. A ledger that cannot be read holds nothing: admission
+        still refuses."""
+        scope = runner_scope(self.runner_dir)
+        if self.capacity_dir is None or scope.trusted_signing or scope.nightly:
+            return None
+        token = self.capacity_dir / f"{SIGNER_TOKEN}.token"
+        try:
+            return SIGNER_PACK_HOLDS if token.exists() and not probe(token) else None
+        except Exception:  # noqa: BLE001
+            return None
 
     def nightly_alone(self, fresh: bool = False) -> str | None:
         """NIGHTLY_ALONE at the listener: why this runner takes no job now (a dedicated builder on this Mac has one),
@@ -14204,7 +14289,7 @@ class Gate:
         if why:
             self.load_since = None
             self.yield_to_fleet()
-        return (why or self.role_mismatch() or self.signer_yield() or self.shed(self.saturated()) or self.load_capped() or self.memory_capped() or self.full(fresh=True) or self.shed(self.hot(fresh=True))
+        return (why or self.role_mismatch() or self.signer_yield() or self.signer_pack_hold() or self.shed(self.saturated()) or self.load_capped() or self.memory_capped() or self.full(fresh=True) or self.shed(self.hot(fresh=True))
                 or self.stalled() or self.locked(fresh=True) or self.low_disk() or self.suite_first() or self.ineligible() or self.off_tailnet())
 
     def still_waiting(self) -> str | None:
@@ -19031,7 +19116,8 @@ def main(argv: list[str] | None = None) -> int:
             if claim_class == EXCLUSIVE_CLASS:
                 drain_bound = exclusive_capacity_wait(tier, args.nightly_runner or args.trusted_next_signing)
                 cap = bounded_wait(cap, drain_bound)
-                print(f"{PREFIX}: a signing job: it takes the whole mini (every unit, fast and gateway token), so no "
+                print(f"{PREFIX}: a signing job: it takes the whole mini (every unit, fast and gateway token), or, "
+                      "measured, its own share beside other signing jobs alone (SIGNING_PACK), so no "
                       f"other job runs here beside it; it waits {drain_bound:g} s at most for the mini to drain, "
                       + ("holding every other admission here meanwhile, then is refused so the run's Blacksmith job "
                          "signs" if drain_bound == SIGNING_DRAIN_WAIT_S else
