@@ -3260,8 +3260,8 @@ def own_need_record(state_dir: Path | None, need_gib: float, key: str, now: floa
 # OWN_NEED_PRETAKE (2026-12-01, goal ci-false-reds-under-half-pct): OWN_NEED_HOLD holds a listener only after a
 # JOB_DISK_OWN_NEED refusal, and only OWN_NEED_HOLD_S, so a mini whose reclaim frees nothing still turned one job red
 # per bound: in 11-30 09Z..12-01 09Z, 27 "Set up runner" reds were such refusals, each green on its rerun elsewhere
-# (cmux17-glaeda-14 `cmux ios verify`, a gateway runner, taken at 12.8 GiB free under its 18.7 GiB own need, freed
-# -0.3 GiB; cmuxs-mac-mini-3-glaeda-3 ios-simulator-build taken at 16.5 GiB under 27.4 GiB, freed -0.7 GiB). The
+# (a gateway runner's `cmux ios verify` taken at 12.8 GiB free under its 18.7 GiB own need, reclaim freed -0.3 GiB; a
+# pool runner's ios-simulator-build taken at 16.5 GiB under 27.4 GiB, freed -0.7 GiB). The
 # listener already knows those needs before it takes a job: they are this runner's own recent jobs' learned peaks in the
 # job log, the same numbers job-started refuses on. So a listener whose recent jobs all have a learned own peak, and
 # whose free disk is under the margin plus the smallest of them, takes no job: whichever of its jobs came would be

@@ -14256,7 +14256,7 @@ class GateTest(unittest.TestCase):
             self.assertFalse((self.state / hook.OWN_NEED_FILE).exists())
 
     def test_a_listener_takes_no_job_its_recent_jobs_own_needs_would_refuse(self) -> None:
-        """OWN_NEED_PRETAKE (2026-12-01: cmux17-glaeda-14, a gateway runner, took `cmux ios verify` at 12.8 GiB free
+        """OWN_NEED_PRETAKE (2026-12-01: a gateway runner took `cmux ios verify` at 12.8 GiB free
         under its 18.7 GiB own need and refused it at setup, a false red its rerun turned green elsewhere; 27 such reds
         in 24 h): a listener whose recent jobs all have a learned own peak holds while free disk is under the margin
         plus the smallest of them, with no refusal first; room, a recent job with no peak, or the off switch lets it
