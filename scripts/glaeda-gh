@@ -17920,6 +17920,44 @@ def land_base_update_unnamed(code: str, reason: str) -> bool:
             and not LAND_BASE_UPDATE_OWN_FILES.search(str(reason or "")))
 
 
+# The one base merge is spent at any head that is itself a merge, not only at the head this row's own update made.
+# manaflow-ai/cmux#70128, 2026-12-01: the land merged the base at 02:02Z (2b721c08), a merge of the base no step of
+# this row sent came at 03:19Z (3b5d2789, first parent 2b721c08), and at 03:55Z the row judged 3b5d2789 not_run (a
+# check cancelled, no check named as needing a newer base) and merged the base a third time (f9e9d5f6): each merge a
+# new head whose whole CI ran again. The row had been handed off again at 2b721c08, so its updatedHead never named
+# that chain and LAND_UPDATE_ONCE never read it. A head whose read shows two parents is a base merge already, whoever
+# made it: an unnamed update there stops update_again_unnamed as at the row's own head. A named need, a non-stock
+# force, a refusal that named the step and a base_update whose reason names the PR's own files go on as before.
+# GLAEDA_LAND_MERGE_HEAD_ONCE=0 restores the row-only rule. Detector: test-glaeda-gh.py
+# LandTest.test_an_unnamed_update_at_a_base_merge_another_writer_made_stops_by_name
+def land_merge_head_once() -> bool:
+    return os.environ.get("GLAEDA_LAND_MERGE_HEAD_ONCE", "1").strip() != "0"
+
+
+def land_update_again_kind(e: dict, head: str, data: dict | None) -> str:
+    """Why an update at HEAD would be a second base merge for land row E: "own" when HEAD is the head this row's own
+    update made (updatedHead), "merge" when the cache's read of HEAD (DATA) shows a two-parent commit (a base merge
+    another writer, or an earlier row, made), else ""."""
+    if not head:
+        return ""
+    if head == e.get("updatedHead"):
+        return "own"
+    if not land_merge_head_once() or str((data or {}).get("headRefOid") or "").lower() != str(head).lower():
+        return ""
+    parents = (data or {}).get("headParents")
+    return "merge" if isinstance(parents, list) and len(parents) == 2 else ""
+
+
+# Every update this queue sends is kept on its row (ownUpdates, the newest LAND_OWN_UPDATES_KEEP) and in the land
+# outcome a forwarding host and the ledger read (land_outcome_row "updates"): the head it replaced, the judgment's
+# code and reason, the needs it named, whether that head's checks were all green, and whether it was a second merge.
+# Before, the outcome carried only the last verdict's code and step, so "the queue replaced a green head with its own
+# base merge" could not be counted or read back (cmux#70128's three merges left no reason). Counted per day as
+# update_sent, update_again and update_again_green (land status).
+LAND_OWN_UPDATES_KEEP = 10
+LAND_OWN_UPDATES_SHOWN = 5
+
+
 # A stale merge is never replayed, at this land's own head too (gcp-agent-lane-1/coord-successor, 2026-11-26: "on a
 # stale_merge answer, call update_branch ... instead of rerun. Fix the class: any rerun path in the land daemon that
 # can replay a stale merge."). glaeda#2903 let an age-only stale rerun (stale_replay_why's "commits behind") go at a
@@ -27431,6 +27469,32 @@ class LandQueue:
         e["updateSent"] = {"head": head, "at": self.now, "by": "land_judge"}
         self.history(e, "update_by_judge", head=head[:12])
 
+    def note_update(self, e: dict, head: str, again: str, data: dict | None, needs: list[str] | None, code: str = "",
+                    force: bool = False, named: bool = False) -> None:
+        """Under the lock: the update about to be sent at HEAD, kept on E (ownUpdates, LAND_OWN_UPDATES_KEEP's comment)
+        and counted; AGAIN (land_update_again_kind) says it is a second base merge, also kept in history."""
+        x = e.get("explain") if isinstance(e.get("explain"), dict) else {}
+        judged = str(x.get("head") or "").lower() == str(head or "").lower()
+        green = check_verdict(data or {}, "green", self.now) == EXIT_OK \
+            if str((data or {}).get("headRefOid") or "").lower() == str(head or "").lower() else None
+        rec = {"at": round(self.now, 3), "head": str(head or "")[:12], "again": again,
+               "code": str(code or (x.get("code") if judged else "") or ""), "green": green,
+               "needs": [land_trim(str(n), 120) for n in needs or [] if str(n)][:4], "named": bool(named),
+               "force": bool(force), "reason": land_trim(str(x.get("reason") or ""), 300) if judged else ""}
+        keep = e.get("ownUpdates") if isinstance(e.get("ownUpdates"), list) else []
+        e["ownUpdates"] = [*keep, rec][-LAND_OWN_UPDATES_KEEP:]
+        self.count("update_sent")
+        if not again:
+            return
+        self.count("update_again")
+        if green:
+            self.count("update_again_green")
+        self.history(e, "update_again", head=rec["head"],
+                     why="the base moved during this update's CI" if again == "own"
+                     else "the head is already a merge another step made",
+                     kind=again, code=rec["code"], green="yes" if green else "no" if green is False else "unread",
+                     needs=", ".join(rec["needs"])[:200], reason=rec["reason"][:200])
+
     def unjudgeable_here(self, e: dict, answer: dict, act: dict, head: str) -> str:
         """Under the lock: why this lane VM should hand E at HEAD to the broker host's land queue instead of judging it
         again here, or "". A judgment that read nothing about the PR (LAND_HANDOFF_UNREAD) on a broker
@@ -29733,17 +29797,20 @@ class LandQueue:
                 self.history(e, "update_past_stuck", head=head[:12],
                              why=f"checks still running {LAND_WAIT_DEFAULT:.0f} s after the update was deferred")
         e.pop("updateDeferred", None)
-        if head and head == e.get("updatedHead"):
+        again = land_update_again_kind(e, head, data)
+        if again:
             # STOCK: a base_update whose force and stock need name no check (land_base_update_unnamed)
             checked = [n for n in needs or [] if not str(n).startswith(LAND_BASE_UPDATE_STOCK_NEED)] if stock else needs
             if land_update_once() and not checked and not (force and not stock) and not named:
                 # LAND_UPDATE_ONCE's comment: this land's one base merge is spent and no check is named as needing a
-                # newer one
+                # newer one (at a merge another writer made too: land_update_again_kind)
                 with self.lock:
                     self.count("update_again_unnamed")
                     self.stop(e, "update_again_unnamed",
-                              f"land_judge named a second base merge at {head[:12]}, the head this land's own update "
-                              f"made, for its refusal code {code or '?'}"
+                              f"land_judge named a second base merge at {head[:12]}, "
+                              + ("the head this land's own update made" if again == "own" else
+                                 "a head that is itself a merge (two parents)")
+                              + f", for its refusal code {code or '?'}"
                               + (" (a forced base_update: its need is the stock 'land-judge base update', and its reason "
                                  "names no changed file the PR also changes)" if force or stock else "")
                               + ", and named no check that needs a newer base; one base merge per land ("
@@ -29752,8 +29819,8 @@ class LandQueue:
                               f"{key_name(e['key'])} --sha {head} once it has; a base fix it needs: gh pr "
                               f"update-branch {number} -R {repo}, then land the new head)")
                 return
-            with self.lock:
-                self.history(e, "update_again", head=head[:12], why="the base moved during this update's CI")
+        with self.lock:
+            self.note_update(e, head, again, data, needs, code=code, force=bool(force and not stock), named=named)
         self.push_step(e, "update_branch", head,
                        land_update_branch_args(repo, number, head, list(needs or []), self.broker_client(), force))
 
@@ -33144,6 +33211,7 @@ def land_outcome_row(e: Any) -> dict | None:
     return {"state": e["state"], "updated": float(e.get("updated") or 0), "created": float(e.get("created") or 0),
             "mergeSha": str(e.get("mergeSha") or ""), "requestId": str(e.get("requestId") or ""),
             "forwardedTo": str(e.get("forwardedTo") or ""), "judged": land_outcome_judged(e),
+            "updates": [u for u in e.get("ownUpdates") or [] if isinstance(u, dict)][-LAND_OWN_UPDATES_SHOWN:],
             "stop": {"code": str(stop.get("code") or ""), "reason": land_trim(str(stop.get("reason") or ""), 300),
                      "next": land_trim(str(stop.get("next") or ""), 200)} if stop else None}
 
