@@ -35063,7 +35063,10 @@ def merge_train_turned_away(c: dict) -> bool:
 
 
 def classify(data: dict, now: float | None = None, grace: float = RESCUE_GRACE) -> dict[str, list[dict]]:
-    """Split a PR's checks into passed, failed, pending, held and fallback. A failed check is held while a job
+    """Split a PR's checks into passed, skipped, failed, pending, held and fallback. A skipped check ended
+    without running: it decides like a pass but is counted apart, so a run whose tests all skipped does not read
+    as "208 passed" (cmux#69246, a cheap-tier head where the pipeline, router, preflight and every test job
+    skipped). A failed check is held while a job
     of its workflow run was refused at runner setup less than `grace` seconds ago: the rescue re-runs
     that run's failed jobs, dependents such as an aggregate status check included. A check cancelled
     before any step ran is held as long: the rescue cancelled it in the queue and re-runs it. The merge train's
@@ -35075,7 +35078,8 @@ def classify(data: dict, now: float | None = None, grace: float = RESCUE_GRACE) 
     held_runs = {c.get("runId") for c in checks if c.get("runId") and refused_check(c) and recent(c)}
     # the rescue cancels the whole run: its jobs that were running come back cancelled with steps
     queued_runs = {c.get("runId") for c in checks if c.get("runId") and cancelled_unstarted(c) and recent(c)}
-    out: dict[str, list[dict]] = {"passed": [], "failed": [], "pending": [], "held": [], "fallback": []}
+    out: dict[str, list[dict]] = {"passed": [], "skipped": [], "failed": [], "pending": [], "held": [],
+                                  "fallback": []}
     for c in checks:
         cancelled = (c.get("conclusion") or "").upper() == "CANCELLED"
         if merge_train_turned_away(c):
@@ -35086,6 +35090,8 @@ def classify(data: dict, now: float | None = None, grace: float = RESCUE_GRACE) 
             held = (c.get("runId") in held_runs or (cancelled_unstarted(c) and recent(c))
                     or (cancelled and c.get("runId") in queued_runs))
             out["held" if held else "failed"].append(c)
+        elif (c.get("conclusion") or "").upper() == "SKIPPED":
+            out["skipped"].append(c)
         else:
             out["passed"].append(c)
     return out
@@ -36442,6 +36448,7 @@ def summary(key: str, entry: dict | None, until: str = "done", grace: float = RE
             result = check_verdict(data, "done" if until == "merged" else until, now, grace)
             state = checks_state(data, result)
             held = f", {len(groups['held'])} held" if groups["held"] else ""
+            held = (f", {len(groups['skipped'])} skipped" if groups["skipped"] else "") + held
             rollup = data.get("checkState")
             differs = f"; GitHub's rollup says {rollup}" if rollup and rollup != state else ""
             # what the counts say still runs past the first 100 (cmux#43515: "0 pending" while every webview shard ran)
@@ -37319,11 +37326,12 @@ def stuck_note(key: str, entry: dict | None, unchanged: float, grace: float = RE
     oldest = sorted(pending, key=lambda c: since(c) if since(c) is not None else now)
     named = "; ".join(said(c) for c in oldest[:STUCK_NAMED])
     more = f"; +{len(oldest) - STUCK_NAMED} more pending" if len(oldest) > STUCK_NAMED else ""
-    done = len(groups["passed"]) + len(groups["failed"])
+    done = len(groups["passed"]) + len(groups["skipped"]) + len(groups["failed"])
+    skipped = f", {len(groups['skipped'])} skipped" if groups["skipped"] else ""
     siblings = (f", and its {done} sibling(s) have finished ({len(groups['passed'])} passed, "
-                f"{len(groups['failed'])} failed)" if done else "")
+                f"{len(groups['failed'])} failed{skipped})" if done else "")
     alone = (" A lone check pending beside siblings that all passed is usually stuck, not slow."
-             if len(pending) == 1 and not unseen and groups["passed"] and not groups["failed"]
+             if len(pending) == 1 and not unseen and (groups["passed"] or groups["skipped"]) and not groups["failed"]
              and not groups["held"] else "")
     # The rollup can already be red while a `--until done` wait goes on (it ends on the checks, not on the rollup):
     # cmux#48834 said PENDING against a rollup FAILURE for 25 minutes and never said the two were not the same test.
@@ -37450,11 +37458,13 @@ def wait_outcome(req: dict, result: int, entry: dict | None, waited: int) -> dic
         if unposted:
             pushed = pushed_by(data)
             since = f" {span(time.time() - pushed)} after its push" if pushed is not None else ""
-            ended = len(classify(data, time.time(), float(req.get("grace", RESCUE_GRACE)))["passed"])
+            finished = classify(data, time.time(), float(req.get("grace", RESCUE_GRACE)))
+            ended = f"{len(finished['passed'])} passed, 0 failed" + (
+                f", {len(finished['skipped'])} skipped" if finished["skipped"] else "")
             return fail_fields("expected-unposted",
                                f"{name}: {', '.join(unposted)} is still not posted on head "
                                f"{str(data.get('headRefOid') or '')[:10]}{since}, and nothing requires it: every "
-                               f"check that decides has ended ({ended} passed, 0 failed) and this wait ends without "
+                               f"check that decides has ended ({ended}) and this wait ends without "
                                f"it (not a pass; land-judge still counts it)",
                                expected_unposted_next(key, data))
         return fail_fields("inconclusive", f"{name}: {inconclusive_note(data, time.time())}",

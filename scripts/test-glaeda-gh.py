@@ -7973,6 +7973,22 @@ class ClientTest(Base):
         self.assertFalse(gg.wants_steps({"id": "CR_s", "conclusion": "SUCCESS"}))
         self.assertFalse(gg.wants_steps({"conclusion": "CANCELLED"}))  # no node id to ask for
 
+    def test_headline_counts_skipped_apart_from_passed(self) -> None:
+        """manaflow-ai/cmux#69246: a cheap-tier head read "checks SUCCESS: 208 passed, 0 failed, 0 pending" while
+        the pipeline, the router, the preflight and every test job had skipped. A skip still decides like a pass
+        (the verdict is unchanged), but the headline counts it apart."""
+        node = pr_node(1, rollup="SUCCESS", checks=[
+            {**check_run("lint"), "isRequired": True},
+            {**check_run("pr pipeline", conclusion="SKIPPED"), "isRequired": False},
+            {**check_run("linux-preflight", conclusion="SKIPPED"), "isRequired": False}])
+        node["mergeStateStatus"] = "CLEAN"
+        data = gg.parse_pr(node)
+        self.assertEqual(gg.verdict("pr", data, "done"), 0)
+        text = gg.summary("pr:o/r#1", {"data": data}, "done")
+        self.assertIn("checks SUCCESS: 1 passed, 0 failed, 0 pending, 2 skipped (of 3, 1 required)", text)
+        groups = gg.classify(data)
+        self.assertEqual((len(groups["passed"]), len(groups["skipped"])), (1, 2))
+
     def test_headline_agrees_with_the_verdict(self) -> None:
         """manaflow-ai/cmux#14667: GitHub's rollup was FAILURE for a Web complexity run cancelled
         between two passing ones, and the headline printed that next to result: success."""
@@ -8073,7 +8089,7 @@ class ClientTest(Base):
         for until in ("green", "done"):
             self.assertEqual(gg.verdict("pr", data, until), 1, until)
             text = gg.summary("pr:manaflow-ai/subrouter#612", {"data": data}, until)
-            self.assertIn("checks FAILURE: 21 passed, 2 failed, 0 pending (of 23, 1 required)", text)
+            self.assertIn("checks FAILURE: 19 passed, 2 failed, 0 pending, 2 skipped (of 23, 1 required)", text)
             self.assertIn("failed: CI / Unit tests (not required)", text)
             self.assertIn("failed: CI / Build, vet, test (not required)", text)
         # only an explicit --until required keeps the old reading
