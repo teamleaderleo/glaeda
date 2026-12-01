@@ -3557,6 +3557,18 @@ CAPTURE_LEASE_ACTIVITY_FRESH_S = 120.0
 # 2026-11-16: the reboot drain pid 61199 waited 70 min from 05:40Z, let go at 10 min each cycle, and never got the
 # mini its stalled performance cores needed rebooted.
 ONCE_DRAIN_MARKER = re.compile(r"([1-9][0-9]*)-[0-9]+-[a-z_][a-z0-9_-]*-drain")
+# ONBOARD_WAITER: glaeda-mini-fleet repair/upgrade/onboard --wait (scripts/cmux_mini_fix.sh host_drain) registers
+# `<pid>-onboard` in host.lock.waiters, live while its perl pid is, and ends it when the operator's --wait timeout
+# passes or its ssh drops. That timeout already bounds it, so the gate honours it for as long as it lives and never
+# waives it: a runner job running still finishes first, only new jobs wait. 2026-11-29, one fleet Mac: three repair
+# runs in a row (90, 90 and 75 min) timed out without the lock, because the 10 min GATE_WAITER_MAX_HOLD_S waiver let a
+# runner take a new job on every cycle, so the host was never free. A build waiter with no such bound is still
+# waived (the 2026-10-26 incident above).
+ONBOARD_WAITER_MARKER = re.compile(r"([1-9][0-9]*)-onboard")
+# An onboard waiter older than this is no longer honoured always: host_drain removes its own entry by DRAIN_MAX_S
+# (18000 s, glaeda#3331), so an older one outlived every bound (a holder from before that bound, or one whose caller
+# never closed it; 2026-11-30, 10 Macs claim-paused 1.5-18 h) and is waived like any other build waiter.
+ONBOARD_WAITER_MAX_AGE_S = 18000 + 600
 WAITER_SPANS_FILE = "fleet-waiter-spans.json"  # in the state dir, shared by every runner's gate and job-started
 # Nightly jobs come first on the fleet (Leo, 2026-10-27): a nightly-tier job is admitted ahead of a waiting fleet build
 # (take_capacity), and each such admission counts against NIGHTLY_WAITER_PASSES per waiter, which the nightly slot's
@@ -3813,6 +3825,61 @@ def hq_dispatch_workflow(workflow_path: str) -> bool:
     return any(name.startswith(w[:-1]) and name.endswith(".yml") if w.endswith("*") else name == w
                for w in HQ_DISPATCH_WORKFLOWS)
 UNTRUSTED_PAYLOAD_KEYS = ("pull_request", "workflow_run", "merge_group")
+# IOS_INTERNAL_DISPATCH (2026-11-29, cmuxterm-hq#41540; Leo: "cmux9s because it's the iOS TestFlight / why not have
+# the ultras do that too"): ultra2's ios-internal runner, in its own macOS account (cmuxci-gui-01) so ultra2's PR jobs
+# cannot touch its warm build caches, is trusted to cmux's admin-only rc/cnx-ios-builder (ruleset "rc branches: admin
+# only"). cmux's ios-internal-nightly.yml runs only on a workflow_dispatch of that branch, so the plain trusted rule
+# (push and schedule) refused every archive. This admits that dispatch, on a runner trusted to exactly that ref only,
+# when the workflow file is that branch's own ios-internal-nightly.yml and the job is `archive` (the one job cmux routes
+# here; it reads no secret). The archive checks out inputs.sha, a commit the dispatcher names, so the dispatch's sha
+# must be 40 hex here and the caller then requires it on feat-cmux-next (ios_internal_unmerged, a read of GitHub's
+# compare, fail closed): the runner builds merged feat-cmux-next code from a reviewed workflow, never a PR head.
+IOS_INTERNAL_REPO = "manaflow-ai/cmux"
+IOS_INTERNAL_REF = "refs/heads/rc/cnx-ios-builder"
+IOS_INTERNAL_WORKFLOW = f"{IOS_INTERNAL_REPO}/.github/workflows/ios-internal-nightly.yml"
+IOS_INTERNAL_JOBS = ("archive",)
+IOS_INTERNAL_SOURCE_BRANCH = "feat-cmux-next"
+IOS_INTERNAL_COMPARE_URL = "https://api.github.com/repos/{repo}/compare/{sha}...{branch}"
+IOS_INTERNAL_COMPARE_TIMEOUT_S = 10.0
+
+
+def ios_internal_dispatch(event_name: str | None, trusted_ref: str, trusted_repo: str) -> bool:
+    """Whether this is a workflow_dispatch on a runner trusted to exactly cmux's rc/cnx-ios-builder. Pure."""
+    return (event_name == "workflow_dispatch" and trusted_repo.lower() == IOS_INTERNAL_REPO
+            and trusted_ref == IOS_INTERNAL_REF)
+
+
+def ios_internal_sha(event: Any) -> str | None:
+    """The dispatch's inputs.sha when it is 40 lowercase hex, else None. Pure."""
+    inputs = event.get("inputs") if isinstance(event, dict) else None
+    sha = inputs.get("sha") if isinstance(inputs, dict) else None
+    return sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) else None
+
+
+def ios_internal_unmerged(sha: str, fetch: Any = None) -> str | None:
+    """Why `sha` is not on cmux's feat-cmux-next, or None when it is. One unauthenticated read of GitHub's compare
+    (cmux is public); a failed read, a rate limit or any other answer refuses (fail closed). `fetch(url)` returns the
+    parsed JSON (tests); the default reads GitHub."""
+    url = IOS_INTERNAL_COMPARE_URL.format(repo=IOS_INTERNAL_REPO, sha=sha, branch=IOS_INTERNAL_SOURCE_BRANCH)
+    if fetch is None:
+        import urllib.request
+
+        def fetch(target: str) -> Any:
+            request = urllib.request.Request(target, headers={"Accept": "application/vnd.github+json",
+                                                              "User-Agent": "glaeda-runner-gate"})
+            with urllib.request.urlopen(request, timeout=IOS_INTERNAL_COMPARE_TIMEOUT_S) as response:
+                return json.loads(response.read(1 << 22))
+    try:
+        doc = fetch(url)
+    except Exception as error:  # noqa: BLE001 - an unreadable answer refuses
+        return f"could not read whether {sha} is on {IOS_INTERNAL_SOURCE_BRANCH} ({type(error).__name__})"
+    status = doc.get("status") if isinstance(doc, dict) else None
+    # base...head: "ahead" or "identical" means the branch contains sha; "behind" or "diverged" means it does not
+    if status in ("ahead", "identical"):
+        return None
+    return f"{sha} is not on {IOS_INTERNAL_SOURCE_BRANCH} (compare status {status!r})"
+
+
 TRUSTED_NIGHTLY_WORKFLOW = "manaflow-ai/cmux/.github/workflows/nightly.yml"
 # ONE_MINI_NIGHTLY: main's classic nightly.yml signing and publishing jobs, which cmux routes to the trusted signing
 # runner (glaeda-trusted-next-signing) in one-mini mode. That runner already took main's push and schedule jobs; it
@@ -3934,7 +4001,9 @@ def trusted_refusal(event_name: str | None, ref: str | None, repository: str | N
     dispatch = trusted_next_signing and event_name == "workflow_dispatch"
     # HQ_MAIN_DISPATCH: checked below like a push: payload, repository, ref and workflow file from main
     hq_dispatch = hq_main and event_name == "workflow_dispatch"
-    if event_name not in TRUSTED_EVENTS and not dispatch and not hq_dispatch:
+    # IOS_INTERNAL_DISPATCH: rc/cnx-ios-builder's own ios-internal-nightly.yml archive, checked below
+    ios_dispatch = ios_internal_dispatch(event_name, trusted_ref, trusted_repo)
+    if event_name not in TRUSTED_EVENTS and not dispatch and not hq_dispatch and not ios_dispatch:
         return f"{why}, not {event_name}"
     if not isinstance(event, dict):
         return f"{why}; the event payload is missing"
@@ -3967,6 +4036,15 @@ def trusted_refusal(event_name: str | None, ref: str | None, repository: str | N
         if ("nightly.yml", job) in SIGNING_JOBS:
             return None
         return "untrusted: an rc/* run takes this runner only for nightly.yml's signing jobs"
+    if ios_dispatch:
+        if not (ref == trusted_ref and event.get("ref") == trusted_ref
+                and workflow_ref == f"{IOS_INTERNAL_WORKFLOW}@{trusted_ref}" and job in IOS_INTERNAL_JOBS):
+            return (f"untrusted: this runner takes a workflow_dispatch only of {trusted_ref}'s own "
+                    f"ios-internal-nightly.yml, job {', '.join(IOS_INTERNAL_JOBS)} (ref {ref or '(unset)'}, payload ref "
+                    f"{event.get('ref')!r}, workflow {workflow_ref or '(unset)'}, job {job or '(unset)'})")
+        if ios_internal_sha(event) is None:
+            return "untrusted: an ios-internal dispatch needs inputs.sha as 40 lowercase hex"
+        return None
     if hq_dispatch:
         workflow_path, _, workflow_at = (workflow_ref or "").partition("@")
         if not (ref == trusted_ref and event.get("ref") == trusted_ref and workflow_at == trusted_ref
@@ -7048,6 +7126,24 @@ if [ -n "$ids_only" ]; then
       fi ;;
   esac
 fi
+# A full-history pattern fetch (actions/checkout fetch-depth: 0: +refs/heads/* and +refs/tags/*, ~49,600 branches)
+# still goes to github.com, but first takes every object the mirror holds over file://, so the fetch below
+# advertises those as haves and github.com sends only what the mirror lacks (the other branches' own commits).
+# 2026-11-30: two auto-journey jobs (journey, nightly-journal-recovery) on one mini each pulled the whole
+# repository from an empty workspace, about 100 Mbit/s of the site's shared uplink for 17+ min, 23 GB together,
+# with the same 2.9 GiB of history on the mini's disk. The seed writes only refs/glaeda-mirror/*, removed after the fetch.
+if [ "$kind" = cmux ] && [ "$sub" = fetch ] && [ -z "$ids_only" ] && [ -n "$plain" ] && [ -z "$shallow" ] &&
+   [ "${GLAEDA_GIT_SHIM_SEED:-1}" != 0 ] && [ -z "$("$real" "${globals[@]}" rev-parse --is-shallow-repository 2>/dev/null | grep -x true)" ] &&
+   printf '%s\n' "${refspecs[@]}" | grep -q '^+\{0,1\}refs/heads/\*:' && mirror_ok; then
+  if "$real" "${globals[@]}" -c protocol.file.allow=always fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head \
+      "file://$mirror" "+refs/heads/*:refs/glaeda-mirror/*" 2>/dev/null; then
+    note seed
+    say "seeded this full-history fetch from the mirror ($mirror); github.com sends only what it lacks"
+    trap '"$real" "${globals[@]}" for-each-ref --format="delete %(refname)" refs/glaeda-mirror/ 2>/dev/null | "$real" "${globals[@]}" update-ref --stdin 2>/dev/null' EXIT
+  else
+    say "the mirror seed failed; the full fetch asks github.com for everything"
+  fi
+fi
 tries=${GLAEDA_GIT_SHIM_TRIES:-$tries}
 budget=${GLAEDA_GIT_SHIM_BUDGET_S:-$budget_s}
 stall=${GLAEDA_GIT_SHIM_STALL_S:-$stall_s}
@@ -8794,7 +8890,8 @@ def take_capacity(host_lock: str, capacity_dir: Path, total: int, job: str, watc
             fds.append(fd)
             waiting = bounded_waiters(state_dir, lock_waiters(host_lock, holder_pids(state_dir) | yielding_family(host_lock)),
                                       log=lambda note: print(f"{PREFIX}: {note}", flush=True),
-                                      drains=drain_lock_waiters(host_lock))
+                                      drains=drain_lock_waiters(host_lock),
+                                      onboards=onboard_lock_waiters(host_lock))
             # lsof sees only this user's processes, which is how the fleet worker runs today.
             if (waiting and tier == TIER_NIGHTLY and (klass in ("light", EXCLUSIVE_CLASS) or nightly_runner)
                     and nightly_pass(state_dir, waiting[0])):
@@ -11822,6 +11919,7 @@ def host_waiters(host_lock: str, state_dir: Path) -> set[int]:
         return set()
     return set(bounded_waiters(state_dir, lock_waiters(host_lock, holder_pids(state_dir) | yielding_family(host_lock)),
                                log=gate_log, drains=drain_lock_waiters(host_lock),
+                               onboards=onboard_lock_waiters(host_lock),
                                host_busy=lambda: host_taken(host_lock)))
 
 
@@ -11907,6 +12005,28 @@ def drain_lock_waiters(path: str) -> set[int]:
                     found.add(int(match.group(1)))
                 elif once and pid_alive(int(once.group(1))):
                     found.add(int(once.group(1)))
+    except OSError:
+        pass
+    return found
+
+
+def onboard_lock_waiters(path: str, now: float | None = None) -> set[int]:
+    """The pids whose host.lock.waiters entry is an onboard waiter's (ONBOARD_WAITER_MARKER), a regular file whose
+    pid lives and which is younger than ONBOARD_WAITER_MAX_AGE_S (by mtime, the registration). Read only."""
+    found: set[int] = set()
+    now = time.time() if now is None else now
+    directory = Path(path + ".waiters")
+    try:
+        if directory.is_symlink():
+            return found
+        with os.scandir(directory) as entries:
+            for i, entry in enumerate(entries):
+                if i >= 1024:
+                    break
+                match = ONBOARD_WAITER_MARKER.fullmatch(entry.name)
+                if match and entry.is_file(follow_symlinks=False) and pid_alive(int(match.group(1))) \
+                        and now - entry.stat(follow_symlinks=False).st_mtime < ONBOARD_WAITER_MAX_AGE_S:
+                    found.add(int(match.group(1)))
     except OSError:
         pass
     return found
@@ -12487,6 +12607,7 @@ def bounded_waiters(state_dir: Path, waiting: list[int] | set[int], now: float |
                     log: Callable[[str], None] | None = None,
                     identity: Callable[[int], str | None] | None = None,
                     drains: set[int] | frozenset[int] = frozenset(),
+                    onboards: set[int] | frozenset[int] = frozenset(),
                     host_busy: Callable[[], bool] | None = None) -> list[int]:
     """The waiters still owed a yield. Each waiter's wait span is kept in WAITER_SPANS_FILE, updated under its
     flock so every runner's gate and job-started agree on it. A span is keyed by pid and process start
@@ -12502,7 +12623,7 @@ def bounded_waiters(state_dir: Path, waiting: list[int] | set[int], now: float |
     on which host_busy() says no runner job runs (each counts the time since the span's last sighting, at most
     2 x GATE_WAITER_EVERY_S), or GATE_DRAIN_WAITER_MAX_HOLD_S on the wall clock, whichever ends first, then waived
     for GATE_WAITER_WAIVE_S. host_busy is asked at most once per call; without one (job-started, which is itself a
-    runner job) the host counts as busy."""
+    runner job) the host counts as busy. A pid in onboards (onboard_lock_waiters) is always owed, never waived."""
     waiting = sorted(set(waiting))
     if not waiting:
         return []
@@ -12543,6 +12664,9 @@ def bounded_waiters(state_dir: Path, waiting: list[int] | set[int], now: float |
         for pid in waiting:
             who = identity(pid)
             if who is None:  # gone, or unreadable: honour it, and keep no span a reused pid could inherit
+                owed.append(pid)
+                continue
+            if pid in onboards:  # ONBOARD_WAITER: bounded by its own --wait, never waived
                 owed.append(pid)
                 continue
             key = f"{pid}:{who}"
@@ -14229,6 +14353,18 @@ class Gate:
                 short = (f"disk: {crowded[0]} (RUNNER_JOBS_DISK)", max(floor, crowded[1]))
         else:
             self.runner_jobs_hold_edge(path, False, None)
+            # GATEWAY_OWN_NEED_HOLD: JOB_DISK_OWN_NEED refuses a gateway runner's home job too (its learned peak is its
+            # own, the cmux-ci client's checkout and results), so a gateway listener that kept listening took the same
+            # job again and refused it again: cmux21-glaeda-15, 2026-11-30 17:58-18:25Z, three `cmux ios verify`
+            # (mac-gateway) refused at 16.6 GiB free under a 20.5 GiB need, each a false red its rerun turned green
+            # elsewhere. A refusal here holds this gateway listener like a pool one: reclaim, no job until it fits, at
+            # most OWN_NEED_HOLD_S. The nightly's own listeners and a dedicated builder still never hold.
+            if scope.gateway and not scope.dedicated and not nightly_own \
+                    and (held := self.own_need_hold(path, scope)) is not None:
+                self.disk_short = None
+                self.evict_in_background(path, max(floor, held, aim))
+                return (f"disk: a job refused here (JOB_DISK_OWN_NEED) needs {held:g} GiB free; reclaiming, taking no "
+                        f"job until it fits, at most {OWN_NEED_HOLD_S / 60:g} min from the refusal ({OWN_NEED})")
             self.own_need_edge(path, None)
         self.disk_short = short
         if short:
@@ -15957,6 +16093,203 @@ def tree_disk_bytes(pids: list[int]) -> dict[int, tuple[int, int]]:
     return out
 
 
+# Workspace and cache space per job (the same ask): runner_job_meter.py's workspace_peak_mb (the largest du of
+# GITHUB_WORKSPACE + RUNNER_TEMP seen) and cache_grow_mb / cache_grow_peak_mb (the shared caches at the last du and at
+# their largest, minus at job start). ci-io-weekly read both on 0 of 9,498 rows on 2026-11-29: every row there is a
+# Mac's, and this sampler, which writes the Macs' lines, never measured them. Each du runs as its own niced child
+# polled from the sample loop, so a slow DerivedData never stalls a CPU sample; one past JOB_SPACE_DU_TIMEOUT_S is
+# killed and reads as none (the field stays absent, never 0). du -sk counts an APFS clone whole, like work_gib; the
+# caches are the runner user's, so a neighbour job's growth on the same user counts too (net_workers says how many).
+JOB_SPACE_WS_EVERY_S = 60.0
+JOB_SPACE_CACHE_EVERY_S = 3 * JOB_WRITTEN_EVERY_S
+JOB_SPACE_DU_TIMEOUT_S = 120.0
+JOB_SPACE_FINAL_WAIT_S = 3.0  # inside finish_sampler's 5 s wait: job-completed reads the record right after
+
+
+def job_space_dirs(env: Mapping[str, str] | None = None) -> list[str]:
+    env = os.environ if env is None else env
+    return [d for d in dict.fromkeys((env.get("GITHUB_WORKSPACE"), env.get("RUNNER_TEMP"))) if d and os.path.isdir(d)]
+
+
+def job_cache_dirs(env: Mapping[str, str] | None = None, home: str | None = None) -> list[str]:
+    env = os.environ if env is None else env
+    home = home or os.path.expanduser("~")
+    dirs = [env.get("RUNNER_TOOL_CACHE"), os.path.join(home, ".cache"),
+            os.path.join(home, "Library/Developer/Xcode/DerivedData"), os.path.join(home, "Library/Caches")]
+    return [d for d in dict.fromkeys(dirs) if d and os.path.isdir(d)]
+
+
+def du_kib_total(text: str) -> int | None:
+    total, seen = 0, False
+    for line in text.splitlines():
+        first = (line.split() or [""])[0]
+        if first.isdigit():
+            total, seen = total + int(first), True
+    return total * 1024 if seen else None
+
+
+class SpaceDu:
+    """One background `du -skx` over dirs at a time: start() when due, poll() each sample for its bytes."""
+
+    def __init__(self, timeout: float = JOB_SPACE_DU_TIMEOUT_S, du: str = "/usr/bin/du") -> None:
+        self.timeout, self.du = timeout, du if os.path.exists(du) else "du"
+        self.proc: subprocess.Popen | None = None
+        self.started = 0.0
+        self.took: float | None = None
+
+    def start(self, dirs: list[str]) -> bool:
+        if self.proc is not None or not dirs:
+            return False
+        try:
+            self.proc = subprocess.Popen(["nice", "-n", "19", self.du, "-skx", *dirs], stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True)
+        except OSError:
+            return False
+        self.started = time.monotonic()
+        return True
+
+    def poll(self, wait: float = 0.0) -> int | None:
+        """The finished du's bytes (once), else None; past timeout the du is killed."""
+        if self.proc is None:
+            return None
+        try:
+            out, _ = self.proc.communicate(timeout=max(0.001, min(wait, self.timeout - (time.monotonic() - self.started))))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() - self.started >= self.timeout:
+                self.stop()
+            return None
+        self.took, self.proc = round(time.monotonic() - self.started, 2), None
+        return du_kib_total(out or "")
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            with contextlib.suppress(OSError):
+                self.proc.kill()
+            with contextlib.suppress(Exception):
+                self.proc.communicate(timeout=5)
+            self.proc = None
+
+
+# Network per job where several runners share the host's interfaces (net_workers > 1 left 8,354 of 9,548 rows out of
+# ci-io-weekly on 2026-11-29): nettop's per-process byte totals summed over the job's process tree, a pid's last
+# reading kept after it exits, as disk_by_pid does. A floor: a process born and gone between two reads, and
+# launchd's nsurlsessiond fetching for the job, are missed. The host counters (net_rx_mb) stay as they are.
+JOB_NET_TREE_EVERY_S = 30.0
+NETTOP_PROC = re.compile(r"^(.*[^\d:.].*)\.(\d+)$")  # name.pid; the time column (22:01:02.123456) is not one
+
+
+def parse_nettop_bytes(text: str) -> dict[int, tuple[int, int]]:
+    """pid -> (bytes_in, bytes_out) from `nettop -P -L 1 -x -J bytes_in,bytes_out` CSV; the header names the columns."""
+    out: dict[int, tuple[int, int]] = {}
+    cols: tuple[int, int] | None = None
+    for line in text.splitlines():
+        fields = [f.strip() for f in line.split(",")]
+        if "bytes_in" in fields and "bytes_out" in fields:
+            cols = (fields.index("bytes_in"), fields.index("bytes_out"))
+            continue
+        if cols is None or len(fields) <= max(cols):
+            continue
+        proc = next((m for m in map(NETTOP_PROC.match, fields) if m), None)
+        rx, tx = fields[cols[0]], fields[cols[1]]
+        if proc and rx.isdigit() and tx.isdigit():
+            pid = int(proc.group(2))
+            old = out.get(pid, (0, 0))
+            out[pid] = (old[0] + int(rx), old[1] + int(tx))
+    return out
+
+
+class NetTop(SpaceDu):
+    """One background nettop read at a time, polled like SpaceDu; poll() gives pid -> (in, out) bytes."""
+
+    def __init__(self, timeout: float = 20.0, nettop: str = "/usr/bin/nettop") -> None:
+        super().__init__(timeout)
+        self.nettop = nettop
+
+    def start(self, dirs: list[str] | None = None) -> bool:
+        if self.proc is not None or not os.path.exists(self.nettop):
+            return False
+        try:
+            self.proc = subprocess.Popen([self.nettop, "-P", "-L", "1", "-x", "-n", "-J", "bytes_in,bytes_out"],
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                         text=True)
+        except OSError:
+            return False
+        self.started = time.monotonic()
+        return True
+
+    def poll_bytes(self, wait: float = 0.0) -> dict[int, tuple[int, int]] | None:
+        if self.proc is None:
+            return None
+        try:
+            out, _ = self.proc.communicate(timeout=max(0.001, min(wait, self.timeout - (time.monotonic() - self.started))))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() - self.started >= self.timeout:
+                self.stop()
+            return None
+        self.proc = None
+        return parse_nettop_bytes(out or "")
+
+
+class JobSpace:
+    """The job's workspace peak and its caches' growth, from SpaceDu readings on their own schedules."""
+
+    def __init__(self, ws_every: float = JOB_SPACE_WS_EVERY_S, cache_every: float = JOB_SPACE_CACHE_EVERY_S,
+                 timeout: float = JOB_SPACE_DU_TIMEOUT_S, clock: Callable[[], float] = time.monotonic) -> None:
+        self.ws, self.cache = SpaceDu(timeout), SpaceDu(timeout)
+        self.ws_every, self.cache_every, self.clock = ws_every, cache_every, clock
+        self.next_ws = self.next_cache = 0.0
+        self.ws_peak: int | None = None
+        self.cache0: int | None = None
+        self.cache_last: int | None = None
+        self.cache_peak: int | None = None
+
+    def add_ws(self, size: int | None) -> None:
+        if size is not None:
+            self.ws_peak = size if self.ws_peak is None else max(self.ws_peak, size)
+
+    def add_cache(self, size: int | None) -> None:
+        if size is not None:
+            if self.cache0 is None:
+                self.cache0 = size
+            self.cache_last = size
+            self.cache_peak = size if self.cache_peak is None else max(self.cache_peak, size)
+
+    def tick(self, final: bool = False) -> None:
+        """Collect finished dus and start the due ones. final: the running dus and one fresh cache reading, all
+        inside JOB_SPACE_FINAL_WAIT_S, since job-completed reads the record within finish_sampler's 5 s."""
+        if final:
+            deadline = time.monotonic() + JOB_SPACE_FINAL_WAIT_S
+            left = lambda: max(0.0, deadline - time.monotonic())  # noqa: E731
+            self.add_ws(self.ws.poll(left()))
+            self.add_cache(self.cache.poll(left()))
+            if self.cache0 is not None and left() > 0 and self.cache.start(job_cache_dirs()):
+                self.add_cache(self.cache.poll(left()))  # a slow one is killed below: the last periodic reading stands
+            self.ws.stop()
+            self.cache.stop()
+            return
+        self.add_ws(self.ws.poll())
+        self.add_cache(self.cache.poll())
+        now = self.clock()
+        # the dirs are read again each time: RUNNER_TEMP or the checkout may appear after the job's first sample
+        if now >= self.next_ws and self.ws.start(job_space_dirs()):
+            self.next_ws = now + self.ws_every
+        if now >= self.next_cache and self.cache.start(job_cache_dirs()):
+            self.next_cache = now + self.cache_every
+
+    def fields(self) -> dict[str, Any]:
+        mib = 1024 * 1024
+        out: dict[str, Any] = {}
+        if self.ws_peak is not None:
+            out["workspace_peak_mb"] = self.ws_peak // mib
+        if self.cache0 is not None and self.cache_last is not None and self.cache_peak is not None:
+            out["cache_grow_mb"] = (self.cache_last - self.cache0) // mib
+            out["cache_grow_peak_mb"] = (self.cache_peak - self.cache0) // mib
+        for key, du in (("du_ws_s", self.ws), ("du_cache_s", self.cache)):
+            if du.took is not None:
+                out[key] = du.took
+        return out
+
+
 def parse_netstat_ibn(text: str) -> dict[str, int] | None:
     """{rx, tx} bytes over every non-loopback interface in `netstat -ibn` output (one <Link#N> row per interface
     carries its totals; address rows repeat them); None when the header has no byte columns."""
@@ -16398,6 +16731,9 @@ class JobSamples:
         self.net_start: dict[str, int] | None = None
         self.net_end: dict[str, int] | None = None
         self.workers_max: int | None = None
+        self.space: JobSpace | None = None  # start_sampler sets it: workspace peak and cache growth
+        self.net_by_pid: dict[int, tuple[int, int]] = {}  # the job tree's nettop bytes, pid -> (in, out)
+        self.net_gone = (0, 0)
 
     def add_disk(self, readings: dict[int, tuple[int, int]]) -> None:
         for pid, (written, read) in readings.items():
@@ -16405,6 +16741,17 @@ class JobSamples:
             if old is not None and written + read < old[0] + old[1]:  # a new process under a reused pid
                 self.disk_gone = (self.disk_gone[0] + old[0], self.disk_gone[1] + old[1])
             self.disk_by_pid[pid] = (written, read)
+
+    def add_net(self, readings: dict[int, tuple[int, int]], tree: set[int] | list[int]) -> None:
+        """The tree's pids from one nettop read; a reused pid that restarts lower banks the old process's bytes."""
+        for pid in tree:
+            if pid not in readings:
+                continue
+            rx, tx = readings[pid]
+            old = self.net_by_pid.get(pid)
+            if old and (rx < old[0] or tx < old[1]):
+                self.net_gone = (self.net_gone[0] + old[0], self.net_gone[1] + old[1])
+            self.net_by_pid[pid] = (rx, tx)
 
     def add_workers(self, n: int) -> None:
         self.workers_max = n if self.workers_max is None else max(self.workers_max, n)
@@ -16420,6 +16767,13 @@ class JobSamples:
         if a and b and b["rx"] >= a["rx"] and b["tx"] >= a["tx"]:  # a counter reset (an interface gone) reads as none
             out["net_rx_mb"], out["net_tx_mb"] = (b["rx"] - a["rx"]) // (1024 * 1024), (b["tx"] - a["tx"]) // (1024 * 1024)
             out["net_workers"] = self.workers_max
+        if self.net_by_pid or self.net_gone != (0, 0):
+            mib = 1024 * 1024
+            out["net_tree_rx_mb"] = (self.net_gone[0] + sum(r for r, _ in self.net_by_pid.values())) // mib
+            out["net_tree_tx_mb"] = (self.net_gone[1] + sum(t for _, t in self.net_by_pid.values())) // mib
+            out["net_tree_src"] = "nettop-tree-floor"
+        if self.space is not None:
+            out.update(self.space.fields())
         return out
 
     def add_cpu(self, readings: dict[int, tuple[float, float]]) -> None:
@@ -16753,6 +17107,8 @@ def start_sampler(watch_pid: int, state_dir: Path, meta: dict[str, Any], log: Pa
         started_mono = time.monotonic()
         samples = JobSamples(meta, os.cpu_count() or 1, started, interval)
         samples.net_start = host_net_bytes()
+        samples.space = JobSpace()
+        nettop, nettop_tree, nettop_next = NetTop(), set(), 0.0  # the tree when the running read began
         if disk_path:
             samples.disk_free_start = free_or_none(disk_path)
         written = None  # RUNNER_JOB_WRITTEN: (the runner's name, the job's JobWritten, its nonce)
@@ -16787,6 +17143,13 @@ def start_sampler(watch_pid: int, state_dir: Path, meta: dict[str, Any], log: Pa
                 samples.add_cpu(tree_cpu_seconds(tree))
                 samples.add_disk(tree_disk_bytes(tree))
                 samples.add_workers(sum(1 for row in rows if os.path.basename(row[4]) == WORKER_NAME))
+                with contextlib.suppress(Exception):
+                    samples.space.tick()
+                with contextlib.suppress(Exception):
+                    if (got := nettop.poll_bytes()) is not None:
+                        samples.add_net(got, nettop_tree | set(tree))
+                    if time.monotonic() >= nettop_next and nettop.start():
+                        nettop_tree, nettop_next = set(tree), time.monotonic() + JOB_NET_TREE_EVERY_S
                 samples.add(load_average(), split, interval, queue, *disk_busy,
                             free=free_or_none(disk_path) if disk_path else None,
                             rss_kib=tree_kib(tree, rss), footprint_kib=tree_kib(tree, phys_footprints_kib(tree)))
@@ -16858,7 +17221,14 @@ def start_sampler(watch_pid: int, state_dir: Path, meta: dict[str, Any], log: Pa
         if disk_path:
             samples.disk_free_end = free_or_none(disk_path)
         samples.net_end = host_net_bytes()
-        record = samples.summary(time.time())
+        ended = time.time()  # the job's end, before the last du readings below
+        with contextlib.suppress(Exception):
+            samples.space.tick(final=True)
+        with contextlib.suppress(Exception):
+            if (got := nettop.poll_bytes(1.0)) is not None:
+                samples.add_net(got, nettop_tree)
+            nettop.stop()
+        record = samples.summary(ended)
         with contextlib.suppress(Exception):
             labels = runner_labels(state_dir, meta.get("runner"))
             record["runner_labels"] = sorted(labels) if labels else None
@@ -18377,6 +18747,12 @@ def main(argv: list[str] | None = None) -> int:
                                   trusted_next_signing=args.trusted_next_signing,
                                   workflow_ref=os.environ.get("GITHUB_WORKFLOW_REF"), job=os.environ.get("GITHUB_JOB"),
                                   run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT"))
+            if not why and ios_internal_dispatch(os.environ.get("GITHUB_EVENT_NAME"), args.trusted_ref or "(unset)",
+                                                 args.trusted_repo or "(unset)"):
+                # IOS_INTERNAL_DISPATCH: the archive builds inputs.sha, so only a commit already on feat-cmux-next
+                sha = ios_internal_sha(event) or ""
+                if unmerged := ios_internal_unmerged(sha):
+                    why = f"untrusted: {unmerged}"
             if why:
                 return refused(why)
         want: dict[str, Any] = {}
@@ -18952,4 +19328,16 @@ def install_staged_hook(hook_dir: Path) -> str | None:
 
 
 if __name__ == "__main__":
+    try:  # the rename to cmux-runner-hook (cmuxterm-hq docs/design/glaeda-into-cmux.md): an old-name use is counted, silently
+        import importlib.util as _cmux_names_util
+        import os.path as _cmux_names_path
+        _cmux_names_spec = _cmux_names_util.spec_from_file_location(
+            "cmux_names", _cmux_names_path.join(_cmux_names_path.dirname(_cmux_names_path.abspath(__file__)), "cmux_names.py"))
+        _cmux_names = _cmux_names_util.module_from_spec(_cmux_names_spec)
+        import sys
+        sys.modules["cmux_names"] = _cmux_names
+        _cmux_names_spec.loader.exec_module(_cmux_names)
+        _cmux_names.count_old_name("glaeda-cmux-runner-hook", "cmux-runner-hook")
+    except Exception:  # noqa: BLE001  a missing or failing counter never costs the call
+        pass
     raise SystemExit(main())

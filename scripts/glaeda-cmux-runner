@@ -452,9 +452,9 @@ def xcode_present(app: dict[str, Any]) -> bool:
 
 
 def ios_sim_present(apps: list[dict[str, Any]], builds: list[str]) -> bool | None:
-    """Every iOS simulator runtime build in builds (23F77) is available (simctl, read-only). Runtimes are shared by
-    every Xcode on the machine, so the member's first verified Xcode answers for all. None when simctl gives no
-    usable answer."""
+    """Every iOS simulator runtime build in builds (23F77) is available and has an available iPhone on it (simctl,
+    read-only). Runtimes are shared by every Xcode on the machine, so the member's first verified Xcode answers for
+    all. None when simctl gives no usable answer."""
     developer = Path(str(apps[0].get("path") or "")) / "Contents/Developer"
     code, out = run(["/usr/bin/xcrun", "simctl", "list", "runtimes", "-j"],
                     env={**os.environ, "DEVELOPER_DIR": os.fspath(developer)})
@@ -466,9 +466,31 @@ def ios_sim_present(apps: list[dict[str, Any]], builds: list[str]) -> bool | Non
         return None
     if not isinstance(runtimes, list):
         return None
-    have = {str(r.get("buildversion")) for r in runtimes
-            if isinstance(r, dict) and r.get("isAvailable") and r.get("platform") == "iOS"}
-    return all(b in have for b in builds)
+    ids = {str(r.get("buildversion")): str(r.get("identifier")) for r in runtimes
+           if isinstance(r, dict) and r.get("isAvailable") and r.get("platform") == "iOS"}
+    if not all(b in ids for b in builds):
+        return False
+    # SIM_DEVICE: a runtime with no available iPhone on it is no simulator. cmux's jobs test on an available iPhone
+    # of the runtime (cmux scripts/ci/ios_sim_udid.py), so a mini whose iPhones were deleted or went unavailable
+    # kept the simulator labels and turned each PR it took red after its build ("no available iOS 26 iPhone
+    # simulator on cmux11s-mac-mini-glaeda-20", cmux#68439 job 141609356767, 2026-11-30; glaeda-1, -5, -6 on
+    # 2026-11-29, cmuxterm-hq#42119). Filtered to iPhones so the listing stays under run()'s 64 KiB.
+    code, out = run(["/usr/bin/xcrun", "simctl", "list", "devices", "iPhone", "-j"],
+                    env={**os.environ, "DEVELOPER_DIR": os.fspath(developer)})
+    if code != 0:
+        return None
+    try:
+        devices = json.loads(out[out.find("{"):]).get("devices")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(devices, dict):
+        return None
+    def has_iphone(runtime_id: str) -> bool:
+        items = devices.get(runtime_id)
+        return isinstance(items, list) and any(
+            isinstance(d, dict) and d.get("isAvailable") and str(d.get("name") or "").startswith("iPhone")
+            for d in items)
+    return all(has_iphone(ids[b]) for b in builds)
 
 
 def macos_major() -> str | None:
@@ -4727,4 +4749,16 @@ def install_or_uninstall(ctx: Context, args: argparse.Namespace, raw_argv: list[
 
 
 if __name__ == "__main__":
+    try:  # the rename to cmux-runner (cmuxterm-hq docs/design/glaeda-into-cmux.md): an old-name use is counted, silently
+        import importlib.util as _cmux_names_util
+        import os.path as _cmux_names_path
+        _cmux_names_spec = _cmux_names_util.spec_from_file_location(
+            "cmux_names", _cmux_names_path.join(_cmux_names_path.dirname(_cmux_names_path.abspath(__file__)), "cmux_names.py"))
+        _cmux_names = _cmux_names_util.module_from_spec(_cmux_names_spec)
+        import sys
+        sys.modules["cmux_names"] = _cmux_names
+        _cmux_names_spec.loader.exec_module(_cmux_names)
+        _cmux_names.count_old_name("glaeda-cmux-runner", "cmux-runner")
+    except Exception:  # noqa: BLE001  a missing or failing counter never costs the call
+        pass
     raise SystemExit(main())

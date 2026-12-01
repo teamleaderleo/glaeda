@@ -80,16 +80,34 @@ host_drain() {  # hold new jobs off the fleet host lock until stdin closes (glae
   # A host.lock.waiters entry <pid>-onboard, live while perl's pid is: the build worker then leases no new job or
   # step here, and what runs finishes, so the lock frees between jobs. It takes no lock itself. The caller closes
   # stdin (or its ssh drops) to remove the entry; no waiters dir means nothing to drain.
+  # Bounded: an operator whose ssh vanished without the remote seeing EOF (Mac asleep, network gone) left the entry
+  # live and the host's worker paused on host_lock_waiter for hours with no lock holder (2026-11-30). The caller
+  # writes a byte every DRAIN_KEEPALIVE_S; once one has come, silence past DRAIN_SILENCE_S ends the drain, and no
+  # drain outlives DRAIN_MAX_S (for callers that send no keepalive).
   [ -d "$GLAEDA_FLEET_DIR/host.lock.waiters" ] || { say "no host.lock.waiters here, nothing to drain"; return 0; }
   perl -e '
-    my $waiter = "$ARGV[0]/host.lock.waiters/$$-onboard";
+    my ($dir, $silence, $max) = @ARGV;
+    my $waiter = "$dir/host.lock.waiters/$$-onboard";
     open(my $w, ">", $waiter) or do { print STDERR "glaeda-mini-fleet: cannot write $waiter ($!)\n"; exit 3 };
     close($w);
     $SIG{$_} = sub { unlink $waiter; exit 0 } for qw(TERM INT HUP);
     $| = 1; print "draining\n";
-    my $buf; 1 while sysread(STDIN, $buf, 4096);
+    my ($start, $heard, $buf) = (time, 0, "");
+    while (1) {
+      my $left = $start + $max - time;
+      if ($left <= 0) { print STDERR "glaeda-mini-fleet: drain ended at its ${max}s bound\n"; last }
+      my $wait = $heard ? $heard + $silence - time : $left;
+      if ($wait <= 0) { print STDERR "glaeda-mini-fleet: drain ended, no keepalive for ${silence}s\n"; last }
+      $wait = $left if $left < $wait;
+      my $rin = ""; vec($rin, fileno(STDIN), 1) = 1;
+      my $n = select(my $rout = $rin, undef, undef, $wait);
+      next if $n <= 0;
+      my $got = sysread(STDIN, $buf, 4096);
+      last unless $got;
+      $heard = time;
+    }
     unlink $waiter;
-  ' "$GLAEDA_FLEET_DIR"
+  ' "$GLAEDA_FLEET_DIR" "${DRAIN_SILENCE_S:-120}" "${DRAIN_MAX_S:-18000}"
 }
 
 # One changing step at a time per host: an SSH timeout on the operator side does not stop the remote
@@ -119,6 +137,29 @@ cmux_clone() {  # REPO REF ROOT DEPTH
   fi
   [ ! -e "$root" ] || refuse "$root exists and is not a git checkout"
   git clone --depth 1 --branch "$2" --progress "https://github.com/$1.git" "$root"
+  submodules "$3" "$4"
+}
+
+# Bring a clean checkout to REF. cmux_clone leaves an existing checkout where it is, and accept-local builds from
+# it: 2026-11-29 a two-month-old shallow ~/cmux failed "No Xcode is pinned for macOS 27 runners". It never
+# discards: a dirty tree, or commits no remote has, are refused. The fetch is shallow, so the branch is set to
+# FETCH_HEAD (--ff-only fails on a shallow clone: "unrelated histories").
+cmux_to_ref() {  # REPO REF ROOT DEPTH
+  local root want; root=$(home "$3")
+  [ -e "$root/.git" ] || refuse "$root is not a git checkout"
+  if [ -n "$(git -C "$root" status --porcelain)" ]; then
+    refuse "$root has local changes (git status --porcelain is not empty); commit, stash or move them, then run repair again. Nothing was changed"
+  fi
+  git -C "$root" fetch --depth 1 "https://github.com/$1.git" "$2"
+  want=$(git -C "$root" rev-parse --verify -q 'FETCH_HEAD^{commit}') || refuse "fetching $2 from $1 gave no commit"
+  if [ "$(git -C "$root" rev-parse HEAD)" = "$want" ]; then
+    say "unchanged: $root is at $2 (${want:0:12})"; submodules "$3" "$4"; return
+  fi
+  if [ -n "$(git -C "$root" rev-list -n 1 HEAD --not --remotes --tags)" ]; then
+    refuse "$root has commits that no remote has; push or move them, then run repair again. Nothing was changed"
+  fi
+  git -C "$root" checkout -q -B "$2" FETCH_HEAD
+  say "moved: $root to $2 (${want:0:12})"
   submodules "$3" "$4"
 }
 

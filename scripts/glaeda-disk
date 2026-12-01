@@ -1455,6 +1455,14 @@ CMUX_NEXT_DRAIN_HOOK_SHA256 = frozenset({
     "488278e77d478392abdd187401e31d174178e9357cc2f1512c9ce72890a0ecf4",
     "6d34fa432eb27903b1ab8063528fbc9f97d97bec5862e29bff30ac354cfbc656",
     "2f14ba574414be1148b0f0f3bd04cab787cda5afd902f540aafd5f94fe6c4b82",
+    "46a93adb1df767f0ab880081fb4f91cf79122e77395e0669621cf43b3a0d0297",
+    "f673fcf3ff0fa05157237a8018914e63bdc36eaf20e1d60b29a1ffcea1a07ecc",
+    "9f07e825243c7b77bde78ac1b7efab4c6772b04074bfca7861b1babf150b56fa",
+    "cc123b36e57902b5196a4159dcbd7fc4cf4e9106107e3ed6a7d8a1e6cd41267c",
+    "f9923b0e59142a871208d5f6a98f0730eaa91f9924d3902b23ee3f7597be2832",
+    "6411ac842c7a81bd6df4a43d0e7056b221b419243419fb5f068fe5b21265ed63",
+    "304ed67b9432d083aa6f9585433dc59c7410a501eff10453e01cd5f760931e04",
+    "2429497838ad5d2001c90646a8ac361649cb9344023c3f324643a1481adc7c83",
 })
 CMUX_NEXT_CI_PRESERVED_NAMES = frozenset({
     "SourcePackages", "ModuleCache.noindex", "SDKStatCaches.noindex",
@@ -3335,6 +3343,11 @@ SIM_DEVICE_FAMILY = "simulator-device-data"
 SIM_DEVICE_IDLE_HOURS = DEFAULT_AGE_HOURS  # since simctl's lastBootedAt
 SIM_DEVICE_MIN_BYTES = 512 * 1024 ** 2  # dataPathSize under this: a fresh or erased device, nothing to gain
 SIM_DEVICE_BUDGET_S = 300.0  # one pass erases for at most this long; the next pass continues
+# cmux CI's warm simulator pool (cmuxterm-hq build-fleet/cmd/worker/sim_warm.go, hq#42384) keeps slim simulators named
+# cmux-ci-warm booted in the build user's default set, for steps to lease. A free one is booted, so simctl refuses to
+# erase it, but one that crashed or is between shutdown and the worker's delete is the pool's own: the worker deletes
+# it and boots a fresh clone. Erasing it would race that and wipe a phone the pool may still hand out.
+SIM_WARM_PREFIX = "cmux-ci-warm"
 
 
 def _device_plist_age_hours(home: str, now: float) -> float | None:
@@ -3390,6 +3403,8 @@ def sim_device_items(devices: object, cmds: str, opened: frozenset[str], now: fl
             name = d.get("name")
             if not isinstance(name, str) or not name:
                 keep.append("its name cannot be read")
+            elif name.startswith(SIM_WARM_PREFIX):
+                keep.append("cmux CI's warm simulator pool owns it")
             if re.search(re.escape(udid), cmds, re.I) or (
                     isinstance(name, str) and name and re.search(
                         r"(?:^|[\s'\"=,])" + re.escape(name) + r"(?=$|[\s'\",])", cmds, re.M)):
@@ -6380,8 +6395,14 @@ def default_families(role: str = "fleet-mini") -> list[Family]:
         # while a Go build runs) stays recent. Any git data inside keeps it, as everywhere else.
         Family("user-cache", HOME / ".cache", True, "the tool re-downloads or rebuilds it",
                # glaeda* holds glaeda-gh daemon state, the minis' native cache root, fleet-cas deployments
-               # and benchmark receipts; huggingface keeps its token; codex-runtimes is an install
-               skip=("cmux-job", "huggingface", "codex-runtimes", JOURNEY_CACHE.parts[-1]), skip_prefixes=("glaeda",),
+               # and benchmark receipts; huggingface keeps its token; codex-runtimes is an install;
+               # cmux-projection holds the keep dirs of projected wt checkouts (<owner>/<repo>/<name>-<hash>/real is
+               # the checkout's written files), owned by leo-workspace tools/wt and reclaimed by worktree_reclaim
+               # once no worktree names them. As one cache item it was uncommitted checkout state judged as a
+               # cache, and its single du (16 GB, 112 checkouts on a lane host) outran DU_TIMEOUT_S every
+               # pass: eviction_stuck on a lane host, 2026-11-29, 13.1 GB never sized or owned.
+               skip=("cmux-job", "huggingface", "codex-runtimes", "cmux-projection", JOURNEY_CACHE.parts[-1]),
+               skip_prefixes=("glaeda",),
                owner="tools (XDG cache)", rebuild_minutes=5, pressure_only=role == "devbox", platform=host_cache_platform()),
         Family("library-caches", HOME / "Library/Caches", True, "the app re-downloads or rebuilds it",
                mirror_idle_hours=CMUX_JOB_MIRROR_HOURS if mirror_host else None, mirror_include=("cmux",),

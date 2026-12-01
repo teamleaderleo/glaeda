@@ -72,6 +72,7 @@ SHIPPED_UPSTREAM_DOWN_GRACE = gg.UPSTREAM_DOWN_GRACE
 os.environ["GLAEDA_FAST_PATCH_WATCH"] = "0"  # a daemon a test starts never fast-patches this host
 os.environ.pop("CLAUDECODE", None)  # the suite run from a Claude Code shell is the CI run: CacheWarmCapTest sets it
 os.environ["GLAEDA_LAND_AGENT_WAIT_CAP"] = "0"  # likewise for an agent shell's session variables: LandAgentWaitCapTest
+os.environ["GLAEDA_LAND_MERGE_NOW"] = "0"  # `land` reads GitHub itself only in LandMergeNowTest, never this host's
 gg.UPSTREAM_CONFIG = Path(tempfile.gettempdir()) / f"glaeda-gh-test-no-upstream-{os.getpid()}.json"
 # Nor may a host's own gh-daemon.json change the pacing the tests expect.
 gg.DAEMON_CONFIG = Path(tempfile.gettempdir()) / f"glaeda-gh-test-no-daemon-config-{os.getpid()}.json"
@@ -30609,6 +30610,71 @@ class LandTest(Base):
             e = self.tick(gg.NUDGE_MIN * 3 + 1)
         self.assertEqual(len(self.w.gh_calls("api")), 1)
 
+    LABEL_QUOTA = ("land-judge: refused: hq/land-tier is pending and the PR needs ready-to-land at {head}. Could not "
+                   "add ready-to-land: gh: lane-gh call pr_edit o/r: refused: cannot read PR 1 (HTTP 403): quota: PR 1 "
+                   "could not be read, retry after {stamp}Z (321s); nothing was written. REST answered HTTP 403")
+
+    def test_a_label_write_the_broker_refused_for_quota_waits_for_the_reset_and_never_stops(self):
+        """hq#42912 and hq#42919, 2026-11-30: the ready-to-land add was refused by GitHub's quota through the broker
+        ("(HTTP 403): quota: ... retry after 06:24Z (321s)"), each judgment counted, and both stopped
+        "land_tier_pending: 3 identical refusals in a row". Now the row parks until the named reset, is judged
+        again after it, and no number of such refusals stops it."""
+        self.pr(LA)
+        self.land()
+        for n in range(1, gg.LAND_STREAK_STOP + 3):
+            until = self.t + 5 * 60
+            stamp = time.strftime("%H:%M", time.gmtime(until))
+            self.w.answers.append(refusal(
+                "land_tier_pending", LA, {"kind": "command", "text": self.TIER}, self.TIER,
+                self.LABEL_QUOTA.format(head=LA, stamp=stamp)))
+            e = self.tick(gg.NUDGE_MIN * 3 + 1) if n > 1 else self.tick()
+            with self.subTest(n=n):
+                self.assertEqual((e["state"], e["wait"]["kind"]), ("waiting", "quota"), e.get("wait"))
+                self.assertTrue(e["wait"].get("said"), e["wait"])
+                self.assertGreaterEqual(e["wakeAt"], until - 60, e["wait"])  # HH:MMZ: up to its minute's end
+                self.assertTrue(e["wait"].get("own"), e["wait"])  # its own row, not the whole queue
+                self.assertNotIn("stopped", [h["event"] for h in e["history"]])
+                self.assertFalse(e.get("stepFail"))
+            self.t = max(self.t, e["wakeAt"]) + 1  # past the reset: judged again
+        self.assertEqual(len(self.w.explains()), gg.LAND_STREAK_STOP + 2)
+        self.w.answers.append(ok_answer(LA))
+        self.tick(1)
+        self.assert_merged_at(LA)
+
+    def test_a_label_write_refused_for_a_real_reason_still_counts_toward_the_stop(self):
+        """The same pr_edit refused for a reason that is not quota (a teammate's branch) is not parked: it stops
+        land_tier_pending after LAND_STREAK_STOP identical refusals, as before."""
+        real = ("land-judge: refused: hq/land-tier is pending and the PR needs ready-to-land at {head}. Could not add "
+                "ready-to-land: gh: lane-gh call pr_edit o/r: refused: branch feat/x was not pushed by VM lane-9 (HTTP "
+                "403); retry after the owner hands it off")
+        self.assertFalse(gg.LAND_LABEL_WRITE_QUOTA.search(real))
+        self.pr(LA)
+        self.land()
+        e = None
+        for n in range(gg.LAND_STREAK_STOP + 2):
+            self.w.answers.append(refusal("land_tier_pending", LA, {"kind": "command", "text": self.TIER}, self.TIER,
+                                          real.format(head=LA)))
+            e = self.tick(gg.NUDGE_MIN * 3 + 1) if n else self.tick()
+            self.assertNotEqual((e.get("wait") or {}).get("kind"), "quota", e.get("wait"))
+            if e["state"] == "stopped":
+                break
+        self.assertEqual(e["state"], "stopped", e.get("wait"))
+        self.assertIn("identical refusals", json.dumps(e["history"][-3:]))
+
+    def test_the_label_write_quota_words_are_the_brokers_pr_edit_refusal_only(self):
+        for said in ("gh: lane-gh call pr_edit manaflow-ai/cmuxterm-hq: refused: cannot read PR 42919 (HTTP 403): "
+                     "quota: PR 42919 could not be read, retry after 06:24Z (321s); nothing was written.",
+                     "lane-gh call pr_edit o/r: refused: GitHub rate limit (HTTP 429) on the broker host's gh login; "
+                     "retry after 07:01:30Z"):
+            self.assertTrue(gg.LAND_LABEL_WRITE_QUOTA.search(said), said)
+        self.assertTrue(gg.LAND_STEP_QUOTA.search("cannot read PR 7 (HTTP 403): quota: PR 7 could not be read, "
+                                                  "retry after 06:24Z (321s)"))
+        for said in ("lane-gh call pr_edit o/r: refused: branch feat/x was not pushed by VM lane-9 (HTTP 403)",
+                     "job log: API rate limit exceeded, retry after 06:24Z",  # a red job's log, not the broker's write
+                     "lane-gh call pr_view o/r: refused: cannot read PR 1 (HTTP 403): quota: retry after 06:24Z",
+                     "PR 1 could not be read: REST answered HTTP 403 (Resource not accessible) and GraphQL answered"):
+            self.assertFalse(gg.LAND_LABEL_WRITE_QUOTA.search(said), said)
+
     def compile_refusal(self, head: str, sha: str | None = None, code: str = "compile_missing") -> tuple[int, dict]:
         nxt = f"cmux-ci compile-check --ref {sha or head} --app --release"
         return refusal(code, head, {"kind": "command", "text": nxt}, nxt,
@@ -34517,6 +34583,25 @@ class LandTest(Base):
                          [("Skill test scope", "stale_tested_base"), ("tests", "no_base_red")], rows)
         self.assertEqual(more, 0)
 
+    def test_an_unexcused_ws_check_whose_status_could_not_be_read_is_ws_status_unread(self):
+        # 2026-11-30: 12 of the 19 "other" rows in 24 h were ws-check refusals whose commit status the judge could not
+        # tie to its run ("'ws-check' on SHA: its status (...) does not match run N's WS_CHECK_RESULT"); no kind
+        # matched the "on SHA: " prefix. They are ws_status_unread, not a verdict on the head.
+        sha = "7a35dbbcef53e0f4a042f36cd3f50f5c1dc45d43"
+        why = (f"land-judge: refused: base_red_excuse.py exit 1: not excused: 'ws-check' on {sha}: its status (\"14 "
+               "failed after discounting 19 on main 8ea92e3c: test_fable_analysis.py [h1; log x]\") does not match "
+               "run 46230000001's WS_CHECK_RESULT\n"
+               f"not excused: 'ws-a' on {sha}: failure \"boom\" names no failed steps; only 'N of M steps failed: "
+               "...' or 'N failed after discounting K on main SHA8: UNIT' is read per test\n"
+               f"not excused: 'ws-b' on {sha}: its status links nothing, not a o/r Actions run, and this repo\n"
+               f"not excused: 'ws-c' on {sha}: an unknown status state 'weird'\n"
+               "not excused: 'tests' is not red on main run 45841773842 (success)")
+        rows, more = gg.land_unexcused(why)
+        self.assertEqual([(r["name"], r["kind"]) for r in rows],
+                         [("ws-check", "ws_status_unread"), ("ws-a", "ws_status_unread"), ("ws-b", "ws_status_unread"),
+                          ("ws-c", "ws_status_unread"), ("tests", "no_base_red")], rows)
+        self.assertEqual(more, 0)
+
     def test_a_judgment_logs_the_wait_it_ended(self):
         # "woke" alone did not say which wait's timer ran (queue host, 2026-11-22: 42 checks_running rows why=woke).
         self.pr(LA)
@@ -35131,6 +35216,48 @@ class LandTest(Base):
         self.assertLess(self.t - start, gg.LAND_HEAD_TIMEOUT + 120)  # not the hour
         self.assertIn("3 commit(s) behind main", e["stop"]["reason"])
         self.assertIn(f"gh pr update-branch 1 -R o/r --match-head-commit {LA}", e["stop"]["next"])
+
+    def test_an_unanswered_update_with_no_new_head_is_read_and_stops_at_once(self):
+        # manaflow-ai/cmux#69653, 2026-11-30: the update-branch step exited 124 ("the broker sent no answer"), the
+        # head never moved, and the row waited 3,669 s before stopping update_branch_no_new_head. A send with no
+        # answer is read like an answered one: after the head wait, one compare decides it, not the hour.
+        self.noop_update_pr(json.dumps({"s": "diverged", "b": 3}))
+        self.w.gh_rc["update"] = 124
+        start = self.t
+        e = self.run_hour(lambda: refusal("tip_merge", LA, {"kind": "update_branch", "expected_head_sha": LA}),
+                          seconds=gg.LAND_UPDATE_ONCE, step=30.0)
+        updates = [c for c in self.w.gh_calls("api") if "update-branch" in " ".join(c)]
+        self.assertEqual((len(updates), e["state"], e["stop"]["code"]), (1, "stopped", "update_branch_no_new_head"))
+        self.assertLess(self.t - start, gg.LAND_HEAD_TIMEOUT + 120)  # not the hour
+        self.assertIn("got no answer", e["stop"]["reason"])
+        self.assertIn("3 commit(s) behind main", e["stop"]["reason"])
+
+    def test_an_unanswered_update_at_a_head_that_holds_its_base_is_judged_again_at_once(self):
+        # The same 124, where GitHub's compare reads the head already holding its base: nothing to update, so the
+        # same head is judged again within minutes, never a wait for a head change.
+        self.noop_update_pr(json.dumps({"s": "ahead", "b": 0}))
+        self.w.gh_rc["update"] = 124
+        e = self.run_hour(lambda: refusal("tip_merge", LA, {"kind": "update_branch", "expected_head_sha": LA}),
+                          seconds=gg.LAND_HEAD_TIMEOUT + 120, step=30.0)
+        self.assertIn("update_noop", [h["event"] for h in e["history"]], e.get("stop"))
+        updates = [c for c in self.w.gh_calls("api") if "update-branch" in " ".join(c)]
+        self.assertEqual(len(updates), 1)
+
+    def test_an_unanswered_update_whose_result_cannot_be_read_is_read_again_not_waited_out(self):
+        # A 124 whose compare fails too (the same dark broker drops reads) is read again each LAND_HEAD_TIMEOUT,
+        # and still stops at LAND_UPDATE_ONCE (the stop is kept).
+        self.noop_update_pr(None)
+        self.w.gh_rc["update"] = 124
+        e = self.run_hour(lambda: refusal("tip_merge", LA, {"kind": "update_branch", "expected_head_sha": LA}),
+                          seconds=gg.LAND_UPDATE_ONCE / 2, step=30.0)
+        compares = [c for c in self.w.gh_calls("api") if "compare/main..." in " ".join(c)]
+        self.assertGreaterEqual(len(compares), 3, compares)
+        self.assertNotEqual(e["state"], "stopped", e.get("stop"))
+        e = self.run_hour(lambda: refusal("tip_merge", LA, {"kind": "update_branch", "expected_head_sha": LA}),
+                          seconds=gg.LAND_UPDATE_ONCE, step=30.0)
+        self.assertEqual((e["state"], e["stop"]["code"]), ("stopped", "update_branch_no_new_head"))
+        updates = [c for c in self.w.gh_calls("api") if "update-branch" in " ".join(c)]
+        self.assertEqual(len(updates), 1)
 
     def queued_update_origin(self, main_path: str, attrs: str = "goals/*.md merge=union\n") -> tuple[str, str]:
         """A real origin (union_origin, MAIN_PATH as there), the PR pinned at its head with base main, and the
@@ -35960,6 +36087,35 @@ class LandTest(Base):
         run = {**real, "checks": [*real["checks"], {"name": "build", "workflow": "CI", "id": "CR_x",
                                                     "status": "IN_PROGRESS", "conclusion": None}]}
         self.assertEqual(judged(run), (0, True))
+
+    def test_a_truncated_rollups_lander_verdict_past_page_one_holds_no_base_merge(self):
+        # commit_statuses: manaflow-ai/cmux#66657 at 16f4543f (2026-11-29). 856 check runs, all finished; the rollup's
+        # first page named no status, its counts said one pending ("next-autoland / verdict"), and the base update
+        # land_judge named was deferred "checks still running at the head" four times until a person sent it.
+        runs = [{"name": f"job {i}", "workflow": "CI", "id": f"CR_{i}", "runId": 1, "status": "COMPLETED",
+                 "conclusion": "SUCCESS"} for i in range(100)]
+        verdict = {"name": "next-autoland / verdict", "workflow": None, "status": "PENDING",
+                   "description": "next-autoland did not judge this head within 60m; queued for next pass"}
+        land_tier = {"name": "cmux/land-tier", "workflow": None, "status": "COMPLETED", "description": "full"}
+        counts = {"runs": {"SUCCESS": 856}, "statuses": {"SUCCESS": 1, "PENDING": 1}}
+        cut = {"headRefOid": LA, "state": "OPEN", "checksTruncated": True, "checkCounts": counts, "checks": runs}
+        self.assertTrue(gg.land_update_held(cut, LA))  # an older copy cannot name it: it still holds, as before
+        named = {**cut, "statusesAll": [land_tier, verdict]}
+        self.assertFalse(gg.land_update_held(named, LA))  # named in the commit's own list: another lander's answer
+        job = {**cut, "statusesAll": [land_tier, verdict, {"name": "ws-check", "workflow": None, "status": "PENDING",
+                                                           "description": "cmux-ci run 1 running"}]}
+        self.assertTrue(gg.land_update_held(job, LA))  # a pool job's pending status still defers it
+        # the read asks for the list, and parse_pr carries it
+        self.assertIn("status { contexts { context state description } }", gg.PR_FIELDS)
+        node = {"number": 1, "state": "OPEN", "headRefOid": LA, "commits": {"nodes": [{"commit": {
+            "oid": LA, "status": {"contexts": [{"context": "next-autoland / verdict", "state": "PENDING",
+                                                 "description": "x"},
+                                                {"context": "cmux/land-tier", "state": "SUCCESS"}]},
+            "statusCheckRollup": {"state": "PENDING", "contexts": {"totalCount": 0, "nodes": []}}}}]}}
+        self.assertEqual([(c["name"], c["status"]) for c in gg.parse_pr(node)["statusesAll"]],
+                         [("next-autoland / verdict", "PENDING"), ("cmux/land-tier", "COMPLETED")])
+        self.assertNotIn("statusesAll", gg.parse_pr({**node, "commits": {"nodes": [{"commit": {
+            "oid": LA, "statusCheckRollup": {"state": "PENDING", "contexts": {"nodes": []}}}}]}}))
 
     def test_a_base_update_the_merge_train_holds_says_so_in_its_judged_row(self):
         # manaflow-ai/cmux#61375, 2026-11-27: four "judged base_update step=retry" rows with no update read as the
@@ -39386,6 +39542,47 @@ class LandTest(Base):
             self.pr(LA)
             self.tick(120)
         self.assertEqual(len(self.quiet_notices()), 1, self.q.entries[self.KEY]["history"][-4:])
+
+    def test_a_forward_held_on_checks_running_is_landed_again_once_its_checks_finish(self):
+        # LAND_FORWARD_CHECKS_DONE: manaflow-ai/cmux#66126, 2026-11-30: the far host held it checks_running; its checks
+        # all finished, and the row sat held until its owner merged it by hand. Now the finish lands it again, pinned.
+        e = self.handed_off()
+        rid = e["requestId"]
+        done: dict = {}
+        self.q.feed_done = lambda key, sha: done.get(sha)
+        self.q.checks_done = lambda key, sha: True if sha in done else None
+        held = {"state": "waiting", "updated": self.t, "stop": None,
+                "judged": {"code": "checks_running", "step": "wait_pr", "ok": False, "head": LA[:12], "at": self.t}}
+        for _ in range(5):  # held, checks still running: nothing taken back
+            self.w.outcomes = {"o/r#1": {**held, "updated": self.t}}
+            self.pr(LA)
+            e = self.tick(120)
+        self.assertEqual(e["state"], "forwarded")
+        self.assertEqual(e["forwardHeld"]["code"], "checks_running")
+        self.assertNotIn("forwardRelanded", e)
+        done[LA] = self.t  # the last check at the pin completes
+        for _ in range(3):
+            self.w.outcomes = {"o/r#1": {**held, "updated": self.t}}
+            self.pr(LA)
+            e = self.tick(120)
+        self.assertEqual([h["event"] for h in e["history"] if h["event"] == "forward_checks_done"],
+                         ["forward_checks_done"], e["history"][-6:])
+        self.assertEqual(e["forwardRelanded"]["head"], LA)
+        self.assertNotEqual(e["requestId"], rid, "a new request id: the far queue applies it and judges it now")
+        self.assertEqual(e.get("pinSha"), LA)
+
+    def test_a_forward_held_on_checks_running_with_no_finish_event_is_not_landed_again(self):
+        e = self.handed_off()
+        self.q.feed_done = lambda key, sha: None
+        self.q.checks_done = lambda key, sha: True
+        held = {"state": "waiting", "stop": None,
+                "judged": {"code": "checks_running", "step": "wait_pr", "ok": False, "head": LA[:12], "at": self.t}}
+        for _ in range(8):
+            self.w.outcomes = {"o/r#1": {**held, "updated": self.t}}
+            self.pr(LA)
+            e = self.tick(120)
+        self.assertNotIn("forwardRelanded", e)
+        self.assertEqual(e["state"], "forwarded")
 
     def test_a_no_verdict_fyi_after_a_lapsed_hold_names_the_far_hosts_last_answer(self):
         # LAND_FORWARD_LAST_HOLD: manaflow-ai/cmux#66085, 2026-11-29: the far host held it red_not_excused (step retry,
@@ -54467,6 +54664,19 @@ class PendingRowsConfirmByProbe(unittest.TestCase):
         self.assertEqual(d.probe_refusal(e), "rollup-stale")
         self.assertFalse(d.probe_ok(e))
 
+    def test_a_partial_read_before_paging_is_read_in_full_once(self):
+        d = gg.Daemon.__new__(gg.Daemon)
+        d.now = gg.SUITES_PAGED_SINCE + 5000
+        d.rollup_wanted = lambda: frozenset()
+        d.pr_behind = lambda c: False
+        d.rollup_stale = lambda key, c: False
+        cache = {"fp": self.fp(), "via": "graphql", "fullAt": d.now - 60, "wholeAt": gg.SUITES_PAGED_SINCE - 100,
+                 "data": {"state": "OPEN", "checks": [], "checksPageError": gg.SUITES_PAST_ONE_PAGE}}
+        e = {"key": "pr:o/r#1", "cache": cache}
+        self.assertEqual(d.probe_refusal(e), "partial-before-paging")  # a probe's fullAt does not count
+        cache["wholeAt"] = gg.SUITES_PAGED_SINCE + 10
+        self.assertIsNone(d.probe_refusal(e))
+
     def test_probe_stands_in_for_a_queued_pending_row_past_an_hour(self):
         d = gg.Daemon.__new__(gg.Daemon)
         d.now = 20000.0
@@ -54904,6 +55114,162 @@ class NoTopLevelNameDefinedTwiceTest(unittest.TestCase):
         seen = collections.Counter(node.name for node in tree.body
                                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
         self.assertEqual(sorted(name for name, n in seen.items() if n > 1), [])
+
+
+class LandMergeNowTest(unittest.TestCase):
+    """Leo, 2026-11-30: "IF YOU CAN MERGE WHY NOT JUST F***ING MERGE". A `land --sha` whose PR is open, MERGEABLE, at
+    that head and green merges in the calling process, in the same call, and prints its merge commit; one whose checks
+    still run (or that GitHub or land_judge refuses) is queued as before."""
+    HEAD = "c" * 40
+    MERGE = "d" * 40
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        shim = Path(self.tmp.name) / "gh"
+        shim.write_text("#!/bin/sh\nexit 0\n")
+        shim.chmod(0o755)
+        self.shim = os.fspath(shim)
+        self.calls: list[list[str]] = []
+        self.envs: list[dict] = []
+
+    def gh(self, view: dict, required: list | None, every: list | None = None, merge_rc: int = 0,
+           merge_err: str = "", merged: bool = True):
+        def run(argv, timeout=None, input_text=None, env=None):
+            self.calls.append(list(argv))
+            args = argv[1:]
+            if args[:2] == ["pr", "view"] and "state,mergeCommit" in args:
+                doc = {"state": "MERGED" if merged else "OPEN",
+                       "mergeCommit": {"oid": self.MERGE} if merged else None}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(doc), "")
+            if args[:2] == ["pr", "view"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps(view), "")
+            if args[:2] == ["pr", "checks"]:
+                rows = required if "--required" in args else every
+                if rows is None:
+                    return subprocess.CompletedProcess(argv, 1, "", "no required checks reported on the 'x' branch")
+                return subprocess.CompletedProcess(argv, 8 if any(r["bucket"] == "pending" for r in rows) else 0,
+                                                   json.dumps(rows), "")
+            if args[:2] == ["pr", "merge"]:
+                self.envs.append(dict(env or {}))
+                return subprocess.CompletedProcess(argv, merge_rc, "", merge_err)
+            raise AssertionError(f"unexpected call {argv}")
+        return run
+
+    def view(self, **kw) -> dict:
+        return {"state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                "headRefOid": self.HEAD, **kw}
+
+    def now(self, run) -> dict:
+        with mock.patch.dict(os.environ, {"GLAEDA_LAND_MERGE_NOW": "1"}), \
+                mock.patch.object(gg, "land_config", return_value={"gh": self.shim}), \
+                mock.patch.object(gg, "run_bounded", side_effect=run):
+            return gg.land_merge_now("o/r", "7", self.HEAD)
+
+    def test_a_green_mergeable_pr_at_its_pin_merges_now_pinned_through_the_shim(self):
+        got = self.now(self.gh(self.view(), [{"name": "ci", "bucket": "pass"}]))
+        self.assertEqual(got, {"merged": self.MERGE})
+        merge = [c for c in self.calls if c[1:3] == ["pr", "merge"]]
+        self.assertEqual(merge, [[self.shim, "pr", "merge", "7", "-R", "o/r", "--squash", "--match-head-commit",
+                                  self.HEAD]])
+
+    def test_optional_checks_still_running_do_not_hold_a_pr_whose_required_checks_passed(self):
+        got = self.now(self.gh(self.view(mergeStateStatus="UNSTABLE"), [{"name": "ci", "bucket": "pass"}]))
+        self.assertEqual(got, {"merged": self.MERGE})
+
+    def test_required_checks_running_or_red_queue_it_with_no_merge(self):
+        for bucket in ("pending", "fail", "cancel"):
+            self.calls.clear()
+            got = self.now(self.gh(self.view(mergeStateStatus="BLOCKED"), [{"name": "ci", "bucket": bucket}]))
+            self.assertNotIn("merged", got, bucket)
+            self.calls.clear()
+            got = self.now(self.gh(self.view(), [{"name": "ci", "bucket": bucket}]))
+            self.assertIn("required checks not green yet: ci", got["why"], bucket)
+            self.assertFalse([c for c in self.calls if c[1:3] == ["pr", "merge"]], bucket)
+
+    def test_a_base_that_requires_none_needs_every_check_finished_green_and_at_least_one(self):
+        self.assertIn("no check has reported", self.now(self.gh(self.view(), None, []))["why"])
+        self.assertIn("checks not green yet", self.now(self.gh(
+            self.view(mergeStateStatus="UNSTABLE"), None, [{"name": "a", "bucket": "pass"},
+                                                           {"name": "b", "bucket": "pending"}]))["why"])
+        self.assertEqual(self.now(self.gh(self.view(), None, [{"name": "a", "bucket": "pass"},
+                                                              {"name": "b", "bucket": "skipping"}])),
+                         {"merged": self.MERGE})
+
+    def test_a_moved_head_a_draft_a_conflict_or_a_closed_pr_is_never_merged_here(self):
+        for kw, said in (({"headRefOid": "e" * 40}, "not the pin"), ({"isDraft": True}, "draft"),
+                         ({"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}, "CONFLICTING"),
+                         ({"mergeStateStatus": "BEHIND"}, "BEHIND"), ({"state": "CLOSED"}, "closed")):
+            self.calls.clear()
+            got = self.now(self.gh(self.view(**kw), [{"name": "ci", "bucket": "pass"}]))
+            self.assertIn(said, got["why"], kw)
+            self.assertFalse([c for c in self.calls if c[1:3] == ["pr", "merge"]], kw)
+
+    def test_a_refused_merge_is_queued_with_its_first_line(self):
+        got = self.now(self.gh(self.view(), [{"name": "ci", "bucket": "pass"}], merge_rc=3,
+                               merge_err="land-judge: refused o/r 7: red_not_excused\nmore", merged=False))
+        self.assertEqual(got["refused"], "land-judge: refused o/r 7: red_not_excused")
+
+    def test_a_base_modified_race_is_merged_again_once(self):
+        tries = []
+
+        def run(argv, timeout=None, input_text=None, env=None):
+            if argv[1:3] == ["pr", "merge"]:
+                tries.append(argv)
+                if len(tries) == 1:
+                    return subprocess.CompletedProcess(argv, 1, "", "GraphQL: Base branch was modified. Review and try")
+            return base(argv, timeout, input_text, env)
+        base = self.gh(self.view(), [{"name": "ci", "bucket": "pass"}])
+        self.assertEqual(self.now(run), {"merged": self.MERGE})
+        self.assertEqual(len(tries), 2)
+
+    def test_off_or_no_shim_reads_nothing(self):
+        with mock.patch.dict(os.environ, {"GLAEDA_LAND_MERGE_NOW": "0"}), \
+                mock.patch.object(gg, "run_bounded", side_effect=AssertionError("no read")):
+            self.assertIn("GLAEDA_LAND_MERGE_NOW=0", gg.land_merge_now("o/r", "7", self.HEAD)["why"])
+        with mock.patch.dict(os.environ, {"GLAEDA_LAND_MERGE_NOW": "1"}), \
+                mock.patch.object(gg, "land_config", return_value={"gh": self.shim + ".missing"}), \
+                mock.patch.object(gg, "run_bounded", side_effect=AssertionError("no read")):
+            self.assertIn("no gh-quota shim", gg.land_merge_now("o/r", "7", self.HEAD)["why"])
+
+    def test_override_rides_the_merge(self):
+        with mock.patch.dict(os.environ, {"GLAEDA_LAND_MERGE_NOW": "1"}), \
+                mock.patch.object(gg, "land_config", return_value={"gh": self.shim}), \
+                mock.patch.object(gg, "run_bounded", side_effect=self.gh(self.view(), [{"name": "ci", "bucket": "pass"}])):
+            gg.land_merge_now("o/r", "7", self.HEAD, {"reason": "Leo: x", "receipt": "r"})
+        self.assertEqual((self.envs[-1].get("LAND_JUDGE_OVERRIDE"), self.envs[-1].get("LAND_JUDGE_OVERRIDE_RECEIPT")),
+                         ("Leo: x", "r"))
+
+    def test_cmd_land_prints_the_merge_commit_and_queues_nothing(self):
+        out = io.StringIO()
+        with mock.patch.object(gg, "land_merge_now", return_value={"merged": self.MERGE}) as now, \
+                mock.patch.object(gg, "check_land_pin", return_value=None), \
+                mock.patch.object(gg, "land_cached_head", return_value=""), \
+                mock.patch.object(gg, "land_pin_local_head", return_value=""), \
+                mock.patch.object(gg, "land_ready_at_request", return_value=("", None)), \
+                mock.patch.object(gg, "land_executor", side_effect=AssertionError("not forwarded")), \
+                mock.patch.object(gg, "land_request", side_effect=AssertionError("not queued")), \
+                contextlib.redirect_stdout(out):
+            rc = gg.cmd_land("o/r#7", [], "host/lane", 0, True, self.HEAD)
+        doc = json.loads(out.getvalue())
+        self.assertEqual((rc, doc["state"], doc["mergeSha"], doc["via"]), (gg.EXIT_OK, "merged", self.MERGE,
+                                                                            "merge-now"))
+        self.assertEqual(now.call_args.args[:3], ("o/r", "7", self.HEAD))
+
+    def test_cmd_land_queues_what_cannot_merge_now(self):
+        said: list[str] = []
+        with mock.patch.object(gg, "land_merge_now", return_value={"why": "x", "refused": "land-judge: refused"}), \
+                mock.patch.object(gg, "check_land_pin", return_value=None), \
+                mock.patch.object(gg, "land_cached_head", return_value=""), \
+                mock.patch.object(gg, "land_pin_local_head", return_value=""), \
+                mock.patch.object(gg, "land_ready_at_request", return_value=("", None)), \
+                mock.patch.object(gg, "say_waiting", side_effect=said.append), \
+                mock.patch.object(gg, "land_executor", return_value=["fake"]), \
+                mock.patch.object(gg, "cmd_land_forwarded", return_value=gg.EXIT_OK) as fwd:
+            rc = gg.cmd_land("o/r#7", [], "host/lane", 0, False, self.HEAD)
+        self.assertEqual(rc, gg.EXIT_OK)
+        fwd.assert_called_once()
+        self.assertTrue(any("not merged now (land-judge: refused)" in s for s in said), said)
 
 
 if __name__ == "__main__":

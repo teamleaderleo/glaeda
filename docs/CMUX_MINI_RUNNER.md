@@ -1094,6 +1094,17 @@ The plan names every label drift on the register step: `label drift (receipt)` o
 register: +added -removed". A re-run without `--manifest` still reports GitHub drift,
 and says to pass `--manifest` and `--member` to re-register.
 
+**The root step runs itself through fleet-sudo.** On a host whose sudo asks for a
+password, a gateway or small runner's `--apply` stages its daemon plist and fails with a
+`ROOT STEP NEEDED` note (every sudo in the installer is `-n`; none needs a terminal).
+`glaeda-cmux-runner-fleet --apply` then runs that step itself: one
+`{ echo 'set -- USER K...'; cat scripts/glaeda-runner-daemon-root; } | fleet-sudo HOST -f -`
+per member, naming every instance that asked (the root script rewrites one sudoers
+drop-in, so two at once would race), from its own checkout. If that works, it re-applies
+those instances. If it fails, or no fleet-sudo is on PATH, the instance keeps its failure
+and the reason. `$GLAEDA_FLEET_SUDO` names the tool; `$GLAEDA_FLEET_NO_ROOT_STEP=1` leaves
+the step to the operator.
+
 **Never relabel from a stale copy.** A copy's labels come from its own code: the Sep 24
 copy in cmux15's `~/glaeda-runner/scripts` planned "unchanged" because it predated the
 `glaeda-runner-<name>` label. On a mini with an OTA release installed (`glaeda-update`),
@@ -1372,6 +1383,14 @@ only someone with write access can start it, the same trust as a push to main; H
 take PR numbers and phases as inputs, never a ref to run. A dispatch of another ref or repository, and pull_request,
 merge_group and workflow_run (as events or payload keys), stay refused, and cmux's trusted runners refuse every
 dispatch as before. HQ sends a dispatch here only while `vars.HQ_OWNED_DISPATCH` is `live`.
+
+A second exception, `IOS_INTERNAL_DISPATCH` (2026-11-29, cmuxterm-hq#41540): a runner trusted for `manaflow-ai/cmux`
+on `refs/heads/rc/cnx-ios-builder` (ultra2's ios-internal runner, in its own account `cmuxci-gui-01`) takes a
+`workflow_dispatch` of that branch when the workflow file is that branch's own `ios-internal-nightly.yml` and the job is
+`archive`. That workflow has no other trigger. The archive builds `inputs.sha`, so that input must be 40 lowercase hex,
+and the hook then reads GitHub's public compare (`sha...feat-cmux-next`): it admits only a commit already on
+feat-cmux-next and refuses when the read fails. A dispatch of another job, workflow, ref or repository stays refused, and
+cmux's main-trusted runners refuse every dispatch as before.
 
 `runner.trustedNextNightly: true` is a separate, default-off trust decision for cmux's NEXT nightly.
 It requires a dedicated `manaflow-ai/cmux` trusted main runner with no `dev-builds` role, adds

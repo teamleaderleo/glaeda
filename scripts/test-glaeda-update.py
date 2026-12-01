@@ -1918,7 +1918,7 @@ class UpdateTest(unittest.TestCase):
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader(setup.name, setup))
         setup.exec_module(module)
         self.assertEqual(module.update_every_s(), gu.PROBE_EVERY_S)
-        timer = (ROOT / "ops/systemd/glaeda-update.timer").read_text()
+        timer = (ROOT / "ops/systemd/cmux-update.timer").read_text()
         self.assertEqual(gu.PROBE_EVERY_S, 60)
         self.assertIn("OnCalendar=*:*:00\n", timer)
         # the spread stays inside one probe period, so a host still probes once a minute
@@ -2167,11 +2167,10 @@ class ReleaseTest(unittest.TestCase):
     def test_smoke_runs_the_release_tools_and_its_receipt_marks_the_release_smoked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            files = {f"glaeda/scripts/{name}": ((ROOT / "scripts" / name).read_bytes(), 0o755)
-                     for name in ("glaeda-disk", "glaeda-worktree", "glaeda-projects", "glaeda-gh", "glaeda-mini-health",
-                                 "glaeda-update", "glaeda-procs", "glaeda-disk-registry", "cmux-disk", "cmux-procs",
-                                 "cmux-disk-registry", "glaeda-idle-repair", "cmux-idle-repair", "cmux-mini-health",
-                                 "glaeda-local-guard", "cmux-local-guard")}
+            # the whole scripts/ tree, as the release archive carries it: the smoke runs every cmux-* shim and the
+            # glaeda-* program (and its sibling modules) each one runs
+            files = {f"glaeda/scripts/{path.name}": (path.read_bytes(), 0o755)
+                     for path in sorted((ROOT / "scripts").iterdir()) if path.is_file()}
             files["bin/glaeda-worktree-reclaim"] = (b"#!/bin/sh\nexit 0\n", 0o755)
             (out / gr.hygiene_asset(TARGET)).write_bytes(tar_gz(files))
             self.assertEqual(gr.main(["smoke", "--source", "a" * 40, "--target", TARGET, "--output", str(out)]), 0)
@@ -2397,7 +2396,7 @@ class ReleaseTest(unittest.TestCase):
                 hook_now = gr.sha256((ROOT / "scripts/glaeda-cmux-runner-hook").read_bytes())
                 self.assertIn(hook_now, history["glaeda-cmux-runner-hook"])  # the tree is committed in CI
             self.assertIn("glaeda/scripts/glaeda-update", names)
-            self.assertIn("glaeda/ops/systemd/glaeda-update.timer", names)
+            self.assertIn("glaeda/ops/systemd/cmux-update.timer", names)
             # glaeda-update's own extraction accepts it
             archive = Path(tmp) / "a.tar.gz"
             archive.write_bytes(raw)

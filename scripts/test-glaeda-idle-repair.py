@@ -38,7 +38,7 @@ class IdleRepairTest(unittest.TestCase):
     def test_systemd_unit_counts_a_queued_run_as_success(self) -> None:
         # A queued run (busy host, or another run holds the lock) is the queue working; the unit must not show as
         # failed for it, or a failed-units detector pages for every busy minute (2026-11-22).
-        unit = (ROOT / "ops/systemd/glaeda-idle-repair.service").read_text()
+        unit = (ROOT / "ops/systemd/cmux-idle-repair.service").read_text()
         statuses = [line.split("=", 1)[1].split() for line in unit.splitlines() if line.startswith("SuccessExitStatus=")]
         self.assertIn(str(idle.QUEUED_EXIT), [code for line in statuses for code in line])
 
