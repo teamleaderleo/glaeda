@@ -18660,6 +18660,14 @@ LAND_REBUILT_DRIVERS = {
 LAND_REBUILT_WAIT = 3600.0  # one 30-min coalesce window of the catch-up, its 20-min job, and slack
 LAND_UNION_URL = "https://github.com/{repo}.git"
 LAND_MERGE_OWNERS = frozenset({"manaflow-ai", "teamleaderleo"})
+# LAND_PIN_SKEW_REPIN: land_judge's pin_skew refusal (a leo-workspace head that merged with main breaks a frozen pin
+# main changed after the PR's base) is a hash of a file main moved, so it is mechanical: the queue merges main into
+# the head here (base_merge_first, kind "pin_skew": union_plan), recomputes each machines/twins/NAME.json "sha256"
+# that no longer matches tools/NAME in the merged tree (union_repin), and pushes it as the base merge; ws-check then
+# runs on the new head. Leo, 2026-12-01: "stop stopping on arbitaryry bulhit" (lw#16906 and #17303 and a third PR
+# stopped pin_skew three times in 12 h, each a hand merge and repin). The review gate stays where the pin is one:
+# a PR whose own edit of a pinned file or its pin conflicts with main's, or a merge with no pin left to repin, keeps
+# the stop ("pin_skew") with the conflicted files and hunks, for its owner to resolve.
 LAND_UNION_DEADLINE = 120.0
 # The push of a base merge this queue made (union_push) runs the host's pre-push hook, and leo-workspace
 # tools/git-hooks/pre-push gives pr-owner's GitHub read up to PR_OWNER_CAP (150 s) before it lets the push through: a
@@ -27996,6 +28004,9 @@ class LandQueue:
             if (str(answer.get("code") or "") == "conflicts_base" or cls == "conflict") and self.base_merge_first(
                     e, head, "base", land_reason(why), land_trim(nxt or answer.get("next"))):
                 return  # LAND_BASE_MERGE_FIRST's comment: merged here and waiting, or stopped naming the hunks
+            if (str(answer.get("code") or "") == "pin_skew" or cls == "pin_skew") and self.base_merge_first(
+                    e, head, "pin_skew", land_reason(why), land_trim(nxt or answer.get("next"))):
+                return  # LAND_PIN_SKEW_REPIN's comment: merged and repinned here, or stopped as before
             if cls == "ci_never_ran" and land_own_head_at(e, head) is None and self.base_merge_first(
                     e, head, "ci_start", land_reason(why), land_trim(nxt or answer.get("next"))):
                 return  # a head nothing of this land made (a retarget's): a pushed base merge starts its CI
@@ -28658,6 +28669,12 @@ class LandQueue:
                       f"start that run on its own; no base merge pushed here to start it: {union_why})",
                       str(tried.get("next") or ""))
             return
+        if kind == "pin_skew":
+            # LAND_PIN_SKEW_REPIN's comment: the merge conflicted (the PR's own edit of a pinned file or its pin) or no
+            # pin was left to repin: the old stop, the PR's owner merges main and repins by hand.
+            self.stop(e, "pin_skew", f"{said}; not merged and repinned here: {union_why}",
+                      str(tried.get("next") or ""), detail=detail)
+            return
         if kind == "update_noop" and not tried.get("conflicts"):
             # LAND_UPDATE_LOCAL's comment: the local base merge after an update-branch that made no new head could
             # not be made or pushed here (another lane's branch, a refused push): the old stop, with that reason.
@@ -28928,6 +28945,10 @@ class LandQueue:
         tree, why = self.union_one_key(gitdir, tree, paths, head, base_sha)
         if why:
             return "", "", "", why
+        if str(e["unionMerge"].get("kind") or "") == "pin_skew":
+            tree, why = self.union_repin(gitdir, tree, base_sha)
+            if why:
+                return "", "", "", why
         base_tree = (self.union_git(gitdir, "rev-parse", f"{base_sha}^{{tree}}").stdout or "").strip()
         if SHA40.fullmatch(base_tree) and base_tree == tree:
             # LAND_ZERO_DIFF: the merge resolves to the base's own tree, so the merge commit (and the land after it)
@@ -28941,7 +28962,8 @@ class LandQueue:
         why_here = {"base": "land_judge read the PR as conflicting with its base",
                     "ci_start": "the repo's own CI never ran at the head (a retarget or a push no workflow saw)",
                     "merge": "GitHub's merge refused a merge conflict",
-                    "update_noop": "GitHub's update-branch made no new head (LAND_UPDATE_LOCAL)"}.get(
+                    "update_noop": "GitHub's update-branch made no new head (LAND_UPDATE_LOCAL)",
+                    "pin_skew": "land_judge refused a frozen pin main changed (LAND_PIN_SKEW_REPIN)"}.get(
             kind, "GitHub's update-branch refused a merge conflict")
         msg = (f"Merge branch '{base}' into {branch}\n\nglaeda land: {why_here}; "
                + (f"git's merge conflicted only in {LAND_HOOK_PIN_DISK}'s hook pins, settled as {base}'s pins then "
@@ -28950,6 +28972,10 @@ class LandQueue:
                   f"({land_trim(', '.join(paths), 300)}), merged here honoring them."
                   if paths else "git merges the two cleanly, so it was merged here."))
         parents = ["-p", head, "-p", base_sha]
+        if kind == "pin_skew" and self.union_git(gitdir, "merge-base", "--is-ancestor", base_sha, head).returncode == 0:
+            parents = ["-p", head]  # the head already holds the base: one commit on its own tree, the repin
+            msg = (f"Repin after merging {base} into {branch}\n\nglaeda land: {why_here}; the head already holds "
+                   f"{base} {base_sha[:12]}, so this commit only recomputes the pins of the pinned files it changes.")
         if kind == "ci_start" and self.union_git(gitdir, "merge-base", "--is-ancestor", base_sha, head).returncode == 0:
             # The head already holds the base: a merge would be a no-op, so one commit on the head's own tree is what
             # starts the repo's CI (the step ci_never_ran names, an empty commit, made here).
@@ -28988,6 +29014,57 @@ class LandQueue:
             return ""
         out, why = self.union_write(gitdir, tree, {LAND_HOOK_PIN_DISK: text})
         return "" if why else out
+
+    def union_repin(self, gitdir: str, tree: str, base: str) -> tuple[str, str]:
+        """(TREE with every pin in machines/twins/NAME.json recomputed to the sha256 of tools/NAME in TREE, "") or
+        ("", why not) (LAND_PIN_SKEW_REPIN). Only a pin whose hash no longer matches its file is rewritten, and only
+        its "sha256" value: a pin is a hash of bytes, and the merge of main left the pinned file's merged bytes here
+        under the old hash. A file the PR itself changed (its merged blob is not BASE's) is never repinned: that pin is
+        the review gate on the PR's own edit. Writes only objects into this host's union mirror, through a scratch index."""
+        listed = self.union_git(gitdir, "ls-tree", "-r", "--name-only", tree, "--", "machines/twins/")
+        if listed.returncode != 0:
+            return "", f"git ls-tree of machines/twins failed: {land_trim(listed.stderr or '', 160)}"
+        fixed: dict[str, str] = {}
+        for pin in sorted(p for p in (listed.stdout or "").splitlines() if p.endswith(".json")):
+            doc = self.union_git(gitdir, "cat-file", "blob", f"{tree}:{pin}")
+            name = f"tools/{pin.rpartition('/')[2][:-5]}"
+            body = self.union_git(gitdir, "cat-file", "blob", f"{tree}:{name}")
+            mine = self.union_git(gitdir, "rev-parse", f"{tree}:{name}", f"{base}:{name}")
+            if mine.returncode != 0 or len(set((mine.stdout or "").split())) != 1:
+                continue  # the PR's own edit of the pinned file (or no copy on the base): the pin stays its gate
+            if doc.returncode != 0 or body.returncode != 0 or "\r" in (body.stdout or ""):
+                continue  # a twin with no tools/ copy (homed elsewhere) or bytes this read cannot hash: not ours
+            try:
+                old = json.loads(doc.stdout or "").get("sha256")
+            except (ValueError, AttributeError):
+                continue
+            new = hashlib.sha256((body.stdout or "").encode("utf-8")).hexdigest()
+            if isinstance(old, str) and re.fullmatch(r"[0-9a-f]{64}", old) and old != new \
+                    and (doc.stdout or "").count(f'"sha256": "{old}"') == 1:
+                fixed[pin] = (doc.stdout or "").replace(f'"sha256": "{old}"', f'"sha256": "{new}"')
+        if not fixed:
+            return "", "no pin in machines/twins is out of step with its file in the merged tree"
+        with tempfile.TemporaryDirectory(prefix="glaeda-union-pin-") as tmp:
+            index = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+            got = self.union_git(gitdir, "read-tree", tree, extra=index)
+            if got.returncode != 0:
+                return "", f"git read-tree {tree[:12]} failed: {land_trim(got.stderr or '', 160)}"
+            for n, (path, text) in enumerate(sorted(fixed.items())):
+                blob_file = os.path.join(tmp, f"blob-{n}")
+                with open(blob_file, "w", encoding="utf-8") as f:
+                    f.write(text)
+                blob = self.union_git(gitdir, "hash-object", "-w", blob_file)
+                oid = (blob.stdout or "").strip()
+                if blob.returncode != 0 or not SHA40.fullmatch(oid):
+                    return "", f"git hash-object of {path} failed: {land_trim(blob.stderr or '', 160)}"
+                got = self.union_git(gitdir, "update-index", "--cacheinfo", f"100644,{oid},{path}", extra=index)
+                if got.returncode != 0:
+                    return "", f"git update-index of {path} failed: {land_trim(got.stderr or '', 160)}"
+            wrote = self.union_git(gitdir, "write-tree", extra=index)
+            out = (wrote.stdout or "").strip()
+            if wrote.returncode != 0 or not SHA40.fullmatch(out):
+                return "", f"git write-tree failed: {land_trim(wrote.stderr or '', 160)}"
+        return out, ""
 
     def union_one_key(self, gitdir: str, tree: str, paths: list[str], head: str, base: str) -> tuple[str, str]:
         """(TREE with each of PATHS naming each frontmatter key once (land_one_line_per_key), "") or ("", why not)

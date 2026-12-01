@@ -38823,6 +38823,53 @@ class LandTest(Base):
         e = self.tick()
         self.assertEqual((e["state"], e.get("stop"), e["pinSha"]), ("merged", None, merged))
 
+    PIN_REFUSAL = "PR #1 head HEAD merged with main breaks a frozen pin main changed after the PR's base"
+
+    def pin_origin(self, lane_edits_tool: bool = False) -> tuple[str, str]:
+        """union_origin with a pinned tools/t.py and its machines/twins/t.py.json: main edits t.py and leaves its pin (as #16769 did); the
+        lane edits goals/y.md (or, with LANE_EDITS_TOOL, t.py itself, at another line)."""
+        def pin(text: str) -> str:
+            return json.dumps({"hq": "t.py", "sha256": hashlib.sha256(text.encode()).hexdigest()}, indent=2) + "\n"
+        base_text, main_text = "a = 1\nb = 2\nc = 3\n", "a = 1\nb = 2\nc = 3\nmain = 4\n"
+        lane_text = "lane = 0\na = 1\nb = 2\nc = 3\n"
+        others = {"tools/t.py": (base_text, lane_text if lane_edits_tool else base_text, main_text),
+                  "machines/twins/t.py.json": (pin(base_text), pin(lane_text) if lane_edits_tool else pin(base_text),
+                                               pin(base_text)),
+                  "goals/y.md": ("y\n", "y lane\n", "y\n")}
+        head, base = self.union_origin(main_path="goals/z.md", others=others)
+        return head, base
+
+    def pin_skew_tick(self, head: str) -> dict:
+        patch = mock.patch.object(gg, "LAND_MERGE_OWNERS", frozenset({"o"}))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.w.set_pr(self.KEY, {**land_pr(head), "headRefName": "lane/x", "baseRefName": "main"}, self.t)
+        gg.land_request("land", "o/r#1", [], "host/lane", sha=head)
+        self.w.answers.append(refusal("pin_skew", head, {"kind": "stop", "stop": "pin_skew"}, nxt="merge main"))
+        return self.tick()
+
+    def test_pin_skew_main_moved_is_merged_and_repinned_here_and_the_land_goes_on(self):
+        """lw#16906 and #17303, 2026-11-30/12-01, Leo: "stop stopping on arbitaryry bulhit": pin_skew stopped a PR whose
+        only trouble was a hash of a file main changed. The queue merges main, recomputes the pin and pushes."""
+        head, base = self.pin_origin()
+        e = self.pin_skew_tick(head)
+        self.assertEqual((e["state"], e["wait"]["kind"]), ("waiting", "head_change"), e.get("stop"))
+        merged = self.origin_git("rev-parse", "refs/heads/lane/x")
+        self.assertEqual(self.origin_git("rev-list", "--parents", "-n1", merged).split()[1:], [head, base])
+        pinned = json.loads(self.origin_git("show", f"{merged}:machines/twins/t.py.json"))["sha256"]
+        self.assertEqual(pinned, hashlib.sha256(self.origin_blob(merged, "tools/t.py")).hexdigest())
+
+    def origin_blob(self, rev: str, path: str) -> bytes:
+        return subprocess.run(["git", "-C", os.fspath(Path(self.tmp.name) / "origin"), "show", f"{rev}:{path}"],
+                              check=True, capture_output=True).stdout
+
+    def test_pin_skew_where_the_pr_edits_the_pinned_file_keeps_its_stop(self):
+        head, base = self.pin_origin(lane_edits_tool=True)
+        e = self.pin_skew_tick(head)
+        self.assertEqual(e["state"], "stopped")
+        self.assertEqual(e["stop"]["code"], "pin_skew")
+        self.assertEqual(self.origin_git("rev-parse", "refs/heads/lane/x"), head)  # nothing pushed
+
     def test_a_conflict_only_in_rebuilt_files_waits_for_the_catch_up_and_follows_it(self):
         """manaflow-ai/cmux#63286, #63680, #64485, #64459, 2026-11-28: conflicts only in SDK manifests and generated
         bindings (merge=cmux-generated-v1) stopped as a person's conflict while the base's generated catch-up pushed
