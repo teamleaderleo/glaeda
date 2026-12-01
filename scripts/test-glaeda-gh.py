@@ -50291,7 +50291,7 @@ class AppPoolTest(Base):
         self.assertEqual((sent, left), ([[e["key"] for e in app]], []), "the login's stop does not hold the App")
 
     def test_a_login_stop_on_both_buckets_defers_only_what_no_app_answers(self) -> None:
-        """cmux-cp-1, 2026-12-01 00:00Z: "344 pr reads deferred ... the login's REST latch holds until 00:07:59Z"
+        """A land host, 2026-12-01 00:00Z: "344 pr reads deferred ... the login's REST latch holds until 00:07:59Z"
         while the App pools had their hour. read_rest hands to_graphql everything after the first entry it cannot
         admit, and to_graphql deferred all of it on the login's GraphQL stop: one watch no App serves held every App PR
         behind it. Only that watch is deferred now; the App's PRs are read on its GraphQL this tick."""

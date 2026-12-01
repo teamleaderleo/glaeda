@@ -11465,7 +11465,7 @@ class Daemon:
             # The login's stop holds the login's reads only: what an App's GraphQL answers goes there this tick
             # (batched lets an App chunk past the login's stop). read_rest hands over everything after the first
             # entry it could not admit, so one watch no App serves (or one benched node) deferred every App-servable
-            # PR behind it. cmux-cp-1, 2026-12-01 00:00Z: "344 pr reads deferred ... the login's REST latch holds
+            # PR behind it. A land host, 2026-12-01 00:00Z: "344 pr reads deferred ... the login's REST latch holds
             # until 00:07:59Z" while the host's App pools had their hour. Leo: "we litearlly have 20 fuckign quota
             # goblis. how are our calls not getting shimed".
             on_app: list[dict] = []
