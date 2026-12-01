@@ -18286,7 +18286,21 @@ LAND_STEP_QUOTA = re.compile(LAND_QUOTA_REFUSAL.pattern + r"|GitHub(?:'s)? (?:RE
                              # the shim's low-water guard: "gh-quota: refused: the shared GraphQL quota is under its
                              # low-water floor (floor 500 of 50..; next: retry after 11:42Z ...". hq#33030, #31068 and
                              # cmux#59603 stopped merge_draft on it instead of parking until the reset.
-                             r"|\bshared (?:REST |GraphQL )?quota is under its\b", re.I)
+                             r"|\bshared (?:REST |GraphQL )?quota is under its\b"
+                             # the lane-gh broker's own words when GitHub answered its PR read for quota (cmuxterm-hq
+                             # tools/lane-gh-broker parts/30-calls-core.py): "cannot read PR 42919 (HTTP 403): quota:
+                             # PR 42919 could not be read, retry after 06:24Z (321s); nothing was written".
+                             r"|\bquota: PR \d+ could not be read, retry after \d\d:\d\dZ", re.I)
+# A judgment whose label write (land_tier_pending: ready-to-land, or compile_missing's) the broker refused for GitHub's
+# quota, a 403 or 429 naming its retry time. It parks that row until the time named and is judged again, never counted
+# toward LAND_STREAK_STOP. Read only on the broker's pr_edit refusal that land_judge quotes, never on the rest of its
+# reason (which can quote a red job's log). hq#42912 and hq#42919, 2026-11-30 06:1xZ: the ready-to-land add was refused
+# "cannot read PR 42919 (HTTP 403): quota: PR 42919 could not be read, retry after 06:24Z (321s); nothing was written",
+# each judgment counted, and both stopped "land_tier_pending: 3 identical refusals in a row" on a reset 5 minutes off.
+LAND_LABEL_WRITE_CODES = frozenset({"land_tier_pending", "compile_missing"})
+LAND_LABEL_WRITE_QUOTA = re.compile(r"\blane-gh call pr_edit \S+: refused: [^\n]{0,240}?"
+                                    r"(?:\(HTTP 4(?:03|29)\)|\bquota\b|\brate limit)[^\n]{0,240}?"
+                                    r"\bretry after \d\d:\d\d(?::\d\d)?Z", re.I)
 # The gh-quota pacer's own refusal of a content write ("gh-quota: refused: content writes are paced until reset (60s;
 # next: ...)" or "content writes are paced for 33s more (the login's ..."). It names SECONDS, not a clock time, and
 # paces this login's writes only (reads still answer), so it parks its own row for those seconds (park_quota) and
@@ -27317,10 +27331,14 @@ class LandQueue:
             self.note_feed_verdict(e, answer, act, head, judging.get("at"))
             self.note_judge_update(e, answer, head)
             reason = str(answer.get("reason") or "")
-            if str(answer.get("code") or "") == "quota" or LAND_QUOTA_REFUSAL.search(reason) \
+            label_quota = str(answer.get("code") or "") in LAND_LABEL_WRITE_CODES \
+                and LAND_LABEL_WRITE_QUOTA.search(reason)
+            if str(answer.get("code") or "") == "quota" or LAND_QUOTA_REFUSAL.search(reason) or label_quota \
                     or str(answer.get("code") or "") in LAND_UNREAD_CODES and LAND_UNREAD_QUOTA.search(reason):
-                self.park_quota(e, f"{answer.get('reason') or ''} {answer.get('next') or ''}",
-                                host=not LAND_JOB_QUOTA.search(reason))
+                # a label write refused for quota parks its own row only (LAND_LABEL_WRITE_QUOTA): one PR's write
+                self.park_quota(e, label_quota.group(0) if label_quota
+                                else f"{answer.get('reason') or ''} {answer.get('next') or ''}",
+                                host=not (label_quota or LAND_JOB_QUOTA.search(reason)))
                 return  # the login's state, not the PR's: no step, no streak
             e.pop("quotaRefusals", None)
             if (answer.get("code") == "unreadable" and act.get("kind") == "retry"

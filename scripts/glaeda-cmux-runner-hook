@@ -7126,6 +7126,24 @@ if [ -n "$ids_only" ]; then
       fi ;;
   esac
 fi
+# A full-history pattern fetch (actions/checkout fetch-depth: 0: +refs/heads/* and +refs/tags/*, ~49,600 branches)
+# still goes to github.com, but first takes every object the mirror holds over file://, so the fetch below
+# advertises those as haves and github.com sends only what the mirror lacks (the other branches' own commits).
+# 2026-11-30: two auto-journey jobs (journey, nightly-journal-recovery) on one mini each pulled the whole
+# repository from an empty workspace, about 100 Mbit/s of the site's shared uplink for 17+ min, 23 GB together,
+# with the same 2.9 GiB of history on the mini's disk. The seed writes only refs/glaeda-mirror/*, removed after the fetch.
+if [ "$kind" = cmux ] && [ "$sub" = fetch ] && [ -z "$ids_only" ] && [ -n "$plain" ] && [ -z "$shallow" ] &&
+   [ "${GLAEDA_GIT_SHIM_SEED:-1}" != 0 ] && [ -z "$("$real" "${globals[@]}" rev-parse --is-shallow-repository 2>/dev/null | grep -x true)" ] &&
+   printf '%s\n' "${refspecs[@]}" | grep -q '^+\{0,1\}refs/heads/\*:' && mirror_ok; then
+  if "$real" "${globals[@]}" -c protocol.file.allow=always fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head \
+      "file://$mirror" "+refs/heads/*:refs/glaeda-mirror/*" 2>/dev/null; then
+    note seed
+    say "seeded this full-history fetch from the mirror ($mirror); github.com sends only what it lacks"
+    trap '"$real" "${globals[@]}" for-each-ref --format="delete %(refname)" refs/glaeda-mirror/ 2>/dev/null | "$real" "${globals[@]}" update-ref --stdin 2>/dev/null' EXIT
+  else
+    say "the mirror seed failed; the full fetch asks github.com for everything"
+  fi
+fi
 tries=${GLAEDA_GIT_SHIM_TRIES:-$tries}
 budget=${GLAEDA_GIT_SHIM_BUDGET_S:-$budget_s}
 stall=${GLAEDA_GIT_SHIM_STALL_S:-$stall_s}
