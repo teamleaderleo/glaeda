@@ -331,6 +331,9 @@ class MiniSetupTest(unittest.TestCase):
         gh = plistlib.loads((self.home / "Library/LaunchAgents/com.teamleaderleo.glaeda.gh-watch.plist").read_bytes())
         self.assertEqual(gh["ProgramArguments"][1:], [os.fspath(bin_dir / "glaeda-gh"), "serve"])
         self.assertTrue(gh["KeepAlive"])
+        self.assertEqual(gh.get("ProcessType"), "Interactive",
+                         "unset is launchd's Standard (priority 20): starved on a loaded Mac, it restarts on its "
+                         "watchdog and its land forwards time out")
         self.assertIn("/opt/homebrew/bin", gh["EnvironmentVariables"]["PATH"])  # gh supplies the token
         self.assertTrue(os.access(bin_dir / "glaeda-gh", os.X_OK))
         self.assertTrue(os.access(bin_dir / "cmux-gh", os.X_OK))  # the primary name, beside the old one

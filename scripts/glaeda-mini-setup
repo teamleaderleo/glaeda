@@ -1190,6 +1190,13 @@ def agent_plists(ctx: Context) -> dict[str, dict[str, Any]]:
             "RunAtLoad": True,
             "KeepAlive": True,
             "ThrottleInterval": 30,
+            # Interactive, a shell's priority (31). With no ProcessType launchd runs a job at Standard (20), below
+            # every app and shell on the Mac. cosmic-gray, 2026-12-01 13:18-14:33Z, load 121 over 15 cores: the
+            # daemon got 1.7 s of CPU in 2 min 52 s, its tick passed the 300 s watchdog nine times (a restart each
+            # ~7 min), and the `reach` of each land forward ran out its 60 s bound before ssh started (8 s by hand
+            # from a shell), so lands stood in requests/. Every wait and land of the host goes through this one
+            # process. Handbook (cmuxterm-hq): a-service-daemon-runs-below-the-load-it-serves.md.
+            "ProcessType": "Interactive",
             # gh (for the token) is in Homebrew, which a LaunchAgent's PATH leaves out
             "EnvironmentVariables": {"PATH": f"{ctx.bin}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"},
             "StandardOutPath": os.fspath(ctx.logs / "glaeda-gh.jsonl"),
