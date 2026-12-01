@@ -6990,6 +6990,24 @@ GIT_SHIM_STALL_S = 60
 GIT_SHIM_ATTEMPT_S = 180  # one github.com attempt, stopped by the shim's watchdog past this
 GIT_SHIM_BUDGET_S = 240  # seconds into the shim (mirror wait included) past which no retry starts or capped fetch runs
 GIT_SHIM_PROXY_PROBE_S = 10  # one CONNECT to github.com through the configured proxy; no answer in this long: go direct
+# The mirror holds only BRANCHES (glaeda-git-mirror), so a pull_request job's checkout, a shallow fetch of GitHub's
+# refs/pull/N/merge commit, is never in it: the shim's mirror check can only miss and every byte comes from
+# github.com. 2026-12-01 04:20Z, cmux#69596 run 46566484552 on cmux10s-mac-mini-glaeda-20: six direct fetches of
+# 0bbe761e (depth 1) each stalled to the watchdog (180 s, then 45 s; three actions/checkout tries) while the mirror
+# served 0 of them, and the job died 12.5 min in, before any test ran. The build controller's git proxy
+# (cmuxterm-hq build-fleet/cmd/controller/git_proxy.go) fetches any commit GitHub serves with its own App token and
+# caches the pack by want and depth, so it is the second route for such a fetch: the first direct attempt is capped
+# at GIT_SHIM_FIRST_S when the proxy is set, a direct failure or stall then asks the proxy within the rest of the
+# budget, and once direct failed in a job (a mark beside GIT_SHIM_LOG) that job's later fetches ask the proxy first.
+# A depth-1 cmux fetch takes 1.4-1.6 s direct when github.com answers (measured 2026-11-26, above), so 60 s is ~40x.
+GIT_SHIM_FIRST_S = 60
+GIT_SHIM_CTL_REPO = "manaflow-ai/cmux"
+
+
+def git_shim_controller() -> str:
+    """The controller git proxy's URL for cmux (no .git: the proxy takes either), or "" when none is usable."""
+    base = load_cap_controller()
+    return f"{base}/v1/git/{GIT_SHIM_CTL_REPO}" if base else ""
 GIT_SHIM_COMMAND = r'''
 orig=("$@")
 globals=()
@@ -7237,6 +7255,43 @@ bounded_git() {  # $1: seconds. The real git with the low-speed limit, stopped p
   wait "$gp" 2>/dev/null
   rc=$?
 }
+# The build controller's git proxy: the second route for a shallow fetch of ids the mirror lacks (GIT_SHIM_FIRST_S)
+ctl=${GLAEDA_GIT_SHIM_CTL:-$ctl}
+[ "$ctl" = off ] && ctl=
+ctl_ok=
+[ "$kind" = cmux ] && [ -n "$ids_only" ] && [ -n "$shallow" ] && [ -n "$ctl" ] && [ -n "$url" ] && ctl_ok=1
+from_ctl() {  # one bounded fetch through the controller's git proxy; exits 0 when it serves the fetch
+  ctl_ok=
+  left=$((budget - SECONDS))
+  [ "$left" -gt "${GLAEDA_GIT_SHIM_ATTEMPT_S:-$attempt_s}" ] && left=${GLAEDA_GIT_SHIM_ATTEMPT_S:-$attempt_s}
+  if [ "$left" -lt 2 ]; then say "no time left in the $budget s budget for the build controller's git proxy"; return 0; fi
+  case $ctl in http://*|https://*)  # a controller that is down (its host offline) costs a 3 s connect, not the budget
+    if command -v curl >/dev/null 2>&1; then
+      curl -s -o /dev/null --connect-timeout 3 -m 5 "${ctl%%/v1/*}/" 2>/dev/null
+      case $? in 6|7|28) say "the build controller's git proxy ${ctl%%/v1/*} did not answer a connect in 3 s; not asking it"; return 0 ;; esac
+    fi ;;
+  esac
+  saved=(${route[@]+"${route[@]}"})
+  # the job's token header is set for https://github.com/ only, so it never reaches the proxy
+  route=(-c "http.proxy=" -c "url.$ctl.insteadOf=$url")
+  note ctl
+  errf=$(mktemp "${TMPDIR:-/tmp}/glaeda-git-shim.XXXXXX") || return 0
+  say "asking the build controller's git proxy $ctl (at most $left s; no bytes for $stall s ends it)"
+  bounded_git "$left"
+  cat "$errf" >&2
+  rm -f "$errf"
+  if [ $rc -eq 0 ]; then
+    say "served by the build controller's git proxy; github.com git fetches this job: $(count)"
+    exit 0
+  fi
+  if [ -n "$stopped" ]; then say "the build controller's git proxy did not finish within $left s; stopped it (exit $rc)"
+  else say "the build controller's git proxy failed too (exit $rc)"; fi
+  route=(${saved[@]+"${saved[@]}"})
+}
+if [ -n "$ctl_ok" ] && [ -s "$log.ctl" ]; then
+  say "github.com failed a fetch earlier in this job ($(tail -1 "$log.ctl")); asking the build controller's git proxy first"
+  from_ctl
+fi
 try=1
 while :; do
   # A shallow fetch of commit ids (actions/checkout's) is small, so a slow one is a stuck one: the watchdog
@@ -7245,6 +7300,8 @@ while :; do
   if [ -n "$ids_only" ] && [ -n "$shallow" ]; then
     bound=$((budget - SECONDS))
     [ "$bound" -gt "${GLAEDA_GIT_SHIM_ATTEMPT_S:-$attempt_s}" ] && bound=${GLAEDA_GIT_SHIM_ATTEMPT_S:-$attempt_s}
+    # the proxy waits: the first direct try leaves it the rest of the budget
+    [ -n "$ctl_ok" ] && [ "$bound" -gt "${GLAEDA_GIT_SHIM_FIRST_S:-$first_s}" ] && bound=${GLAEDA_GIT_SHIM_FIRST_S:-$first_s}
     [ "$bound" -ge 1 ] || bound=1
     limit="at most $bound s; "
   else
@@ -7274,6 +7331,10 @@ while :; do
     say "github.com did not finish within $bound s; stopped it (exit $rc)"
     refused=1
   fi
+  if [ -n "$ctl_ok" ] && [ -n "$refused" ]; then
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) direct exit $rc${stopped:+, stopped at $bound s}" >> "$log.ctl" 2>/dev/null
+    from_ctl
+  fi
   if [ -z "$refused" ] || [ "$try" -ge "$tries" ]; then
     say "github.com git fetches this job: $(count); this one failed (exit $rc)"
     exit $rc
@@ -7301,7 +7362,8 @@ def git_shim_script(real_git: str, mirror: Path, log: Path) -> str:
             f"submodules={shlex.quote(os.fspath(mirror.parent / 'submodules'))}\n"
             f"wait_s={GIT_SHIM_WAIT_S}\ntries={GIT_SHIM_TRIES}\nstall_s={GIT_SHIM_STALL_S}\n"
             f"attempt_s={GIT_SHIM_ATTEMPT_S}\nbudget_s={GIT_SHIM_BUDGET_S}\nproxy_probe_s={GIT_SHIM_PROXY_PROBE_S}\n"
-            f"tunnel={shlex.quote(GIT_SHIM_TUNNEL)}\n")
+            f"tunnel={shlex.quote(GIT_SHIM_TUNNEL)}\nfirst_s={GIT_SHIM_FIRST_S}\n"
+            f"ctl={shlex.quote(git_shim_controller())}\n")
     return head + GIT_SHIM_BODY
 
 
