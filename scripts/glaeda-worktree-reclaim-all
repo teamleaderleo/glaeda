@@ -16,6 +16,9 @@
 # is skipped and named on stderr, here or by the command (--skip-unlisted), so it no longer makes
 # every run exit 2; the receipt still lists it with its error.
 # Installed into ~/.local/bin by scripts/glaeda-mini-setup.
+# the rename to cmux-worktree-reclaim-all (cmuxterm-hq docs/design/glaeda-into-cmux.md): an old-name use is counted, silently
+[ "${CMUX_NAME_AS:-}" = cmux-worktree-reclaim-all ] || python3 "$(dirname "$0")/cmux_names.py" count glaeda-worktree-reclaim-all cmux-worktree-reclaim-all >/dev/null 2>&1 || true
+CMUX_NAME_AS=cmux-worktree-reclaim-all; export CMUX_NAME_AS
 set -euo pipefail
 reclaim="${GLAEDA_WORKTREE_RECLAIM:-$HOME/.local/bin/glaeda-worktree-reclaim}"
 projects="${GLAEDA_PROJECTS_ROOT:-$HOME/Projects}"

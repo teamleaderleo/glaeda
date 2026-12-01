@@ -79,6 +79,9 @@
 # The node and writer roles write xcode/fleet-cas.env (store address, trusted keys, signing
 # key path) for the scripts above.
 # Design: docs/CMUX_BUILD_SLOT_MODES.md. Prototype: tools/fleet-cas-prototype.
+# the rename to cmux-fleet-cas (cmuxterm-hq docs/design/glaeda-into-cmux.md): an old-name use is counted, silently
+[ "${CMUX_NAME_AS:-}" = cmux-fleet-cas ] || python3 "$(dirname "$0")/cmux_names.py" count glaeda-fleet-cas cmux-fleet-cas >/dev/null 2>&1 || true
+CMUX_NAME_AS=cmux-fleet-cas; export CMUX_NAME_AS
 set -euo pipefail
 
 ROOT=${FLEET_CAS_ROOT:-/Users/Shared/cmux-build-fleet/xcode}

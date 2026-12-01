@@ -26,6 +26,9 @@
 #     has no job (its listeners frozen for the look); with a job it is left as it is and said so.
 #   - prints `launchctl print system/<label>`'s state, program and pid as the readback.
 # It never touches the drain marker, the gate or any other runner, and changes nothing for an instance it refuses.
+# the rename to cmux-runner-daemon-root (cmuxterm-hq docs/design/glaeda-into-cmux.md): an old-name use is counted, silently
+[ "${CMUX_NAME_AS:-}" = cmux-runner-daemon-root ] || python3 "$(dirname "$0")/cmux_names.py" count glaeda-runner-daemon-root cmux-runner-daemon-root >/dev/null 2>&1 || true
+CMUX_NAME_AS=cmux-runner-daemon-root; export CMUX_NAME_AS
 set -euo pipefail
 if [ "$(/usr/bin/id -u)" != 0 ]; then
     echo "glaeda-runner-daemon-root: run as root: { echo 'set -- USER K'; cat scripts/glaeda-runner-daemon-root; } | fleet-sudo HOST -f -" >&2

@@ -1174,7 +1174,8 @@ class MiniSetupTest(unittest.TestCase):
                           "cmux-update.service", "cmux-update.timer"])
         self.assertNotIn("--idle", (units / "cmux-disk-pressure.service").read_text())
         self.assertEqual(sorted(p.name for p in (self.home / ".local/bin").iterdir()),
-                         ["cmux-disk", "cmux-gh", "cmux-update", "disk-pressure.sh", "glaeda-disk", "glaeda-gh", "glaeda-update"])
+                         ["cmux-disk", "cmux-gh", "cmux-update", "cmux_names.py", "disk-pressure.sh", "glaeda-disk",
+                      "glaeda-gh", "glaeda-update"])
         config = json.loads((self.home / ".config/glaeda/update.json").read_text())
         self.assertEqual((config["ring"], config["setupArgs"]), ("stable", ["--gh-only"]))
         self.assertTrue((self.home / ".claude/skills/github-ci-wait/SKILL.md").is_file())

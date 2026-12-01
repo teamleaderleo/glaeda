@@ -157,9 +157,11 @@ MAX_EXTRACTED = 1024 * 1024 * 1024
 TOOLS = ("glaeda-disk", "glaeda-worktree", "glaeda-projects", "glaeda-runner-hygiene", "glaeda-procs", "glaeda-local-guard", "glaeda-worktree-reclaim", "glaeda-worktree-reclaim-all",
          "glaeda-fleet-cas-prune", "glaeda-seed-prefetch", "glaeda-git-mirror", "glaeda-idle-warm", "glaeda-mini-health", "glaeda-update", "glaeda-gh",
          "cmux-gh", "cmux-disk", "cmux-procs", "cmux-disk-registry", "cmux-idle-repair", "cmux-mini-health",
-         "cmux-local-guard", "cmux-update", "cmux-git-mirror", "cmux-fleet-cas-prune")  # the cmux-* primary names (glaeda-mini-setup TOOL_ALIASES)
+         "cmux-local-guard", "cmux-worktree", "cmux-projects", "cmux-runner-hygiene", "cmux-worktree-reclaim",
+         "cmux-worktree-reclaim-all", "cmux-fleet-cas-prune", "cmux-seed-prefetch", "cmux-git-mirror", "cmux-idle-warm",
+         "cmux-update", "cmux_names.py")  # the cmux-* primary names (glaeda-mini-setup TOOL_ALIASES) and their use counter
 # what a --gh-only host installs (glaeda-mini-setup GH_ONLY_TOOLS): its health and drift checks cover only these
-GH_ONLY_TOOLS = ("glaeda-update", "glaeda-gh", "glaeda-disk", "cmux-gh", "cmux-disk")
+GH_ONLY_TOOLS = ("glaeda-update", "glaeda-gh", "glaeda-disk", "cmux-gh", "cmux-disk", "cmux-update", "cmux_names.py")
 RELEASE_SCHEMA = "glaeda-release/v1"
 STATUS_PREFIX = "glaeda-ota/"
 MAX_ASSET = 200 * 1024 * 1024

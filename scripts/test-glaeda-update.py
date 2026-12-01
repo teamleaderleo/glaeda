@@ -2167,11 +2167,10 @@ class ReleaseTest(unittest.TestCase):
     def test_smoke_runs_the_release_tools_and_its_receipt_marks_the_release_smoked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            files = {f"glaeda/scripts/{name}": ((ROOT / "scripts" / name).read_bytes(), 0o755)
-                     for name in ("glaeda-disk", "glaeda-worktree", "glaeda-projects", "glaeda-gh", "glaeda-mini-health",
-                                 "glaeda-update", "glaeda-procs", "glaeda-disk-registry", "cmux-disk", "cmux-procs",
-                                 "cmux-disk-registry", "glaeda-idle-repair", "cmux-idle-repair", "cmux-mini-health",
-                                 "glaeda-local-guard", "cmux-local-guard", "cmux-update")}
+            # the whole scripts/ tree, as the release archive carries it: the smoke runs every cmux-* shim and the
+            # glaeda-* program (and its sibling modules) each one runs
+            files = {f"glaeda/scripts/{path.name}": (path.read_bytes(), 0o755)
+                     for path in sorted((ROOT / "scripts").iterdir()) if path.is_file()}
             files["bin/glaeda-worktree-reclaim"] = (b"#!/bin/sh\nexit 0\n", 0o755)
             (out / gr.hygiene_asset(TARGET)).write_bytes(tar_gz(files))
             self.assertEqual(gr.main(["smoke", "--source", "a" * 40, "--target", TARGET, "--output", str(out)]), 0)

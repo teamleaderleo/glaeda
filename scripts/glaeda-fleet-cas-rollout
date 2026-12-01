@@ -48,6 +48,9 @@
 # The store (and its gc) install as system LaunchDaemons on the store host, so the installer there
 # needs passwordless `sudo -n` (or run the root commands it prints with `fleet-sudo HOST ...`);
 # it migrates the old LaunchAgent. Node, writer and relay stay agents on the CI minis.
+# the rename to cmux-fleet-cas-rollout (cmuxterm-hq docs/design/glaeda-into-cmux.md): an old-name use is counted, silently
+[ "${CMUX_NAME_AS:-}" = cmux-fleet-cas-rollout ] || python3 "$(dirname "$0")/cmux_names.py" count glaeda-fleet-cas-rollout cmux-fleet-cas-rollout >/dev/null 2>&1 || true
+CMUX_NAME_AS=cmux-fleet-cas-rollout; export CMUX_NAME_AS
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 # $MINI_OPS_SSH_CONFIG (glaeda-mini-fleet ssh_argv, cmuxterm-hq mini-ops ssh_base): an ssh config every ssh and

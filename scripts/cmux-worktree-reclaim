@@ -1,0 +1,17 @@
+#!/bin/sh
+# cmux-worktree-reclaim: the primary name of glaeda-worktree-reclaim (Leo, 2026-11-25: "start migrating off glaeda and into cmux-prefixed naming
+# tooling"; 2026-11-30: "we can start transitioning to cmux-aliased names and whatnot"). It execs glaeda-worktree-reclaim beside it, the
+# one program; glaeda-worktree-reclaim keeps working and counts its own uses (scripts/cmux_names.py, cmuxterm-hq
+# docs/design/glaeda-into-cmux.md, Rename map).
+case $0 in
+  */*) here=${0%/*} ;;
+  *) here=$(dirname "$(command -v "$0")") ;;
+esac
+# installed under the old name this file would exec itself forever (cmux-gh, fs-agent-lane-57, 2026-11-28): refuse
+if [ "$here/glaeda-worktree-reclaim" -ef "$0" ]; then
+  echo "cmux-worktree-reclaim: $0 is the shim itself, not glaeda-worktree-reclaim (the program); reinstall glaeda-worktree-reclaim" >&2
+  exit 127
+fi
+CMUX_NAME_AS=cmux-worktree-reclaim
+export CMUX_NAME_AS
+exec "$here/glaeda-worktree-reclaim" "$@"
