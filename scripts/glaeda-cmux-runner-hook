@@ -10210,6 +10210,69 @@ def exclusive_claim(capacity_dir: Path) -> str | None:
     return None
 
 
+# SIGNING_RESERVE_AT_PROMOTION (cmux, 2026-12-01; the coordinator's decision, keeping Leo's 2026-11-25 ask that cmux15's
+# trusted-main serves main's trusted jobs): a yieldToExclusive dedicated runner's listener stood down only once the
+# signing job's start hook wrote its admit.want, about 40 s after cmux's pick-nightly-next-signer. A main job it took a
+# few minutes earlier still ran, so nightly-next-one run 46572796963 (job 142390562543) waited 555 s in "Set up runner"
+# for the mini to drain. The promotion is the earlier signal: main's promote job pushes refs/heads/nightly-next, and
+# the run that push starts picks its signer 3-7 min later. So the listener also stands down for
+# SIGNING_RESERVE_S after it sees nightly-next move (one `git ls-remote` every SIGNING_RESERVE_READ_S: git's smart
+# protocol, no REST quota), and the signing job's own claim takes over once it waits. A reservation that sees no claim
+# releases itself at SIGNING_RESERVE_S (the pick went to the other signing Mac, or the run was superseded). Nothing
+# running is stopped: the gate only holds an idle listener off, and a job already handed here still starts.
+# GLAEDA_SIGNING_RESERVE=0 turns it off. Detector: test-glaeda-cmux-runner.py SigningReserveAtPromotion.
+SIGNING_RESERVE_S = float(os.environ.get("GLAEDA_SIGNING_RESERVE_S") or 600.0)
+SIGNING_RESERVE_READ_S = 30.0
+SIGNING_RESERVE_URL = os.environ.get("GLAEDA_SIGNING_RESERVE_URL") or "https://github.com/manaflow-ai/cmux"
+SIGNING_RESERVE_REF = "refs/heads/nightly-next"
+SIGNING_RESERVE_SEEN = "signing-reserve-seen"  # the nightly-next sha last read, in the gate's state dir
+SIGNING_RESERVE_FILE = "signing-reserve"  # "<sha> <until epoch>" while a reservation holds, in the state dir
+
+
+def read_promoted_sha(url: str = SIGNING_RESERVE_URL, ref: str = SIGNING_RESERVE_REF) -> str | None:
+    """nightly-next's sha from one bounded `git ls-remote`, or None when it cannot be read."""
+    try:
+        out = subprocess.run(["git", "ls-remote", url, ref], stdin=subprocess.DEVNULL, capture_output=True,
+                             text=True, timeout=15, check=True,
+                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out[0] if out and re.fullmatch(r"[0-9a-f]{40}", out[0]) else None
+
+
+def signing_reserve(state_dir: Path, sha: str | None, now: float, hold: float = SIGNING_RESERVE_S) -> str | None:
+    """Record nightly-next's sha (None: unread, nothing changes) and say why a yielding listener holds off now, or
+    None. A move from a known sha starts a reservation of hold seconds; the first sha this state dir ever reads only
+    records it, so a fresh gate never reserves for a promotion it did not see."""
+    seen_file, reserve_file = state_dir / SIGNING_RESERVE_SEEN, state_dir / SIGNING_RESERVE_FILE
+    if sha is not None:
+        try:
+            seen = seen_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            seen = ""
+        if sha != seen:
+            write_atomic(seen_file, sha + "\n")
+            if seen:
+                write_atomic(reserve_file, f"{sha} {now + hold:.0f}\n")
+    try:
+        held_sha, until = reserve_file.read_text(encoding="utf-8").split()[:2]
+        left = float(until) - now
+    except (OSError, ValueError):
+        return None
+    if left <= 0 or left > hold:  # expired, or a clock step made it unbounded
+        with contextlib.suppress(OSError):
+            reserve_file.unlink()
+        return None
+    return (f"nightly-next moved to {held_sha[:12]}: this mini is kept free for its signing job "
+            f"(SIGNING_RESERVE_AT_PROMOTION, {left:.0f} s left unless the signing job claims it sooner)")
+
+
+def release_signing_reserve(state_dir: Path) -> None:
+    """The signing job's own claim holds the mini now: the reservation has done its work."""
+    with contextlib.suppress(OSError):
+        (state_dir / SIGNING_RESERVE_FILE).unlink()
+
+
 # NIGHTLY_ALONE (Leo, 2026-11-12, on light jobs holding up the nightly: "Nothing else on it: no light jobs on that
 # machine during a nightly" and "THE WHOLE POINT IS \"WHEN IT'S IDLE\""): a Mac whose dedicated builder
 # (runner.dedicated: the nightly-only and trusted nightly runners) runs a job runs nothing else meanwhile, and its
@@ -13518,9 +13581,48 @@ class Gate:
         if self.capacity_dir is None or not runner_scope(self.runner_dir).yields:
             return None
         try:
-            return exclusive_claim(self.capacity_dir)
+            why = exclusive_claim(self.capacity_dir)
+        except Exception:  # noqa: BLE001
+            why = None
+        if why:
+            release_signing_reserve(self.state_dir)
+            return why
+        return self.promotion_reserve()
+
+    def signs_next_here(self) -> bool:
+        """Whether a runner beside this one on the Mac is a trusted NEXT signing runner (--trusted-next-signing), the
+        only Macs nightly-next-one signs on; read once per gate (a reload re-reads it)."""
+        cached = getattr(self, "_signs_next_here", None)
+        if cached is None:
+            try:
+                cached = any(runner_scope(runner).trusted_signing
+                             for runner in self.runner_dir.parent.glob("actions-runner-glaeda*") if runner.is_dir())
+            except Exception:  # noqa: BLE001
+                cached = False
+            self._signs_next_here = cached
+        return cached
+
+    def promotion_reserve(self) -> str | None:
+        """SIGNING_RESERVE_AT_PROMOTION at a yielding listener: why it holds off while a promotion's signing job is
+        on its way, or None. nightly-next is read at most every SIGNING_RESERVE_READ_S; an unread ref keeps the last
+        reading, and anything unexpected holds nothing."""
+        if os.environ.get("GLAEDA_SIGNING_RESERVE", "1") == "0" or SIGNING_RESERVE_S <= 0:
+            return None
+        if not self.signs_next_here():
+            return None
+        now = time.monotonic()
+        sha = None
+        if now - getattr(self, "_reserve_read_at", -SIGNING_RESERVE_READ_S) >= SIGNING_RESERVE_READ_S:
+            self._reserve_read_at = now
+            sha = read_promoted_sha()
+        try:
+            why = signing_reserve(self.state_dir, sha, time.time())
         except Exception:  # noqa: BLE001
             return None
+        if why and getattr(self, "_reserve_noted", None) != why.split(":")[0]:
+            self._reserve_noted = why.split(":")[0]
+            gate_log(why)
+        return why
 
     def fleet_build_yield(self) -> str | None:
         """YIELD_TO_FLEET_BUILD at the listener: why a yieldToFleetBuild dedicated runner takes no job now (the CAS

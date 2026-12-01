@@ -15009,6 +15009,79 @@ class GateTest(unittest.TestCase):
             gate.step()
         self.assertEqual(stops, [])
 
+    def test_a_promotion_keeps_the_signing_mini_free_until_its_signing_job_claims_it(self) -> None:
+        """SIGNING_RESERVE_AT_PROMOTION (SigningReserveAtPromotion), cmux nightly-next-one job 142390562543,
+        2026-12-01: 555 s in "Set up runner" draining a trusted-main job taken before the pick. From the moment
+        nightly-next moves, a yielding listener on a signing Mac stands down; the signing job's claim takes over and
+        clears it; with no claim it releases itself after SIGNING_RESERVE_S. Only on a Mac with a trusted NEXT signing
+        runner, and GLAEDA_SIGNING_RESERVE=0 turns it off."""
+        capacity = self.tmp / "capacity"
+        capacity.mkdir()
+        write_hook(self.runner, "exec python3 /hook job-started --dedicated-admit /x/a.sh --yield-to-exclusive\n")
+        signer = self.tmp / "actions-runner-glaeda-signing-1"
+        signer.mkdir()
+        write_hook(signer, "exec python3 /hook job-started --trusted-next-signing\n")
+        a, b = "a" * 40, "b" * 40
+        clock = [1_000_000.0]
+
+        def fresh_gate() -> hook.Gate:
+            gate = hook.Gate(self.runner, os.fspath(self.lock), os.fspath(self.tmp / "none.json"), self.state,
+                             waiters=False)
+            gate.capacity_dir = capacity
+            return gate
+
+        with mock.patch.object(hook, "read_promoted_sha", return_value=a) as read, \
+                mock.patch.object(hook, "host_waiters", return_value=set()), \
+                mock.patch.object(hook, "gate_log"), \
+                mock.patch.object(hook.time, "time", side_effect=lambda: clock[0]):
+            gate = fresh_gate()
+            self.assertIsNone(gate.exclusive_yield(), "the first reading only records nightly-next")
+            read.return_value = b
+            self.assertIsNone(gate.exclusive_yield(), "read at most every SIGNING_RESERVE_READ_S")
+            gate._reserve_read_at -= hook.SIGNING_RESERVE_READ_S
+            why = gate.exclusive_yield()
+            self.assertIn(f"nightly-next moved to {b[:12]}", why or "")
+            self.assertIn(f"nightly-next moved to {b[:12]}", gate.claimed() or "", "the listener stands down")
+            self.assertIsNotNone(fresh_gate().exclusive_yield(), "a reloaded gate keeps the reservation")
+            # the signing job's start hook now waits for the mini: its claim holds the listener and ends the reservation
+            marker = capacity / f"{hook.ADMIT_WANT}{os.getpid()}"
+            hook.write_want(marker, clock[0], ["units"], hook.TIER_NIGHTLY, klass=hook.EXCLUSIVE_CLASS)
+            self.assertIn("a signing job waits for this mini to drain", gate.exclusive_yield() or "")
+            self.assertFalse((self.state / hook.SIGNING_RESERVE_FILE).exists())
+            marker.unlink()
+            self.assertIsNone(gate.exclusive_yield(), "the signing ended: the listener takes jobs again")
+            # a promotion whose pick went to the other signing Mac: released at the bound, not before
+            read.return_value = a
+            gate._reserve_read_at -= hook.SIGNING_RESERVE_READ_S
+            self.assertIsNotNone(gate.exclusive_yield())
+            clock[0] += hook.SIGNING_RESERVE_S - 1
+            self.assertIsNotNone(gate.exclusive_yield())
+            clock[0] += 2
+            self.assertIsNone(gate.exclusive_yield(), "no claim within SIGNING_RESERVE_S: it releases itself")
+            self.assertFalse((self.state / hook.SIGNING_RESERVE_FILE).exists())
+            # an unreadable ref changes nothing
+            read.return_value = None
+            gate._reserve_read_at -= hook.SIGNING_RESERVE_READ_S
+            self.assertIsNone(gate.exclusive_yield())
+            # off by the switch
+            read.return_value = b
+            gate._reserve_read_at -= hook.SIGNING_RESERVE_READ_S
+            with mock.patch.dict(os.environ, {"GLAEDA_SIGNING_RESERVE": "0"}):
+                self.assertIsNone(gate.exclusive_yield())
+        # not a signing Mac: no reading, no hold
+        shutil.rmtree(signer)
+        with mock.patch.object(hook, "read_promoted_sha", return_value=b) as read:
+            self.assertIsNone(fresh_gate().exclusive_yield())
+            self.assertEqual(read.call_count, 0)
+
+    def test_a_signing_reserve_survives_no_clock_step(self) -> None:
+        state = self.tmp / "reserve-state"
+        self.assertIsNone(hook.signing_reserve(state, "a" * 40, 100.0))
+        self.assertIsNotNone(hook.signing_reserve(state, "b" * 40, 100.0))
+        self.assertIsNone(hook.signing_reserve(state, None, 100.0 - 2 * hook.SIGNING_RESERVE_S),
+                          "a wall clock stepped back never makes the reservation unbounded")
+        self.assertFalse((state / hook.SIGNING_RESERVE_FILE).exists())
+
     def test_a_drain_holds_every_runner_role(self) -> None:
         """A drain that empties a mini needs every listener held, whatever its role: a gui, session, nightly, fast or
         dedicated runner each skip some host-level holds (reservations, fleet waiters), never RUNNER_DRAIN."""
