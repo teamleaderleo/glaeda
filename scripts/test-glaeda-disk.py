@@ -9915,6 +9915,7 @@ class VolumeCensusTest(unittest.TestCase):
         fs = gd.Fs(1, "/", 0, 100 * gd.GIB, 0, 0)
         real = gd.mounts_over
         with mock.patch.object(gd, "open_deleted_held", return_value=({"7": 2 * gd.GIB, "9": 2048}, 0)), \
+                mock.patch.object(gd, "other_tenant_bytes", return_value=[]), \
                 mock.patch.object(gd, "mounts_over", lambda m: real(m, str(info))):
             label = gd.linux_gap_residual(fs, 50 * gd.GIB)
         self.assertTrue(label.startswith("open-deleted 2.0G measured in /proc (top holders: pid 7 2.0G)"), label)
@@ -9922,6 +9923,31 @@ class VolumeCensusTest(unittest.TestCase):
                       label)
         self.assertNotIn("pid 9", label)  # a few KB is no holder worth naming
         self.assertEqual(gd.linux_gap_residual(fs, 0), gd.OPEN_DELETED)
+
+    def test_a_linux_gap_names_the_other_tenants_on_the_disk(self) -> None:
+        # hosted#1796: owned boxes filled while the gap said only "under mount points or unmeasured"
+        fs = gd.Fs(1, "/", 0, 245 * gd.GIB, 0, 0)
+        rows = [("/home/runner*", 75 * gd.GIB), ("/var/lib/cmux-vmd", 31 * gd.GIB)]
+        with mock.patch.object(gd, "open_deleted_held", return_value=({}, 0)), \
+                mock.patch.object(gd, "other_tenant_bytes", return_value=rows), \
+                mock.patch.object(gd, "mounts_over", return_value=collections.Counter()):
+            label = gd.linux_gap_residual(fs, 110 * gd.GIB)
+        self.assertIn("other tenants /home/runner* 75.0G, /var/lib/cmux-vmd 31.0G", label)
+        self.assertIn("4.0G under mount points or unmeasured", label)
+
+    def test_other_tenant_sizes_sum_runner_homes_and_cache(self) -> None:
+        fs = gd.Fs(7, "/", 0, 245 * gd.GIB, 0, 0)
+        cache = self.root / "other-tenants.json"
+        sizes = {"/home/runner": 3 * gd.GIB, "/home/runner2": 5 * gd.GIB, "/var/lib/docker": 512 * 2**20}
+        with mock.patch.object(gd, "OTHER_TENANT_CACHE", cache), mock.patch.object(gd, "DARWIN", False), \
+                mock.patch.object(gd, "_other_tenant_roots", return_value=list(sizes)), \
+                mock.patch.object(gd, "sudo_reads", return_value=True), \
+                mock.patch.object(gd, "_sudo_du_bytes", side_effect=sizes.get) as du:
+            self.assertEqual(gd.other_tenant_bytes(fs, now=1000.0), [("/home/runner*", 8 * gd.GIB)])
+            self.assertEqual(gd.other_tenant_bytes(fs, now=2000.0), [("/home/runner*", 8 * gd.GIB)])
+            self.assertEqual(du.call_count, 3)  # the second read came from the cache
+            gd.other_tenant_bytes(fs, now=1000.0 + gd.OTHER_TENANT_CACHE_S + 1)
+            self.assertEqual(du.call_count, 6)
 
     def test_open_deleted_counts_a_held_file_once(self) -> None:
         held = self.write("held", 4096 * 8)
@@ -17094,6 +17120,29 @@ class OwnedElsewhereTest(unittest.TestCase):
         with mock.patch.object(gd, "acpmux_rows", return_value=[]):
             text = "\n".join(gd.owned_elsewhere_lines())
         self.assertIn("did not run (skipped: locked); no pass that ran in the log's last 1 MiB", text)
+
+    def test_the_lock_line_reads_the_real_holder_not_fixed_text(self) -> None:
+        # hosted#1796: the line said "skipped while the hygiene reconciler holds the cleaner lock" held or not.
+        lock = self.home / gd.WORKTREE_RECLAIM_STATE_REL / "lock"
+        proc = self.home / "proc"
+        (proc / "4242").mkdir(parents=True)
+        (proc / "4242" / "cmdline").write_bytes(b"python3\0hygiene_reconciler.py\0reconcile\0")
+        (proc / "4242" / "stat").write_text("4242 (python3) S " + " ".join(["0"] * 18) + " 100 0\n")
+        (proc / "uptime").write_text("6100.0 1.0\n")
+        self.assertEqual(gd.cleaner_lock_state(lock, proc), "the cleaner lock file does not exist yet: nothing holds it")
+        lock.write_text("")
+        st = lock.stat()
+        dev = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+        (proc / "locks").write_text("1: FLOCK  ADVISORY  WRITE 99 00:01:1 0 EOF\n")
+        self.assertEqual(gd.cleaner_lock_state(lock, proc), "the cleaner lock is free now")
+        (proc / "locks").write_text(f"1: FLOCK  ADVISORY  WRITE 4242 {dev} 0 EOF\n")
+        tck = os.sysconf("SC_CLK_TCK")
+        (proc / "4242" / "stat").write_text("4242 (python3) S " + " ".join(["0"] * 18) + f" {100 * tck} 0\n")
+        self.assertEqual(gd.cleaner_lock_state(lock, proc),
+                         "the cleaner lock is held now by pid 4242 (python3 hygiene_reconciler.py reconcile, "
+                         "running 100 min): the plan waits for it")
+        with mock.patch.object(gd, "acpmux_rows", return_value=[]):
+            self.assertNotIn("skipped while", "\n".join(gd.owned_elsewhere_lines()))
 
     def test_an_unreadable_session_list_is_named_not_guessed(self) -> None:
         gd.ACPMUX_ROWS_ERROR = "`acpmux ls` exited 3: no daemon"

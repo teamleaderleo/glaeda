@@ -574,6 +574,20 @@
   "ultra2"
  ],
  "jobs": {
+  "acpmux-harness-parity-nightly.yml/parity-fleet": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.01,
+   "cores_p90": 0.21,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 661,
+   "mem_peak_mib_p90": 826,
+   "n": 10,
+   "rss_peak_mib_p90": 1870,
+   "wall_s_p50": 4319,
+   "wall_s_p90": 10878
+  },
   "agent-brands.yml/swift-test": {
    "by_ncpu": {
     "12": {
@@ -711,6 +725,34 @@
    "rss_peak_mib_p90": 1381,
    "wall_s_p50": 198,
    "wall_s_p90": 393
+  },
+  "auto-journey.yml/journey": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.86,
+   "cores_p90": 1.27,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 16136,
+   "mem_peak_mib_p90": 20170,
+   "n": 6,
+   "rss_peak_mib_p90": 21722,
+   "wall_s_p50": 2223,
+   "wall_s_p90": 5380
+  },
+  "auto-journey.yml/nightly-journal-recovery": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.36,
+   "cores_p90": 0.91,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 1247,
+   "mem_peak_mib_p90": 1559,
+   "n": 5,
+   "rss_peak_mib_p90": 5414,
+   "wall_s_p50": 2603,
+   "wall_s_p90": 2707
   },
   "bench-baselines-nightly.yml/record-mac-fleet": {
    "by_ncpu": {
@@ -1040,6 +1082,20 @@
    "wall_s_p50": 419,
    "wall_s_p90": 932
   },
+  "ci.yml/comment": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.44,
+   "cores_p90": 1.84,
+   "disk_gib_p95": 0.0,
+   "disk_n": 1,
+   "mem_peak_mib_max": 655,
+   "mem_peak_mib_p90": 819,
+   "n": 15,
+   "rss_peak_mib_p90": 1429,
+   "wall_s_p50": 16,
+   "wall_s_p90": 150
+  },
   "ci.yml/macos-compile-admission": {
    "by_ncpu": {
     "12": {
@@ -1089,6 +1145,20 @@
    "rss_peak_mib_p90": 19903,
    "wall_s_p50": 712,
    "wall_s_p90": 1566
+  },
+  "ci.yml/release-build": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 1.09,
+   "cores_p90": 1.86,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 17032,
+   "mem_peak_mib_p90": 21291,
+   "n": 10,
+   "rss_peak_mib_p90": 28160,
+   "wall_s_p50": 1944,
+   "wall_s_p90": 2811
   },
   "ci.yml/remote-daemon-macos-tests": {
    "by_ncpu": {
@@ -1179,6 +1249,20 @@
    "rss_peak_mib_p90": 1295,
    "wall_s_p50": 358,
    "wall_s_p90": 914
+  },
+  "classic-nightly-pr-build.yml/app-compile-fleet": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.01,
+   "cores_p90": 0.24,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 158,
+   "mem_peak_mib_p90": 198,
+   "n": 6,
+   "rss_peak_mib_p90": 293,
+   "wall_s_p50": 602,
+   "wall_s_p90": 633
   },
   "classic-pr-build.yml/app-compile-fleet": {
    "by_ncpu": {
@@ -1283,6 +1367,20 @@
    "wall_s_p50": 38,
    "wall_s_p90": 103
   },
+  "cloud-composer-journey.yml/journey": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 1.17,
+   "cores_p90": 1.68,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 16157,
+   "mem_peak_mib_p90": 20196,
+   "n": 9,
+   "rss_peak_mib_p90": 19430,
+   "wall_s_p50": 1095,
+   "wall_s_p90": 1540
+  },
   "cloud-machine-tests.yml/lifecycle": {
    "by_ncpu": {},
    "cores_p50": 0.45,
@@ -1295,6 +1393,20 @@
    "rss_peak_mib_p90": 1156,
    "wall_s_p50": 32,
    "wall_s_p90": 121
+  },
+  "cloud-mvp-nightly-readback.yml/readback": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.01,
+   "cores_p90": 0.24,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 712,
+   "mem_peak_mib_p90": 890,
+   "n": 10,
+   "rss_peak_mib_p90": 2083,
+   "wall_s_p50": 4790,
+   "wall_s_p90": 10887
   },
   "cloud-mvp-nightly-readback.yml/readback-fleet": {
    "by_ncpu": {
@@ -1423,6 +1535,20 @@
    "wall_s_p50": 1058,
    "wall_s_p90": 2499
   },
+  "cmux-next-crash-notice.yml/notice": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.2,
+   "cores_p90": 0.51,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 859,
+   "mem_peak_mib_p90": 1074,
+   "n": 7,
+   "rss_peak_mib_p90": 2531,
+   "wall_s_p50": 101,
+   "wall_s_p90": 795
+  },
   "cmux-next-cua-helper-identity.yml/helper-identity": {
    "by_ncpu": {},
    "cores_p50": 0.14,
@@ -1525,6 +1651,20 @@
    "rss_peak_mib_p90": 1719,
    "wall_s_p50": 31,
    "wall_s_p90": 249
+  },
+  "cmux-next-frame-pacing.yml/build": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.98,
+   "cores_p90": 1.6,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 20886,
+   "mem_peak_mib_p90": 26108,
+   "n": 15,
+   "rss_peak_mib_p90": 19671,
+   "wall_s_p50": 2463,
+   "wall_s_p90": 3613
   },
   "cmux-next-guards.yml/comment": {
    "by_ncpu": {},
@@ -1965,6 +2105,20 @@
    "wall_s_p50": 3,
    "wall_s_p90": 15
   },
+  "cmux-next-ios-kit.yml/kit-sim-pool-mac": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.02,
+   "cores_p90": 0.06,
+   "disk_gib_p95": 10.6,
+   "disk_n": 1,
+   "mem_peak_mib_max": 703,
+   "mem_peak_mib_p90": 879,
+   "n": 11,
+   "rss_peak_mib_p90": 2043,
+   "wall_s_p50": 1262,
+   "wall_s_p90": 2424
+  },
   "cmux-next-ios-kit.yml/kit-tests": {
    "by_ncpu": {
     "10": {
@@ -2217,6 +2371,20 @@
    "wall_s_p50": 3195,
    "wall_s_p90": 6425
   },
+  "cmux-next-perf-bench.yml/bench": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.01,
+   "cores_p90": 0.01,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 182,
+   "mem_peak_mib_p90": 228,
+   "n": 11,
+   "rss_peak_mib_p90": 262,
+   "wall_s_p50": 7354,
+   "wall_s_p90": 25213
+  },
   "cmux-next-post-merge.yml/compile-fleet": {
    "by_ncpu": {},
    "cores_p50": 0.02,
@@ -2443,6 +2611,20 @@
    "rss_peak_mib_p90": 1070,
    "wall_s_p50": 28,
    "wall_s_p90": 198
+  },
+  "cmux-next-sidebar-bench.yml/bench-fleet": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.45,
+   "cores_p90": 0.95,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 625,
+   "mem_peak_mib_p90": 782,
+   "n": 11,
+   "rss_peak_mib_p90": 1749,
+   "wall_s_p50": 39,
+   "wall_s_p90": 1329
   },
   "cmux-next-split-table.yml/measure-fleet": {
    "by_ncpu": {
@@ -3516,6 +3698,20 @@
    "wall_s_p50": 2736,
    "wall_s_p90": 4313
   },
+  "cmux-tui-team-signed.yml/sign": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.7,
+   "cores_p90": 2.04,
+   "disk_gib_p95": 2.6,
+   "disk_n": 3,
+   "mem_peak_mib_max": 678,
+   "mem_peak_mib_p90": 849,
+   "n": 15,
+   "rss_peak_mib_p90": 1921,
+   "wall_s_p50": 19,
+   "wall_s_p90": 47
+  },
   "cmux-tui-team-signed.yml/sign-helper": {
    "by_ncpu": {},
    "cores_p50": 0.7,
@@ -3528,6 +3724,34 @@
    "rss_peak_mib_p90": 1439,
    "wall_s_p50": 22,
    "wall_s_p90": 31
+  },
+  "cmux-tui.yml/build": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.71,
+   "cores_p90": 0.98,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 6679,
+   "mem_peak_mib_p90": 8349,
+   "n": 5,
+   "rss_peak_mib_p90": 8549,
+   "wall_s_p50": 906,
+   "wall_s_p90": 1092
+  },
+  "cmux-tui.yml/lint": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 1.09,
+   "cores_p90": 1.91,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 2401,
+   "mem_peak_mib_p90": 3002,
+   "n": 5,
+   "rss_peak_mib_p90": 3945,
+   "wall_s_p50": 341,
+   "wall_s_p90": 475
   },
   "cmux-tui.yml/macos": {
    "by_ncpu": {
@@ -3555,6 +3779,20 @@
    "wall_s_p50": 1474,
    "wall_s_p90": 2381
   },
+  "cmux-tui.yml/test": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 2.65,
+   "cores_p90": 4.29,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 8140,
+   "mem_peak_mib_p90": 10175,
+   "n": 5,
+   "rss_peak_mib_p90": 9304,
+   "wall_s_p50": 433,
+   "wall_s_p90": 604
+  },
   "cmux-vnc.yml/swift-test": {
    "by_ncpu": {
     "14": {
@@ -3580,6 +3818,20 @@
    "rss_peak_mib_p90": 1564,
    "wall_s_p50": 44,
    "wall_s_p90": 153
+  },
+  "docs-only-fallback.yml/action-exports": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 1.74,
+   "cores_p90": 2.73,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 11394,
+   "mem_peak_mib_p90": 14243,
+   "n": 7,
+   "rss_peak_mib_p90": 13773,
+   "wall_s_p50": 1380,
+   "wall_s_p90": 2411
   },
   "fast-checks.yml/checks-mac": {
    "by_ncpu": {
@@ -3732,6 +3984,34 @@
    "wall_s_p50": 703,
    "wall_s_p90": 1080
   },
+  "gateway-e2e.yml/mac": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.14,
+   "cores_p90": 1.1,
+   "disk_gib_p95": 13.0,
+   "disk_n": 1,
+   "mem_peak_mib_max": 656,
+   "mem_peak_mib_p90": 820,
+   "n": 6,
+   "rss_peak_mib_p90": 2059,
+   "wall_s_p50": 237,
+   "wall_s_p90": 1849
+  },
+  "ios-e2e.yml/mac-ios-e2e": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.59,
+   "cores_p90": 1.01,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 731,
+   "mem_peak_mib_p90": 914,
+   "n": 8,
+   "rss_peak_mib_p90": 2158,
+   "wall_s_p50": 33,
+   "wall_s_p90": 49
+  },
   "ios-internal-nightly.yml/archive": {
    "by_ncpu": {
     "14": {
@@ -3769,6 +4049,20 @@
    "rss_peak_mib_p90": 5993,
    "wall_s_p50": 526,
    "wall_s_p90": 2513
+  },
+  "ios-launch-tti-hosted.yml/measure": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 2.02,
+   "cores_p90": 3.06,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 4098,
+   "mem_peak_mib_p90": 5123,
+   "n": 5,
+   "rss_peak_mib_p90": 7652,
+   "wall_s_p50": 1145,
+   "wall_s_p90": 1610
   },
   "ios-link-ffi-cache-seed.yml/mac": {
    "by_ncpu": {
@@ -3934,6 +4228,34 @@
    "wall_s_p50": 523,
    "wall_s_p90": 2159
   },
+  "ios-sim-linux-build.yml/build-fleet": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.02,
+   "cores_p90": 0.06,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 270,
+   "mem_peak_mib_p90": 339,
+   "n": 12,
+   "rss_peak_mib_p90": 446,
+   "wall_s_p50": 632,
+   "wall_s_p90": 1274
+  },
+  "ios-sim-linux-build.yml/shots-fleet": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.01,
+   "cores_p90": 0.54,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 702,
+   "mem_peak_mib_p90": 878,
+   "n": 12,
+   "rss_peak_mib_p90": 2009,
+   "wall_s_p50": 3616,
+   "wall_s_p90": 4510
+  },
   "ios-sim-screenshot-loop.yml/loop": {
    "by_ncpu": {
     "12": {
@@ -4034,6 +4356,34 @@
    "wall_s_p50": 97,
    "wall_s_p90": 236
   },
+  "macos-cross-parity.yml/build": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 2.43,
+   "cores_p90": 3.85,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 49404,
+   "mem_peak_mib_p90": 61755,
+   "n": 17,
+   "rss_peak_mib_p90": 35882,
+   "wall_s_p50": 1422,
+   "wall_s_p90": 6153
+  },
+  "manaflow-ai/cmuxterm-hq/app-chat-fault-production.yml/app-chat-fault-production": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.04,
+   "cores_p90": 0.14,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 585,
+   "mem_peak_mib_p90": 731,
+   "n": 11,
+   "rss_peak_mib_p90": 584,
+   "wall_s_p50": 334,
+   "wall_s_p90": 762
+  },
   "manaflow-ai/cmuxterm-hq/aws-secrets-read-test.yml/read-test": {
    "by_ncpu": {},
    "cores_p50": 0.08,
@@ -4121,6 +4471,20 @@
    "wall_s_p50": 109,
    "wall_s_p90": 158
   },
+  "manaflow-ai/cmuxterm-hq/claude-recorded-usage.yml/merge-counts": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.14,
+   "cores_p90": 0.34,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 395,
+   "mem_peak_mib_p90": 494,
+   "n": 5,
+   "rss_peak_mib_p90": 3019,
+   "wall_s_p50": 105,
+   "wall_s_p90": 329
+  },
   "manaflow-ai/cmuxterm-hq/claude-recorded-usage.yml/publish": {
    "by_ncpu": {
     "10": {
@@ -4194,6 +4558,34 @@
    "rss_peak_mib_p90": 583,
    "wall_s_p50": 198,
    "wall_s_p90": 420
+  },
+  "manaflow-ai/cmuxterm-hq/cloud-last-seen-probe.yml/cloud-last-seen": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.2,
+   "cores_p90": 0.76,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 1363,
+   "mem_peak_mib_p90": 1704,
+   "n": 10,
+   "rss_peak_mib_p90": 3078,
+   "wall_s_p50": 109,
+   "wall_s_p90": 217
+  },
+  "manaflow-ai/cmuxterm-hq/cmux-shadow-release-compile.yml/compile": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 1.85,
+   "cores_p90": 2.9,
+   "disk_gib_p95": 24.1,
+   "disk_n": 4,
+   "mem_peak_mib_max": 11455,
+   "mem_peak_mib_p90": 14319,
+   "n": 14,
+   "rss_peak_mib_p90": 18525,
+   "wall_s_p50": 1224,
+   "wall_s_p90": 1742
   },
   "manaflow-ai/cmuxterm-hq/egress-ip-canary.yml/office": {
    "by_ncpu": {
@@ -4791,6 +5183,20 @@
    "wall_s_p50": 929,
    "wall_s_p90": 1331
   },
+  "manaflow-ai/cmuxterm-hq/fleet-reconciler-mac-parity.yml/tick": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.01,
+   "cores_p90": 0.33,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 860,
+   "mem_peak_mib_p90": 1075,
+   "n": 8,
+   "rss_peak_mib_p90": 1342,
+   "wall_s_p50": 2419,
+   "wall_s_p90": 2736
+  },
   "manaflow-ai/cmuxterm-hq/fleet-reconciler-next-review.yml/review": {
    "by_ncpu": {
     "12": {
@@ -4816,6 +5222,20 @@
    "rss_peak_mib_p90": 480,
    "wall_s_p50": 13,
    "wall_s_p90": 187
+  },
+  "manaflow-ai/cmuxterm-hq/fleet-reconciler-now.yml/asks_outcomes": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.31,
+   "cores_p90": 0.45,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 327,
+   "mem_peak_mib_p90": 409,
+   "n": 8,
+   "rss_peak_mib_p90": 761,
+   "wall_s_p50": 62,
+   "wall_s_p90": 75
   },
   "manaflow-ai/cmuxterm-hq/fleet-reconciler-now.yml/census": {
    "by_ncpu": {
@@ -4921,6 +5341,20 @@
    "wall_s_p50": 487,
    "wall_s_p90": 892
   },
+  "manaflow-ai/cmuxterm-hq/fleet-reconciler-now.yml/report_gate": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 1.03,
+   "cores_p90": 2.29,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": null,
+   "mem_peak_mib_p90": null,
+   "n": 16,
+   "rss_peak_mib_p90": null,
+   "wall_s_p50": 2,
+   "wall_s_p90": 36
+  },
   "manaflow-ai/cmuxterm-hq/fleet-reconciler-now.yml/scheduler_events": {
    "by_ncpu": {
     "12": {
@@ -4972,6 +5406,34 @@
    "rss_peak_mib_p90": 383,
    "wall_s_p50": 88,
    "wall_s_p90": 390
+  },
+  "manaflow-ai/cmuxterm-hq/fleet-reconciler-queue-why.yml/why": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.11,
+   "cores_p90": 0.29,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 262,
+   "mem_peak_mib_p90": 328,
+   "n": 13,
+   "rss_peak_mib_p90": 425,
+   "wall_s_p50": 33,
+   "wall_s_p90": 78
+  },
+  "manaflow-ai/cmuxterm-hq/fleet-reconciler-runner-pools.yml/pools": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.26,
+   "cores_p90": 0.68,
+   "disk_gib_p95": 4.0,
+   "disk_n": 1,
+   "mem_peak_mib_max": 147,
+   "mem_peak_mib_p90": 184,
+   "n": 16,
+   "rss_peak_mib_p90": 1209,
+   "wall_s_p50": 10,
+   "wall_s_p90": 57
   },
   "manaflow-ai/cmuxterm-hq/fleet-reconciler-screen-share-fast.yml/publish": {
    "by_ncpu": {
@@ -5713,6 +6175,20 @@
    "wall_s_p50": 533,
    "wall_s_p90": 1339
   },
+  "manaflow-ai/cmuxterm-hq/link-connect-probe.yml/link-connect-mac": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.05,
+   "cores_p90": 0.15,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 163,
+   "mem_peak_mib_p90": 204,
+   "n": 7,
+   "rss_peak_mib_p90": 317,
+   "wall_s_p50": 113,
+   "wall_s_p90": 227
+  },
   "manaflow-ai/cmuxterm-hq/live-apply-agent-loop.yml/loop": {
    "by_ncpu": {
     "10": {
@@ -6197,6 +6673,20 @@
    "wall_s_p50": 239,
    "wall_s_p90": 355
   },
+  "manaflow-ai/cmuxterm-hq/screen-share-linux-chevron-probe.yml/screen-share-linux-chevron-nightly-retry-pick": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.3,
+   "cores_p90": 0.68,
+   "disk_gib_p95": 0.0,
+   "disk_n": 1,
+   "mem_peak_mib_max": 154,
+   "mem_peak_mib_p90": 192,
+   "n": 7,
+   "rss_peak_mib_p90": 322,
+   "wall_s_p50": 12,
+   "wall_s_p90": 20
+  },
   "manaflow-ai/cmuxterm-hq/screen-share-no-restart-local.yml/screen-share-no-restart-local": {
    "by_ncpu": {},
    "cores_p50": 0.24,
@@ -6378,6 +6868,20 @@
    "wall_s_p50": 650,
    "wall_s_p90": 1618
   },
+  "manaflow-ai/cmuxterm-hq/synthetic-probes.yml/app-chat-production-record": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.11,
+   "cores_p90": 0.36,
+   "disk_gib_p95": 3.4,
+   "disk_n": 14,
+   "mem_peak_mib_max": 149,
+   "mem_peak_mib_p90": 187,
+   "n": 14,
+   "rss_peak_mib_p90": 1211,
+   "wall_s_p50": 18,
+   "wall_s_p90": 27
+  },
   "manaflow-ai/cmuxterm-hq/synthetic-probes.yml/app-chat-staging": {
    "by_ncpu": {
     "12": {
@@ -6403,6 +6907,20 @@
    "rss_peak_mib_p90": 1054,
    "wall_s_p50": 65,
    "wall_s_p90": 666
+  },
+  "manaflow-ai/cmuxterm-hq/synthetic-probes.yml/app-chat-staging-record": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.07,
+   "cores_p90": 0.41,
+   "disk_gib_p95": 0.4,
+   "disk_n": 13,
+   "mem_peak_mib_max": 150,
+   "mem_peak_mib_p90": 187,
+   "n": 13,
+   "rss_peak_mib_p90": 285,
+   "wall_s_p50": 16,
+   "wall_s_p90": 24
   },
   "manaflow-ai/cmuxterm-hq/synthetic-probes.yml/cloud-chat-tool-call": {
    "by_ncpu": {
@@ -6824,6 +7342,20 @@
    "wall_s_p50": 145,
    "wall_s_p90": 498
   },
+  "manaflow-ai/cmuxterm-hq/synthetic-probes.yml/notify-banner-click-pick": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.11,
+   "cores_p90": 0.7,
+   "disk_gib_p95": 1.0,
+   "disk_n": 2,
+   "mem_peak_mib_max": 250,
+   "mem_peak_mib_p90": 312,
+   "n": 11,
+   "rss_peak_mib_p90": 593,
+   "wall_s_p50": 22,
+   "wall_s_p90": 57
+  },
   "manaflow-ai/cmuxterm-hq/synthetic-probes.yml/onboarding-new-person-production": {
    "by_ncpu": {
     "12": {
@@ -6940,6 +7472,34 @@
    "wall_s_p50": 932,
    "wall_s_p90": 1048
   },
+  "manaflow-ai/cmuxterm-hq/synthetic-probes.yml/remote-connect-other-mac-nightly": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.05,
+   "cores_p90": 0.29,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 369,
+   "mem_peak_mib_p90": 461,
+   "n": 6,
+   "rss_peak_mib_p90": 439,
+   "wall_s_p50": 393,
+   "wall_s_p90": 458
+  },
+  "manaflow-ai/cmuxterm-hq/synthetic-probes.yml/remote-connect-other-mac-nightly-host": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.1,
+   "cores_p90": 0.38,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 367,
+   "mem_peak_mib_p90": 459,
+   "n": 6,
+   "rss_peak_mib_p90": 689,
+   "wall_s_p50": 51,
+   "wall_s_p90": 241
+  },
   "manaflow-ai/cmuxterm-hq/synthetic-probes.yml/rollback-drill": {
    "by_ncpu": {
     "12": {
@@ -7039,6 +7599,34 @@
    "rss_peak_mib_p90": 263,
    "wall_s_p50": 24,
    "wall_s_p90": 56
+  },
+  "manaflow-ai/cmuxterm-hq/synthetic-probes.yml/screen-share-chevron-nightly": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.05,
+   "cores_p90": 0.25,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 593,
+   "mem_peak_mib_p90": 741,
+   "n": 16,
+   "rss_peak_mib_p90": 677,
+   "wall_s_p50": 271,
+   "wall_s_p90": 1876
+  },
+  "manaflow-ai/cmuxterm-hq/synthetic-probes.yml/screen-share-chevron-nightly-host": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.05,
+   "cores_p90": 0.26,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 595,
+   "mem_peak_mib_p90": 744,
+   "n": 16,
+   "rss_peak_mib_p90": 931,
+   "wall_s_p50": 417,
+   "wall_s_p90": 1283
   },
   "manaflow-ai/cmuxterm-hq/synthetic-probes.yml/screen-share-e2e": {
    "by_ncpu": {
@@ -8152,6 +8740,20 @@
    "wall_s_p50": 508,
    "wall_s_p90": 810
   },
+  "nightly.yml/nightly-next-hedge": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 7.76,
+   "cores_p90": 10.77,
+   "disk_gib_p95": 12.5,
+   "disk_n": 3,
+   "mem_peak_mib_max": 15865,
+   "mem_peak_mib_p90": 19831,
+   "n": 6,
+   "rss_peak_mib_p90": 39811,
+   "wall_s_p50": 483,
+   "wall_s_p90": 920
+  },
   "nightly.yml/nightly-next-one": {
    "by_ncpu": {
     "14": {
@@ -8266,6 +8868,20 @@
    "wall_s_p50": 10,
    "wall_s_p90": 26
   },
+  "nightly.yml/pick-nightly-build-runner": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.45,
+   "cores_p90": 0.76,
+   "disk_gib_p95": 0.1,
+   "disk_n": 2,
+   "mem_peak_mib_max": 179,
+   "mem_peak_mib_p90": 224,
+   "n": 5,
+   "rss_peak_mib_p90": 276,
+   "wall_s_p50": 8,
+   "wall_s_p90": 11
+  },
   "nightly.yml/pick-nightly-next-signer": {
    "by_ncpu": {
     "14": {
@@ -8341,6 +8957,20 @@
    "rss_peak_mib_p90": 1452,
    "wall_s_p50": 227,
    "wall_s_p90": 1109
+  },
+  "nightly.yml/promote-nightly-next": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.36,
+   "cores_p90": 1.6,
+   "disk_gib_p95": 1.6,
+   "disk_n": 18,
+   "mem_peak_mib_max": 407,
+   "mem_peak_mib_p90": 509,
+   "n": 18,
+   "rss_peak_mib_p90": 1471,
+   "wall_s_p50": 23,
+   "wall_s_p90": 30
   },
   "nightly.yml/published-build": {
    "by_ncpu": {
@@ -8493,6 +9123,20 @@
    "rss_peak_mib_p90": 1533,
    "wall_s_p50": 18,
    "wall_s_p90": 38
+  },
+  "nightly.yml/report-nightly-shelf-red": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.28,
+   "cores_p90": 0.89,
+   "disk_gib_p95": 0.2,
+   "disk_n": 4,
+   "mem_peak_mib_max": 226,
+   "mem_peak_mib_p90": 282,
+   "n": 12,
+   "rss_peak_mib_p90": 395,
+   "wall_s_p50": 2,
+   "wall_s_p90": 46
   },
   "nightly.yml/republish-nightly-deltas": {
    "by_ncpu": {
@@ -9164,6 +9808,20 @@
    "wall_s_p50": 665,
    "wall_s_p90": 1452
   },
+  "pr-router.yml/shim-compile-fleet": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.05,
+   "cores_p90": 1.72,
+   "disk_gib_p95": 0.0,
+   "disk_n": 1,
+   "mem_peak_mib_max": 586,
+   "mem_peak_mib_p90": 732,
+   "n": 7,
+   "rss_peak_mib_p90": 1760,
+   "wall_s_p50": 9,
+   "wall_s_p90": 37
+  },
   "pr-router.yml/swift-fleet": {
    "by_ncpu": {
     "10": {
@@ -9237,6 +9895,34 @@
    "rss_peak_mib_p90": 259,
    "wall_s_p50": 1202,
    "wall_s_p90": 3604
+  },
+  "pr-router.yml/walk-fleet": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.02,
+   "cores_p90": 0.09,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 599,
+   "mem_peak_mib_p90": 750,
+   "n": 9,
+   "rss_peak_mib_p90": 1919,
+   "wall_s_p50": 604,
+   "wall_s_p90": 630
+  },
+  "punch-pair-staging.yml/pair": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.92,
+   "cores_p90": 1.79,
+   "disk_gib_p95": 33.8,
+   "disk_n": 1,
+   "mem_peak_mib_max": 12971,
+   "mem_peak_mib_p90": 16214,
+   "n": 11,
+   "rss_peak_mib_p90": 15913,
+   "wall_s_p50": 482,
+   "wall_s_p90": 853
   },
   "relay-tls.yml/diagnostic-presentation": {
    "by_ncpu": {
@@ -9389,6 +10075,20 @@
    "wall_s_p50": 1,
    "wall_s_p90": 144
   },
+  "screen-share-remote-commands-timing.yml/viewer": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 1.35,
+   "cores_p90": 2.03,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 16331,
+   "mem_peak_mib_p90": 20415,
+   "n": 5,
+   "rss_peak_mib_p90": 19342,
+   "wall_s_p50": 2704,
+   "wall_s_p90": 3633
+  },
   "screen-stream-eval.yml/eval": {
    "by_ncpu": {},
    "cores_p50": 0.01,
@@ -9501,6 +10201,48 @@
    "rss_peak_mib_p90": 1288,
    "wall_s_p50": 26,
    "wall_s_p90": 251
+  },
+  "stable-next.yml/perf-budgets": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.01,
+   "cores_p90": 0.03,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 213,
+   "mem_peak_mib_p90": 267,
+   "n": 15,
+   "rss_peak_mib_p90": 327,
+   "wall_s_p50": 10802,
+   "wall_s_p90": 21129
+  },
+  "stable-next.yml/smoke-26": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.17,
+   "cores_p90": 0.4,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 170,
+   "mem_peak_mib_p90": 212,
+   "n": 8,
+   "rss_peak_mib_p90": 305,
+   "wall_s_p50": 1,
+   "wall_s_p90": 3
+  },
+  "stable-next.yml/smoke-27": {
+   "by_ncpu": {},
+   "conservative": true,
+   "cores_p50": 0.13,
+   "cores_p90": 0.33,
+   "disk_gib_p95": null,
+   "disk_n": 0,
+   "mem_peak_mib_max": 1464,
+   "mem_peak_mib_p90": 1830,
+   "n": 13,
+   "rss_peak_mib_p90": 3078,
+   "wall_s_p50": 266,
+   "wall_s_p90": 839
   },
   "swift-linux-packages.yml/mac-fallback": {
    "by_ncpu": {
@@ -9841,7 +10583,8 @@
    "wall_s_p90": 4
   }
  },
- "min_samples": 20,
+ "measured_min_samples": 20,
+ "min_samples": 5,
  "note": "Pooled fields cover every host. Jobs grow with the host (a compile runs as wide as its cores), so admit by by_ncpu[<host ncpu>] when present, else the pooled fields. mem_peak_mib is the job tree's physical footprint, which counts compressed and swapped pages and can exceed the host's RAM; rss_peak_mib_p90 is the summed RSS.",
  "schema": "glaeda-job-needs/v1",
  "window": {
