@@ -3834,12 +3834,16 @@ HQ_DISPATCH_REF = "refs/heads/main"
 # 2026-11-29: screen-share-viewer-only-probe.yml's record job (cmuxterm-hq#38965) dispatches the slot again when its
 # measure step found no worker (input `retry`, a count 1-2, never code); left out, that dispatch was refused at setup
 # (hq run 46239993725, 07:5xZ), so the viewer-only latency number waited for the next cron (goal screen-share-fast).
+# 2026-12-01: cloud-last-seen-probe.yml (no inputs; runs-on the app_probe pool) too. Left out, every main dispatch
+# was refused at setup (hq runs 46511765425, 46554852752), each a no_path row on probe cloud-last-seen-cold-start, so a
+# probe fix (cmuxterm-hq#43619) read back only at the next cron (goal cloud-machines-last-seen-cold-start).
 HQ_DISPATCH_WORKFLOWS = ("fleet-reconciler-*", "fleet-selfheal.yml", "freestyle-runners.yml", "next-dogfood.yml",
                          "synthetic-probes.yml", "synthetic-probes-environments-production.yml",
                          "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml",
                          "freestyle-loop.yml", "freestyle-pool.yml", "freestyle-template-store.yml",
                          "cloud-click-canary.yml", "ios-cold-launch-probe.yml", "ios-read-first-probe.yml",
-                         "screen-share-viewer-only-probe.yml", "app-chat-fault-production.yml")
+                         "screen-share-viewer-only-probe.yml", "app-chat-fault-production.yml",
+                         "cloud-last-seen-probe.yml")
 
 
 def hq_dispatch_workflow(workflow_path: str) -> bool:
@@ -3882,19 +3886,60 @@ def ios_internal_sha(event: Any) -> str | None:
     return sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) else None
 
 
+# GitHub reads through the build controller (cmuxterm-hq build-fleet/cmd/controller/github_api_read.go): it reads
+# GitHub with an installation token, so a mini's public REST read no longer spends the 60/h anonymous limit of the
+# address it leaves from (cmux14 had 0 of 60 left through WARP on 2026-11-30, hq#44388). The minis hold no GitHub
+# credential by design. The anonymous read stays the fallback when the controller cannot answer.
+CONTROLLER_READ_S = 10.0
+GITHUB_API = "https://api.github.com/"
+
+
+def controller_github_read(endpoint: str) -> tuple[int, bytes, Any] | None:
+    """(GitHub's status, body, headers) for REST `endpoint` read by the build controller, or None when the controller
+    cannot answer it (unreachable, an older controller without the route, no token there)."""
+    import urllib.error
+    import urllib.request
+    base = load_cap_controller()
+    if base is None:
+        return None
+    request = urllib.request.Request(f"{base}/v1/github/api/{endpoint.lstrip('/')}",
+                                     headers={"Accept": "application/vnd.github+json", "User-Agent": "glaeda-runner-gate"})
+    try:
+        with urllib.request.urlopen(request, timeout=CONTROLLER_READ_S) as response:
+            return response.status, response.read(1 << 22), response.headers
+    except urllib.error.HTTPError as error:
+        if error.headers.get("X-Cmux-GitHub-Read"):  # GitHub's own status, passed on
+            return error.code, error.read(1 << 20), error.headers
+        return None
+    except Exception:  # noqa: BLE001 - an unreachable controller: the caller reads as before
+        return None
+
+
+def github_read_json(url: str, timeout: float) -> Any:
+    """The parsed JSON at api.github.com `url`: the controller's authenticated read, else one anonymous read. Raises
+    urllib.error.HTTPError for a non-200 answer either way, as urlopen does."""
+    import urllib.error
+    import urllib.request
+    via = controller_github_read(url[len(GITHUB_API):]) if url.startswith(GITHUB_API) else None
+    if via is not None:
+        status, body, headers = via
+        if status != 200:
+            raise urllib.error.HTTPError(url, status, "via controller", headers, None)
+        return json.loads(body)
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
+                                                   "User-Agent": "glaeda-runner-gate"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read(1 << 22))
+
+
 def ios_internal_unmerged(sha: str, fetch: Any = None) -> str | None:
     """Why `sha` is not on cmux's feat-cmux-next, or None when it is. One unauthenticated read of GitHub's compare
     (cmux is public); a failed read, a rate limit or any other answer refuses (fail closed). `fetch(url)` returns the
     parsed JSON (tests); the default reads GitHub."""
     url = IOS_INTERNAL_COMPARE_URL.format(repo=IOS_INTERNAL_REPO, sha=sha, branch=IOS_INTERNAL_SOURCE_BRANCH)
     if fetch is None:
-        import urllib.request
-
         def fetch(target: str) -> Any:
-            request = urllib.request.Request(target, headers={"Accept": "application/vnd.github+json",
-                                                              "User-Agent": "glaeda-runner-gate"})
-            with urllib.request.urlopen(request, timeout=IOS_INTERNAL_COMPARE_TIMEOUT_S) as response:
-                return json.loads(response.read(1 << 22))
+            return github_read_json(target, IOS_INTERNAL_COMPARE_TIMEOUT_S)
     try:
         doc = fetch(url)
     except Exception as error:  # noqa: BLE001 - an unreadable answer refuses
@@ -7153,6 +7198,24 @@ if [ -n "$ids_only" ]; then
         done
       fi ;;
   esac
+fi
+# A full-history pattern fetch (actions/checkout fetch-depth: 0: +refs/heads/* and +refs/tags/*, ~49,600 branches)
+# still goes to github.com, but first takes every object the mirror holds over file://, so the fetch below
+# advertises those as haves and github.com sends only what the mirror lacks (the other branches' own commits).
+# 2026-11-30: two auto-journey jobs (journey, nightly-journal-recovery) on one mini each pulled the whole
+# repository from an empty workspace, about 100 Mbit/s of the site's shared uplink for 17+ min, 23 GB together,
+# with the same 2.9 GiB of history on the mini's disk. The seed writes only refs/glaeda-mirror/*, removed after the fetch.
+if [ "$kind" = cmux ] && [ "$sub" = fetch ] && [ -z "$ids_only" ] && [ -n "$plain" ] && [ -z "$shallow" ] &&
+   [ "${GLAEDA_GIT_SHIM_SEED:-1}" != 0 ] && [ -z "$("$real" "${globals[@]}" rev-parse --is-shallow-repository 2>/dev/null | grep -x true)" ] &&
+   printf '%s\n' "${refspecs[@]}" | grep -q '^+\{0,1\}refs/heads/\*:' && mirror_ok; then
+  if "$real" "${globals[@]}" -c protocol.file.allow=always fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head \
+      "file://$mirror" "+refs/heads/*:refs/glaeda-mirror/*" 2>/dev/null; then
+    note seed
+    say "seeded this full-history fetch from the mirror ($mirror); github.com sends only what it lacks"
+    trap '"$real" "${globals[@]}" for-each-ref --format="delete %(refname)" refs/glaeda-mirror/ 2>/dev/null | "$real" "${globals[@]}" update-ref --stdin 2>/dev/null' EXIT
+  else
+    say "the mirror seed failed; the full fetch asks github.com for everything"
+  fi
 fi
 tries=${GLAEDA_GIT_SHIM_TRIES:-$tries}
 budget=${GLAEDA_GIT_SHIM_BUDGET_S:-$budget_s}
@@ -11610,11 +11673,8 @@ def starved_confirm(job_id: Any, now: float | None = None) -> tuple[bool | None,
     if not isinstance(job_id, int) or isinstance(job_id, bool) or job_id <= 0:
         return None, None
     url = STARVED_CONFIRM_URL.format(repo=HOST_LOAD_CAP_REPO, id=job_id)
-    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
-                                                   "User-Agent": "glaeda-runner-gate"})
     try:
-        with urllib.request.urlopen(request, timeout=STARVED_CONFIRM_TIMEOUT_S) as response:
-            doc = json.loads(response.read(1 << 20))
+        doc = github_read_json(url, STARVED_CONFIRM_TIMEOUT_S)
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return False, None
@@ -14420,6 +14480,18 @@ class Gate:
                 short = (f"disk: {crowded[0]} (RUNNER_JOBS_DISK)", max(floor, crowded[1]))
         else:
             self.runner_jobs_hold_edge(path, False, None)
+            # GATEWAY_OWN_NEED_HOLD: JOB_DISK_OWN_NEED refuses a gateway runner's home job too (its learned peak is its
+            # own, the cmux-ci client's checkout and results), so a gateway listener that kept listening took the same
+            # job again and refused it again: cmux21-glaeda-15, 2026-11-30 17:58-18:25Z, three `cmux ios verify`
+            # (mac-gateway) refused at 16.6 GiB free under a 20.5 GiB need, each a false red its rerun turned green
+            # elsewhere. A refusal here holds this gateway listener like a pool one: reclaim, no job until it fits, at
+            # most OWN_NEED_HOLD_S. The nightly's own listeners and a dedicated builder still never hold.
+            if scope.gateway and not scope.dedicated and not nightly_own \
+                    and (held := self.own_need_hold(path, scope)) is not None:
+                self.disk_short = None
+                self.evict_in_background(path, max(floor, held, aim))
+                return (f"disk: a job refused here (JOB_DISK_OWN_NEED) needs {held:g} GiB free; reclaiming, taking no "
+                        f"job until it fits, at most {OWN_NEED_HOLD_S / 60:g} min from the refusal ({OWN_NEED})")
             self.own_need_edge(path, None)
         self.disk_short = short
         if short:
@@ -19384,4 +19456,16 @@ def install_staged_hook(hook_dir: Path) -> str | None:
 
 
 if __name__ == "__main__":
+    try:  # the rename to cmux-runner-hook (cmuxterm-hq docs/design/glaeda-into-cmux.md): an old-name use is counted, silently
+        import importlib.util as _cmux_names_util
+        import os.path as _cmux_names_path
+        _cmux_names_spec = _cmux_names_util.spec_from_file_location(
+            "cmux_names", _cmux_names_path.join(_cmux_names_path.dirname(_cmux_names_path.abspath(__file__)), "cmux_names.py"))
+        _cmux_names = _cmux_names_util.module_from_spec(_cmux_names_spec)
+        import sys
+        sys.modules["cmux_names"] = _cmux_names
+        _cmux_names_spec.loader.exec_module(_cmux_names)
+        _cmux_names.count_old_name("glaeda-cmux-runner-hook", "cmux-runner-hook")
+    except Exception:  # noqa: BLE001  a missing or failing counter never costs the call
+        pass
     raise SystemExit(main())

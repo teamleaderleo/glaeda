@@ -7,6 +7,7 @@
       "config/runner-gate.json",
       "scripts/cmux_fleet.py",
       "scripts/cmux_fleet_bootstrap.py",
+      "scripts/cmux_names.py",
       "scripts/glaeda-cmux-runner",
       "scripts/glaeda-cmux-runner-fleet",
       "scripts/glaeda-cmux-runner-hook",
@@ -29,6 +30,7 @@
     "inputs": [
       "config/gh-daemon.json",
       "scripts/benchmark-land-forward.py",
+      "scripts/cmux_names.py",
       "scripts/glaeda-cmux-runner-hook",
       "scripts/glaeda-disk",
       "scripts/glaeda-gh",

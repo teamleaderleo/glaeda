@@ -15,3 +15,7 @@ Environment=GLAEDA_ROLE=@GLAEDA_ROLE@
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=15min
+
+[Install]
+# no WantedBy: the timer starts it. Enabling it only links its old name (glaeda-mini-setup enables it).
+Alias=glaeda-idle-repair.service

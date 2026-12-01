@@ -95,6 +95,12 @@ os.environ["GLAEDA_RUNNER_GATE_TAILNET"] = "off"
 # turns it on with the load and the feed patched.
 os.environ["CMUX_CI_HOST_LOAD_CAP"] = "off"
 hook = load("glaeda_cmux_runner_hook", HOOK)
+# The controller's authenticated GitHub read (controller_github_read) is tried before every public GitHub read. Tests
+# never reach a real controller: by default it cannot answer, so each read falls back as before; the tests of that
+# route put the real function back (REAL_CONTROLLER_READ).
+REAL_CONTROLLER_READ = (cr.controller_github_read, hook.controller_github_read)
+cr.controller_github_read = lambda *a, **k: None
+hook.controller_github_read = lambda *a, **k: None
 REAL_FIND_DISK = hook.find_disk
 REAL_LEAVE_JOB_WORKSPACE = hook.leave_job_workspace
 
@@ -751,7 +757,7 @@ class HookTest(unittest.TestCase):
                      "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml", "freestyle-loop.yml",
                      "freestyle-pool.yml", "freestyle-template-store.yml", "cloud-click-canary.yml",
                      "ios-cold-launch-probe.yml", "ios-read-first-probe.yml", "screen-share-viewer-only-probe.yml",
-                     "app-chat-fault-production.yml"):
+                     "app-chat-fault-production.yml", "cloud-last-seen-probe.yml"):
             self.assertIsNone(hook.trusted_refusal(**{**args, "workflow_ref": wf.replace("synthetic-probes.yml", name)}))
         self.assertIsNotNone(hook.trusted_refusal(**{**args, "workflow_ref": wf.replace(
             "synthetic-probes.yml", "app-host-test-rerun.yml")}), "a workflow not on the list stays refused")
@@ -11044,6 +11050,12 @@ class HostLoadCapTest(unittest.TestCase):
                          "poll left a look running: the next call coalesces into it and does nothing")
 
 
+class FakeControllerAnswer(io.BytesIO):
+    """urlopen's answer from the controller's /v1/github/api route: 200, marked."""
+    status = 200
+    headers = {"X-Cmux-GitHub-Read": "cached"}
+
+
 class StarvedReserveTest(unittest.TestCase):
     """cmux#45614 (STARVED_RESERVE): on 2026-11-17 cmux NEXT DEV's DMG build (glaeda-std-xcode-26.6, a compile: 5
     units) queued 23 min with no std runner listening anywhere. Every std mini had 3 or 4 of 14 units free and the side
@@ -11294,9 +11306,37 @@ class StarvedReserveTest(unittest.TestCase):
             gate.starved_step(units)
         self.assertEqual(hook.starved_reserved(capacity), self.need, "the answer came: held")
 
+    def test_starved_confirm_reads_through_the_controller_and_never_github_then(self) -> None:
+        """cmux14, 2026-11-30 (hq#44388): an anonymous read spent the exit address's 60/h. The controller reads it with
+        its installation token; GitHub's status comes back marked, and a 429's reset quiets the gate as before."""
+        now = 1_800_000_000.0
+        seen = []
+
+        def answer(body=None, code=None, headers=None):
+            def opened(request, timeout):
+                seen.append(request.full_url)
+                self.assertNotIn("api.github.com", request.full_url, "GitHub was read directly")
+                self.assertTrue(request.full_url.endswith("/v1/github/api/repos/manaflow-ai/cmux/actions/jobs/5"))
+                if code is not None:
+                    raise urllib.error.HTTPError(request.full_url, code, "x",
+                                                 {"X-Cmux-GitHub-Read": "fetched", **(headers or {})}, io.BytesIO(b"{}"))
+                return FakeControllerAnswer(json.dumps(body).encode())
+            return mock.patch("urllib.request.urlopen", side_effect=opened)
+        with mock.patch.dict(os.environ, {"CMUX_CI_CONTROLLER": "http://controller.test:18765"}), \
+                mock.patch.object(hook, "controller_github_read", REAL_CONTROLLER_READ[1]):
+            with answer({"status": "queued"}):
+                self.assertEqual(self.REAL_CONFIRM(5, now), (True, None))
+            with answer(code=404):
+                self.assertEqual(self.REAL_CONFIRM(5, now), (False, None))
+            with answer(code=429, headers={"X-RateLimit-Reset": str(int(now + 120))}):
+                self.assertEqual(self.REAL_CONFIRM(5, now), (None, now + 120))
+        self.assertEqual(len(seen), 3)
+
     def test_starved_confirm_reads_the_public_job(self) -> None:
         def answer(body: dict | None = None, code: int | None = None, headers: dict | None = None):
             def opened(request, timeout):
+                if "/v1/github/api/" in request.full_url:  # a controller without the route: read GitHub as before
+                    raise urllib.error.HTTPError(request.full_url, 404, "no route", {}, None)
                 self.assertEqual(request.full_url, "https://api.github.com/repos/manaflow-ai/cmux/actions/jobs/5")
                 if code is not None:
                     raise urllib.error.HTTPError(request.full_url, code, "x", headers or {}, None)
@@ -14170,6 +14210,44 @@ class GateTest(unittest.TestCase):
             (self.state / hook.OWN_NEED_FILE).write_text("{not json")
             self.assertIsNone(gate.low_disk(), "an unreadable record holds nothing")
             self.assertFalse((self.state / hook.OWN_NEED_FILE).exists())
+
+    def test_a_disk_refusal_holds_a_gateway_listener_too(self) -> None:
+        """GATEWAY_OWN_NEED_HOLD (cmux21-glaeda-15, 2026-11-30 17:58-18:25Z: three `cmux ios verify` jobs refused at
+        16.6 GiB free under a 20.5 GiB own need, each taken by the same mac-gateway listener): JOB_DISK_OWN_NEED refuses
+        a gateway job too, so its listener holds on the refusal's record like a pool one; room or the bound ends it."""
+        write_hook(self.runner, "exec python3 /hook job-started --min-free-gib 30 --capacity-units 14 --gateway-runner\n")
+        self.assertTrue(hook.runner_scope(self.runner).gateway)
+        gate = hook.Gate(self.runner, os.fspath(self.lock), os.fspath(self.tmp / "none.json"), self.state,
+                         capacity_dir=self.tmp / "capacity")
+        free = {"gib": 16.6}
+        usage = lambda _path: mock.Mock(free=int(free["gib"] * 1024**3))  # noqa: E731
+        notes: list[str] = []
+        with mock.patch.object(hook.shutil, "disk_usage", side_effect=usage), \
+                mock.patch.object(hook, "processes", return_value={}), \
+                mock.patch.object(hook, "gate_log", side_effect=notes.append), \
+                mock.patch.object(gate, "evict_in_background") as cleanup:
+            self.assertIsNone(gate.low_disk(), "no refusal here: a gateway listener listens")
+            hook.own_need_record(self.state, 20.5, "manaflow-ai/cmux/cmux-ios.yml/verify")
+            why = gate.low_disk() or ""
+            self.assertIn("needs 20.5 GiB free", why)
+            self.assertIn("(OWN_NEED_HOLD)", why)
+            self.assertEqual(cleanup.call_args.args[1], 30.0, "reclaim aims at the larger of the floor and the need")
+            self.assertEqual(len([n for n in notes if n.startswith("OWN_NEED_HOLD start")]), 1, notes)
+            free["gib"] = 21.0
+            self.assertIsNone(gate.low_disk(), "room for the refused job: listening, the record gone")
+            self.assertEqual(len([n for n in notes if n.startswith("OWN_NEED_HOLD end")]), 1, notes)
+            free["gib"] = 16.6
+            hook.own_need_record(self.state, 20.5, "k", now=time.time() - hook.OWN_NEED_HOLD_S - 1)
+            self.assertIsNone(gate.low_disk(), "past the bound: listening")
+        write_hook(self.runner, "exec python3 /hook job-started --min-free-gib 30 --capacity-units 14 --gateway-runner "
+                                "--nightly-runner\n")
+        gate = hook.Gate(self.runner, os.fspath(self.lock), os.fspath(self.tmp / "none.json"), self.state,
+                         capacity_dir=self.tmp / "capacity")
+        with mock.patch.object(hook.shutil, "disk_usage", side_effect=usage), \
+                mock.patch.object(hook, "processes", return_value={}), \
+                mock.patch.object(gate, "evict_in_background"):
+            hook.own_need_record(self.state, 20.5, "k")
+            self.assertNotIn("OWN_NEED_HOLD", gate.low_disk() or "", "the nightly's own listener never holds")
 
     def test_the_runner_jobs_hold_logs_its_start_and_end_and_has_an_off_switch(self) -> None:
         """RUNNER_JOBS_HOLD: one countable line when a hold starts (free, need, reserve, jobs in flight) and one when it
@@ -18198,8 +18276,10 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual([r["state"] for r in done["runners"]], ["updated"])
         self.assertEqual(done["hookSha256"], cr.sha256_bytes(HOOK.read_bytes()))
         # the hook and module are this copy's again; wrappers, plist, receipt are as --apply left them
-        self.assertEqual({k: v for k, v in self.tree().items() if not k.endswith("runner.lock")},
-                         {k: v for k, v in as_applied.items() if not k.endswith("runner.lock")})
+        # the old-name use counter (scripts/cmux_names.py) is the one other write: each call counts itself
+        def kept(tree: dict) -> dict:
+            return {k: v for k, v in tree.items() if not k.endswith("runner.lock") and "cmux-names" not in k}
+        self.assertEqual(kept(self.tree()), kept(as_applied))
         self.assertEqual(os.stat(hooks / cr.HOOK_NAME).st_mode & 0o777, 0o755)
         self.assertEqual(os.stat(hooks / cr.RESERVATION_NAME).st_mode & 0o777, 0o644)
         self.assertEqual(len(self.log()), calls, "no gh, launchctl or config.sh")
@@ -18574,6 +18654,36 @@ class RunnerTest(unittest.TestCase):
                 with mock.patch.object(cr, "sign_hold_fetch", fetch):
                     self.assertFalse(cr.sign_hold_absent(self.OLD_SHA))
                 self.assertEqual(asked, [list_url], "nothing else is read once the list did not answer 404")
+
+    def test_sign_hold_and_runner_release_read_through_the_controller_first(self) -> None:
+        """The signing hold's runs list and the actions/runner release read through the controller's authenticated
+        route (cmuxterm-hq github_api_read.go); the anonymous read runs only when the controller cannot answer."""
+        urls = []
+
+        def opened(request, timeout):
+            urls.append(request.full_url)
+            return FakeControllerAnswer(b'{"workflow_runs": []}')
+        runs = cr.SIGN_HOLD_RUNS_URL.format(repo=cr.SIGN_HOLD_REPO, workflow="nightly.yml") + "&status=queued&page=1"
+        with mock.patch.dict(os.environ, {"CMUX_CI_CONTROLLER": "http://controller.test:18765"}), \
+                mock.patch.object(cr, "controller_github_read", REAL_CONTROLLER_READ[0]), \
+                mock.patch("urllib.request.urlopen", side_effect=opened), \
+                mock.patch.object(cr, "sign_hold_fetch", side_effect=AssertionError("read GitHub anonymously")):
+            self.assertEqual(cr.sign_hold_read(runs), '{"workflow_runs": []}')
+            ctx = mock.Mock(gh=None)
+            self.assertEqual(cr.gh_json(ctx, "repos/actions/runner/releases/latest", public=True), {"workflow_runs": []})
+        self.assertEqual(urls, [
+            "http://controller.test:18765/v1/github/api/repos/manaflow-ai/cmux/actions/workflows/nightly.yml/runs"
+            "?per_page=100&status=queued&page=1",
+            "http://controller.test:18765/v1/github/api/repos/actions/runner/releases/latest"])
+
+        def no_route(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 404, "no route", {}, None)
+        with mock.patch.dict(os.environ, {"CMUX_CI_CONTROLLER": "http://controller.test:18765"}), \
+                mock.patch.object(cr, "controller_github_read", REAL_CONTROLLER_READ[0]), \
+                mock.patch("urllib.request.urlopen", side_effect=no_route), \
+                mock.patch.object(cr, "sign_hold_fetch", return_value="anon") as anon:
+            self.assertEqual(cr.sign_hold_read(runs), "anon")
+            anon.assert_called_once_with(runs)
 
     def test_sign_hold_fetch_reads_a_status_without_failing_on_it(self) -> None:
         # curl -f turns every status from 400 up into one exit code, so the status read asks curl for the code itself
@@ -26230,11 +26340,37 @@ class GitShimTest(unittest.TestCase):
         result = self.shim("fetch", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.git(self.ws, "rev-parse", "refs/remotes/origin/main"), self.pr_sha)  # github's tip
-        self.assertEqual(self.log(), ["github"])
+        self.assertEqual(self.log(), ["seed", "github"])  # still github's answer, seeded from the mirror first
         self.git(self.ws, "remote", "add", "other", "https://github.com/manaflow-ai/cmux-platform")
         self.shim("fetch", "other", self.main_sha)
-        self.assertEqual(self.log(), ["github"])  # not cmux: passed through, not counted
+        self.assertEqual(self.log(), ["seed", "github"])  # not cmux: passed through, not counted
         self.assertEqual(self.shim("--version").returncode, 0)
+
+    def test_a_full_history_fetch_takes_the_mirrors_objects_first_and_github_only_the_rest(self) -> None:
+        """2026-11-30: two fetch-depth: 0 checkouts pulled the whole repository over the shared uplink while the
+        mini's mirror held the same history. github.com still answers the pattern, told the mirror's commits are here."""
+        self.install()
+        trace = self.dir / "packet-trace"
+        result = self.shim("-c", "protocol.version=2", "fetch", "--no-tags", "--prune", "--no-recurse-submodules",
+                           "origin", "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*",
+                           env={"GIT_TRACE_PACKET": os.fspath(trace)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("seeded this full-history fetch from the mirror", result.stderr)
+        self.assertEqual(self.git(self.ws, "rev-parse", "refs/remotes/origin/main"), self.pr_sha)  # github's tip
+        self.assertEqual(self.log(), ["seed", "github"])
+        self.assertIn(f"have {self.main_sha}", trace.read_text())  # github.com sends only the commit after it
+        self.assertEqual(self.git(self.ws, "for-each-ref", "refs/glaeda-mirror/"), "")  # the seed's refs are gone
+        self.assertEqual(hook.git_fetch_summary(self.job_env), "github.com git fetches: 1 (the mirror served 0)")
+
+    def test_no_seed_for_a_shallow_fetch_an_unverified_mirror_or_the_switch(self) -> None:
+        self.install()
+        pattern = ("fetch", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        self.assertEqual(self.shim(*pattern, env={"GLAEDA_GIT_SHIM_SEED": "0"}).returncode, 0)
+        self.assertEqual(self.shim("fetch", "--no-tags", "--depth=1", "origin",
+                                   "+refs/heads/*:refs/remotes/origin/*").returncode, 0)
+        (self.mirror / "glaeda-verified").unlink()
+        self.assertEqual(self.shim(*pattern).returncode, 0)
+        self.assertEqual(self.log(), ["github", "github", "github"])
 
     def test_a_refusal_backs_off_and_the_mirror_serves_once_it_has_the_commit(self) -> None:
         self.install()
