@@ -35683,6 +35683,21 @@ class LandTest(Base):
         self.assertEqual((counts.get("update_sent"), counts.get("update_again"), counts.get("update_again_green")),
                          (1, 1, 1))
 
+    def test_an_unnamed_update_at_a_merge_head_for_a_code_a_merge_can_change_is_still_sent(self):
+        # LAND_MERGE_HEAD_REPEATS: cmux#51503, #53885, #54387 and #53921 merged on the head such an update made
+        for code in ("cancelled", "base_update", "checks_running"):
+            with self.subTest(code=code):
+                self.setUp()
+                self.w.set_pr(self.KEY, {**land_pr(LA), "headParents": self.MERGE_PARENTS}, self.t)
+                self.land()
+                self.w.answers.append(refusal(code, LA, {"kind": "update_branch", "expected_head_sha": LA}))
+                e = self.tick()
+                updates = [c[-1] for c in self.w.gh_calls("api") if "update-branch" in " ".join(c)]
+                self.assertEqual(updates, [f"expected_head_sha={LA}"])
+                self.assertEqual((e["state"], e["ownUpdates"][-1]["again"], e["ownUpdates"][-1]["code"]),
+                                 ("waiting", "merge", code))
+                self.assertIn("update_again", [h["event"] for h in e["history"]])
+
     @mock.patch.dict(os.environ, {"GLAEDA_LAND_MERGE_HEAD_ONCE": "0"})  # the undo: only the row's own head counts
     def test_the_merge_head_switch_restores_the_row_only_rule(self):
         e = self.merge_head_update([])

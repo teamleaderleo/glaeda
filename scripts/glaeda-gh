@@ -17926,10 +17926,17 @@ def land_base_update_unnamed(code: str, reason: str) -> bool:
 # check cancelled, no check named as needing a newer base) and merged the base a third time (f9e9d5f6): each merge a
 # new head whose whole CI ran again. The row had been handed off again at 2b721c08, so its updatedHead never named
 # that chain and LAND_UPDATE_ONCE never read it. A head whose read shows two parents is a base merge already, whoever
-# made it: an unnamed update there stops update_again_unnamed as at the row's own head. A named need, a non-stock
-# force, a refusal that named the step and a base_update whose reason names the PR's own files go on as before.
-# GLAEDA_LAND_MERGE_HEAD_ONCE=0 restores the row-only rule. Detector: test-glaeda-gh.py
+# made it: an unnamed update there stops update_again_unnamed as at the row's own head, but only for a refusal code
+# another base merge cannot change (LAND_MERGE_HEAD_REPEATS): not_run is a check the route skipped on a base-merge
+# head, and the next base-merge head skips it again (#70128 at f9e9d5f6 judged not_run once more). Any other code at
+# a merge head goes on: a replay of 15 such updates, 11-24..11-27, found 4 that merged on the head they made (cancelled,
+# checks_running, base_update), so stopping those turns a working land into a hand-run one. A named need, a
+# non-stock force, a refusal that named the step and a base_update whose reason names the PR's own files go on as
+# before. GLAEDA_LAND_MERGE_HEAD_ONCE=0 restores the row-only rule. Detector: test-glaeda-gh.py
 # LandTest.test_an_unnamed_update_at_a_base_merge_another_writer_made_stops_by_name
+LAND_MERGE_HEAD_REPEATS = frozenset({"not_run"})
+
+
 def land_merge_head_once() -> bool:
     return os.environ.get("GLAEDA_LAND_MERGE_HEAD_ONCE", "1").strip() != "0"
 
@@ -29798,7 +29805,8 @@ class LandQueue:
                              why=f"checks still running {LAND_WAIT_DEFAULT:.0f} s after the update was deferred")
         e.pop("updateDeferred", None)
         again = land_update_again_kind(e, head, data)
-        if again:
+        # LAND_MERGE_HEAD_REPEATS: at a merge another writer made, only a code a base merge cannot change is spent
+        if again == "own" or (again == "merge" and code in LAND_MERGE_HEAD_REPEATS):
             # STOCK: a base_update whose force and stock need name no check (land_base_update_unnamed)
             checked = [n for n in needs or [] if not str(n).startswith(LAND_BASE_UPDATE_STOCK_NEED)] if stock else needs
             if land_update_once() and not checked and not (force and not stock) and not named:
