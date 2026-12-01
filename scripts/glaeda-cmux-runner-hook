@@ -4475,12 +4475,30 @@ APPLY_DRAIN_IDLE_MAX_S = float(os.environ.get("GLAEDA_APPLY_DRAIN_IDLE_MAX_S") o
 APPLY_DRAIN_STALE = "APPLY_DRAIN_STALE"
 
 
+# HIDDEN_ACCOUNT_NO_MEASURE_DRAIN (2026-12-01, Leo: "i thought every mac was able to run gui tests they all should";
+# cmuxterm-hq RFD 0106, no CI job holds a whole Mac): a runner under a hidden GUI account's home (HIDDEN_ACCOUNT_HOME,
+# `fleet gui-ci-users`: hq-app-probe, hq-two-mac-a and -b, the per-Mac GUI runners) runs as that macOS user in its own
+# GUI session, so cmux-ci's drain of the build user's runners for a measurement, a simulator step or a GUI grant
+# holds it off for nothing. On 2026-12-01 cmux12s's hq-app-probe, app_gui's lead, stopped listening at 03:38Z and
+# 03:57Z for "cmux-ci lend drain: a measurement waits for this mini" and, the marker re-armed each time its bound
+# lifted it, read offline on GitHub from then on while one cmux24 runner carried every GUI probe. cmux-ci's worker no
+# longer writes that marker there (cmuxterm-hq worker runner_pause.go hiddenAccountsOutsideDrain); this gate ignores
+# one an older worker writes, and the host-level pause, the same way. A hand or apply drain still holds it.
+HIDDEN_ACCOUNT_HOME = re.compile(r"/Users/cmuxci-gui-[0-9]+")
+
+
+def hidden_account_runner_dir(runner_dir: Path) -> bool:
+    """Whether runner_dir sits directly under a hidden GUI account's home (HIDDEN_ACCOUNT_NO_MEASURE_DRAIN)."""
+    return HIDDEN_ACCOUNT_HOME.fullmatch(os.path.normpath(os.fspath(runner_dir.parent))) is not None
+
+
 def runner_drain(runner_dir: Path, now: float, fleet_dir: str | None = None) -> str | None:
     """Why this runner is draining (RUNNER_DRAIN, or HOST_RUNNER_PAUSE on any runner but the nightly slot), or None:
-    no marker, an expired one, or one that cannot be read. A gateway runner never drains for cmux-ci's measurement
-    pause (GATEWAY_NO_MEASURE_DRAIN)."""
+    no marker, an expired one, or one that cannot be read. A gateway runner (GATEWAY_NO_MEASURE_DRAIN) and a hidden
+    GUI account's runner (HIDDEN_ACCOUNT_NO_MEASURE_DRAIN) never drain for cmux-ci's measurement pause."""
     doc = runner_drain_doc(runner_dir, now) or host_runner_pause_for(runner_dir, now, fleet_dir)
-    if doc is not None and doc.get("by") == CMUX_CI_DRAIN_BY and gateway_runner_dir(os.fspath(runner_dir)):
+    if doc is not None and doc.get("by") == CMUX_CI_DRAIN_BY and (
+            gateway_runner_dir(os.fspath(runner_dir)) or hidden_account_runner_dir(runner_dir)):
         doc = None
     return None if doc is None else f"draining for {str(doc.get('reason') or 'glaeda-cmux-runner --apply')[:200]}"
 
@@ -7018,6 +7036,24 @@ GIT_SHIM_STALL_S = 60
 GIT_SHIM_ATTEMPT_S = 180  # one github.com attempt, stopped by the shim's watchdog past this
 GIT_SHIM_BUDGET_S = 240  # seconds into the shim (mirror wait included) past which no retry starts or capped fetch runs
 GIT_SHIM_PROXY_PROBE_S = 10  # one CONNECT to github.com through the configured proxy; no answer in this long: go direct
+# The mirror holds only BRANCHES (glaeda-git-mirror), so a pull_request job's checkout, a shallow fetch of GitHub's
+# refs/pull/N/merge commit, is never in it: the shim's mirror check can only miss and every byte comes from
+# github.com. 2026-12-01 04:20Z, cmux#69596 run 46566484552 on cmux10s-mac-mini-glaeda-20: six direct fetches of
+# 0bbe761e (depth 1) each stalled to the watchdog (180 s, then 45 s; three actions/checkout tries) while the mirror
+# served 0 of them, and the job died 12.5 min in, before any test ran. The build controller's git proxy
+# (cmuxterm-hq build-fleet/cmd/controller/git_proxy.go) fetches any commit GitHub serves with its own App token and
+# caches the pack by want and depth, so it is the second route for such a fetch: the first direct attempt is capped
+# at GIT_SHIM_FIRST_S when the proxy is set, a direct failure or stall then asks the proxy within the rest of the
+# budget, and once direct failed in a job (a mark beside GIT_SHIM_LOG) that job's later fetches ask the proxy first.
+# A depth-1 cmux fetch takes 1.4-1.6 s direct when github.com answers (measured 2026-11-26, above), so 60 s is ~40x.
+GIT_SHIM_FIRST_S = 60
+GIT_SHIM_CTL_REPO = "manaflow-ai/cmux"
+
+
+def git_shim_controller() -> str:
+    """The controller git proxy's URL for cmux (no .git: the proxy takes either), or "" when none is usable."""
+    base = load_cap_controller()
+    return f"{base}/v1/git/{GIT_SHIM_CTL_REPO}" if base else ""
 GIT_SHIM_COMMAND = r'''
 orig=("$@")
 globals=()
@@ -7276,6 +7312,50 @@ bounded_git() {  # $1: seconds. The real git with the low-speed limit, stopped p
   wait "$gp" 2>/dev/null
   rc=$?
 }
+# The build controller's git proxy: the second route for a shallow fetch of ids the mirror lacks (GIT_SHIM_FIRST_S)
+ctl=${GLAEDA_GIT_SHIM_CTL:-$ctl}
+[ "$ctl" = off ] && ctl=
+ctl_ok=
+[ "$kind" = cmux ] && [ -n "$ids_only" ] && [ -n "$shallow" ] && [ -n "$ctl" ] && [ -n "$url" ] && ctl_ok=1
+# a proxy that failed once this job (2026-12-01 06:30Z: one stall of 95 s, one 503 in 13 s) is not asked again: with
+# six fetches a job, asking a broken proxy first would cost each of them its stall
+if [ -n "$ctl_ok" ] && [ -s "$log.ctlbad" ]; then
+  say "the build controller's git proxy failed earlier in this job ($(tail -1 "$log.ctlbad")); not asking it"
+  ctl_ok=
+fi
+from_ctl() {  # one bounded fetch through the controller's git proxy; exits 0 when it serves the fetch
+  ctl_ok=
+  left=$((budget - SECONDS))
+  [ "$left" -gt "${GLAEDA_GIT_SHIM_ATTEMPT_S:-$attempt_s}" ] && left=${GLAEDA_GIT_SHIM_ATTEMPT_S:-$attempt_s}
+  if [ "$left" -lt 2 ]; then say "no time left in the $budget s budget for the build controller's git proxy"; return 0; fi
+  case $ctl in http://*|https://*)  # a controller that is down (its host offline) costs a 3 s connect, not the budget
+    if command -v curl >/dev/null 2>&1; then
+      curl -s -o /dev/null --connect-timeout 3 -m 5 "${ctl%%/v1/*}/" 2>/dev/null
+      case $? in 6|7|28) say "the build controller's git proxy ${ctl%%/v1/*} did not answer a connect in 3 s; not asking it"; return 0 ;; esac
+    fi ;;
+  esac
+  saved=(${route[@]+"${route[@]}"})
+  # the job's token header is set for https://github.com/ only, so it never reaches the proxy
+  route=(-c "http.proxy=" -c "url.$ctl.insteadOf=$url")
+  note ctl
+  errf=$(mktemp "${TMPDIR:-/tmp}/glaeda-git-shim.XXXXXX") || return 0
+  say "asking the build controller's git proxy $ctl (at most $left s; no bytes for $stall s ends it)"
+  bounded_git "$left"
+  cat "$errf" >&2
+  rm -f "$errf"
+  if [ $rc -eq 0 ]; then
+    say "served by the build controller's git proxy; github.com git fetches this job: $(count)"
+    exit 0
+  fi
+  if [ -n "$stopped" ]; then say "the build controller's git proxy did not finish within $left s; stopped it (exit $rc)"
+  else say "the build controller's git proxy failed too (exit $rc)"; fi
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) proxy exit $rc${stopped:+, stopped at $left s}" >> "$log.ctlbad" 2>/dev/null
+  route=(${saved[@]+"${saved[@]}"})
+}
+if [ -n "$ctl_ok" ] && [ -s "$log.ctl" ]; then
+  say "github.com failed a fetch earlier in this job ($(tail -1 "$log.ctl")); asking the build controller's git proxy first"
+  from_ctl
+fi
 try=1
 while :; do
   # A shallow fetch of commit ids (actions/checkout's) is small, so a slow one is a stuck one: the watchdog
@@ -7284,6 +7364,8 @@ while :; do
   if [ -n "$ids_only" ] && [ -n "$shallow" ]; then
     bound=$((budget - SECONDS))
     [ "$bound" -gt "${GLAEDA_GIT_SHIM_ATTEMPT_S:-$attempt_s}" ] && bound=${GLAEDA_GIT_SHIM_ATTEMPT_S:-$attempt_s}
+    # the proxy waits: the first direct try leaves it the rest of the budget
+    [ -n "$ctl_ok" ] && [ "$bound" -gt "${GLAEDA_GIT_SHIM_FIRST_S:-$first_s}" ] && bound=${GLAEDA_GIT_SHIM_FIRST_S:-$first_s}
     [ "$bound" -ge 1 ] || bound=1
     limit="at most $bound s; "
   else
@@ -7313,6 +7395,11 @@ while :; do
     say "github.com did not finish within $bound s; stopped it (exit $rc)"
     refused=1
   fi
+  if [ -n "$ctl_ok" ] && [ -n "$refused" ]; then
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) direct exit $rc${stopped:+, stopped at $bound s}" >> "$log.ctl" 2>/dev/null
+    from_ctl
+  fi
+  # if the controller's proxy did not serve it either:
   # cmux checks-mac, 2026-12-01 04:01-05:22Z (runs 46572748545, 46574703378, 46582166625 on glaeda-10, -1, -13):
   # github.com direct disconnected or went silent while it built the pack of a pull request's head, every try, and
   # nothing tried another path until actions/checkout's 10 min step timeout. A token's fetch is allowed on the tunnel.
@@ -7346,7 +7433,8 @@ def git_shim_script(real_git: str, mirror: Path, log: Path) -> str:
             f"submodules={shlex.quote(os.fspath(mirror.parent / 'submodules'))}\n"
             f"wait_s={GIT_SHIM_WAIT_S}\ntries={GIT_SHIM_TRIES}\nstall_s={GIT_SHIM_STALL_S}\n"
             f"attempt_s={GIT_SHIM_ATTEMPT_S}\nbudget_s={GIT_SHIM_BUDGET_S}\nproxy_probe_s={GIT_SHIM_PROXY_PROBE_S}\n"
-            f"tunnel={shlex.quote(GIT_SHIM_TUNNEL)}\n")
+            f"tunnel={shlex.quote(GIT_SHIM_TUNNEL)}\nfirst_s={GIT_SHIM_FIRST_S}\n"
+            f"ctl={shlex.quote(git_shim_controller())}\n")
     return head + GIT_SHIM_BODY
 
 
