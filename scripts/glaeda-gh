@@ -32050,6 +32050,23 @@ def land_status_doc(target: str | None) -> dict:
             "greenWait": land_green_waits(entries, read_cache, time.time())}
 
 
+# A forwarding host's whole-queue `land status` asks the executor only for its open rows and the rows that ended
+# within LAND_STATUS_DONE_WITHIN. cmux-cp-1, 2026-12-01: 18,495 rows (15,167 ended over a day before, kept LAND_KEEP)
+# made the answer 129 MB, 80 s over the wire to cosmic-gray against LAND_FORWARD_DEADLINE, so every `land status`
+# there said "the executor did not answer" and printed that host's own rows and step counts ("steps taken today:
+# none") for a queue that had merged 1,311 PRs that day. Open rows and six hours of ended ones were 16 MB. A status of
+# one PR (a target) is never trimmed, and an executor that predates the key answers in full.
+LAND_STATUS_DONE_WITHIN_KEY = "doneWithin"
+LAND_STATUS_DONE_WITHIN = 6 * 3600.0
+
+
+def land_status_recent(doc: dict, within: float, now: float) -> dict:
+    """DOC (land_status_doc) without the rows that ended more than WITHIN before NOW; "trimmed" says how many."""
+    keep = [e for e in doc.get("entries") or []
+            if e.get("state") not in LAND_DONE or now - float(e.get("updated") or 0) <= within]
+    return {**doc, "entries": keep, "trimmed": {"rows": len(doc.get("entries") or []) - len(keep), "within": within}}
+
+
 def land_forward_unjudged(entries: list[dict], now: float) -> list[dict]:
     """Forwarded rows whose far queue's last answer says it has not judged them, LAND_FORWARD_UNJUDGED or more after
     their hand-off at that head (LAND_FORWARD_UNJUDGED's comment): {key, to, state, waited}, oldest first."""
@@ -32276,7 +32293,8 @@ def cmd_land_status(target: str | None, as_json: bool) -> int:
         name = land_forward_name(executor)
         mine = [e for e in doc["entries"] if e.get("state") != LAND_FORWARDED]
         try:
-            remote = land_forward(executor, {"op": "status", "target": target})
+            remote = land_forward(executor, {"op": "status", "target": target,
+                                             LAND_STATUS_DONE_WITHIN_KEY: LAND_STATUS_DONE_WITHIN})
             remote_entries = [e for e in remote.get("entries") or [] if isinstance(e, dict)]
             remote_pending = [r for r in remote.get("pending") or [] if isinstance(r, dict) and r.get("key")]
             doc = {**remote, "entries": mine + remote_entries, "executor": name,
@@ -32298,6 +32316,16 @@ def cmd_land_status(target: str | None, as_json: bool) -> int:
         print(f"glaeda land: this host forwards its lands to {doc['executor']}"
               + (f"; {doc['pendingForward']} request(s) wait here to be sent" if doc["pendingForward"] else "")
               + (f"; the executor did not answer: {doc['executorError']}" if doc.get("executorError") else ""))
+        if doc.get("executorError"):
+            # the rows and step counts below are this host's own, and a host that forwards takes no step: read as
+            # the queue's they said "steps taken today: none" of an executor that was merging (cosmic-gray, 12-01)
+            print(f"glaeda land: what follows is only what {policy_host()} holds, not {doc['executor']}'s queue, "
+                  f"which takes the steps: no step counted here says nothing about it. One PR's row there: "
+                  f"glaeda-gh land status OWNER/REPO#N")
+        trimmed = doc.get("trimmed") if isinstance(doc.get("trimmed"), dict) else {}
+        if trimmed.get("rows"):
+            print(f"glaeda land: {trimmed['rows']} rows that ended over {float(trimmed.get('within') or 0) / 3600:g} h "
+                  f"ago are not listed (a PR's own row: glaeda-gh land status OWNER/REPO#N)")
     stale = doc.get("stale")
     if isinstance(stale, dict) and stale.get("reason") and stale.get("fallback"):
         print(f"glaeda land: land-judge runs from the ws-sync release {stale['fallback']}, not "
@@ -33507,8 +33535,12 @@ def cmd_land_serve(text: str) -> int:
     if op == "status":
         target = req.get("target")
         try:
-            print(json.dumps({**land_status_doc(target if isinstance(target, str) and target else None),
-                              "host": policy_host()}, sort_keys=True))
+            status = land_status_doc(target if isinstance(target, str) and target else None)
+            within = req.get(LAND_STATUS_DONE_WITHIN_KEY)
+            if not (isinstance(target, str) and target) and isinstance(within, (int, float)) \
+                    and not isinstance(within, bool) and within > 0:
+                status = land_status_recent(status, float(within), time.time())
+            print(json.dumps({**status, "host": policy_host()}, sort_keys=True))
         except WatchError as error:
             print(json.dumps({"ok": False, "code": "bad_request", "reason": str(error)}))
             return EXIT_FAIL
