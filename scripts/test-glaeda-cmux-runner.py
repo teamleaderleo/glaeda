@@ -9658,7 +9658,9 @@ class XcodeToolchainTest(unittest.TestCase):
                    "DEVELOPER_DIR": "/Library/Developer/CommandLineTools", "HOME": "/Users/cmux"}
         self.assertEqual(hook.listener_env(environ, self.XCODE),
                          {"PATH": "/opt/homebrew/bin:/usr/bin", "HOME": "/Users/cmux",
-                          "DEVELOPER_DIR": "/Applications/Xcode_26.6.app/Contents/Developer"})
+                          "DEVELOPER_DIR": "/Applications/Xcode_26.6.app/Contents/Developer", "SDKROOT": "macosx"})
+        self.assertIsNone(hook.leaked_toolchain_env(hook.listener_env(environ, self.XCODE), self.XCODE),
+                          "the name the listener gets is the pool Xcode's SDK, never a leak")
         self.assertEqual(hook.listener_env(environ, None),
                          {"PATH": "/opt/homebrew/bin:/usr/bin", "HOME": "/Users/cmux",
                           "DEVELOPER_DIR": "/Library/Developer/CommandLineTools"},
@@ -17972,11 +17974,14 @@ class GateTest(unittest.TestCase):
         text = self.listen_sh(sys.executable).read_text()
         self.assertIn("unset SDKROOT TOOLCHAINS\n", text)
         self.assertNotIn("DEVELOPER_DIR", text, "a runner with no pool Xcode keeps the host's")
+        self.assertNotIn("export SDKROOT", text)
         ctx = mock.Mock(python=sys.executable, hook_dir=HOOK.parent, runner_dir=self.runner, org="manaflow-ai",
                         repo=None, min_free_gib=0, capacity_units=4, labels=["glaeda-mini"], session_runner=False,
                         member={"hardware": "m6-16", "xcodeApps": ["/Applications/Xcode_26.6.app"]})
         text = cr.hook_wrappers(ctx)["listen.sh"].decode()
         self.assertIn("export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer\n", text)
+        self.assertIn("export SDKROOT=macosx\n", text, "the Command Line Tools' default SDK never wins")
+        self.assertLess(text.index("unset SDKROOT"), text.index("export SDKROOT=macosx"))
         self.assertLess(text.index("unset SDKROOT"), text.index("listen --runner-dir"))
         self.assertLess(text.index("unset SDKROOT"), text.index("./run.sh &\n"), "the fallback run.sh is clean too")
 

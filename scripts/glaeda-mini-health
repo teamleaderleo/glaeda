@@ -142,7 +142,7 @@ Each run checks, as the runner user and without sudo:
                                      but off the job PATH (2026-10-26: rustup deleted fleet-wide). job-started
                                      refuses every job, the gate holds the listeners off at once and ci-step fits
                                      advertises nothing. Names each missing path. Reported only.
-  toolchain_mismatch                 xcrun, in the env the runner gives its jobs (no SDKROOT or TOOLCHAINS,
+  toolchain_mismatch                 xcrun, in the env the runner gives its jobs (SDKROOT=macosx, no TOOLCHAINS,
                                      DEVELOPER_DIR on the job-started hook's --toolchain-xcode), resolves an SDK
                                      outside that Xcode, a swiftc of another Swift version than its toolchain's, an
                                      SDK of a newer major than its own, a cmux tool `xcrun --find` cannot find, or a
