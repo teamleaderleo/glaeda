@@ -13375,6 +13375,33 @@ class HeadChecksTest(Base):
                     self.controller_rollup(SHA_A, runs=[], statuses=[]), None):
             self.assertIsNone(gg.controller_green_checks(bad, SHA_A), bad)
 
+    def test_controller_settled_leaves_out_only_what_land_judge_never_waits_for(self) -> None:
+        """LAND_ROLLUP_SETTLED, a trigger only: cmux#70755 at d07eb842 (2026-12-01) carried `next-autoland / verdict`
+        pending and `warn`, `risk evidence` cancelled after its last check, so it was never green. Settled is every
+        run finished, red or not, and no status pending but an HQ advisory one or land_judge's own."""
+        def run(rid: int, name: str, status: str = "completed", conclusion: str | None = "success") -> dict:
+            return {"id": rid, "name": name, "status": status, "conclusion": conclusion,
+                    "app": {"slug": "github-actions"}, "check_suite": {"id": 90}}
+        cmux_70755 = self.controller_rollup(SHA_A, runs=[
+            run(1, "pr pipeline / linux", conclusion="failure"), run(2, "risk evidence", conclusion="cancelled"),
+            run(3, "warn", conclusion="cancelled"), run(4, "risk evidence", "queued", None)], statuses=[
+            {"context": "compile (changed Swift and Rust)", "state": "success"},
+            {"context": "next-autoland / verdict", "state": "pending"}, {"context": "land-judge", "state": "pending"}])
+        self.assertIsNone(gg.controller_green_checks(cmux_70755, SHA_A))
+        self.assertIs(gg.controller_settled(cmux_70755, SHA_A), True)
+        self.assertIs(gg.controller_settled(self.controller_rollup(SHA_A), SHA_A), True)
+        for unsettled in (self.controller_rollup(SHA_A, runs=[run(1, "build", "in_progress", None)]),
+                          self.controller_rollup(SHA_A, runs=[run(1, "warn", "queued", None)]),  # no workflow: kept
+                          self.controller_rollup(SHA_A, statuses=[{"context": "cmux-next/compile", "state": "pending"}]),
+                          self.controller_rollup(SHA_A, statuses=[{"context": "cmux/ui-proof", "state": "pending"}])):
+            self.assertIs(gg.controller_settled(unsettled, SHA_A), False, unsettled)
+        newer = self.controller_rollup(SHA_A, runs=[run(1, "build", "in_progress", None), run(2, "build")])
+        self.assertIs(gg.controller_settled(newer, SHA_A), True, "the newest attempt rules")
+        for unread in (self.controller_rollup(SHA_A, complete=False), self.controller_rollup(SHA_B),
+                       self.controller_rollup(SHA_A, runs=[], statuses=[]), None,
+                       self.controller_rollup(SHA_A, runs=[{"name": "x"}])):
+            self.assertIsNone(gg.controller_settled(unread, SHA_A), unread)
+
     def test_cmux_61962_a_draft_suite_cancelled_by_the_ready_run_at_the_same_head_is_not_a_red(self) -> None:
         """cmux#61962 at 47b31bb6: the draft's suite (90), cancelled when the ready_for_review run took its concurrency
         group, beside that run's suite (91) reporting every one of those checks again: the head is green."""
@@ -43645,6 +43672,70 @@ class LandTest(Base):
             if len(self.w.judgments()) < 3:
                 e = self.tick(1)
         self.assertEqual(len(self.w.judgments()), 3, [h.get("event") for h in e["history"]])
+
+    def test_a_settled_rollup_judges_a_checks_wait_live_though_an_advisory_status_stays_pending(self):
+        """LAND_ROLLUP_SETTLED. cmux#70755 at d07eb842, 2026-12-01: last check 04:34Z, judged on its wait's timer 20 min
+        later (checks_woke): the controller's rollup was never green (`next-autoland / verdict` pending, `warn` and
+        `risk evidence` cancelled), so neither fast path fired. A settled rollup now judges at once, on land_judge's
+        own live read with no snapshot wait; a quiet feed or an unsettled rollup asks nothing."""
+        events = self.feed()
+        settled: list = [False]
+        self.q.rollup_nodes = lambda key, sha: None  # never green
+        self.q.rollup_settled = lambda key, sha: settled[0]
+        wait = {"kind": "wait_pr", "sha": LA, "until": "done", "timeout_s": 1800}
+        self.pr(LA)
+        self.land()
+        self.w.answers.append(refusal("checks_running", LA, wait))
+        self.tick()
+        self.assertEqual(len(self.w.judgments()), 1)
+        self.pr(LA, checks=[("ci", "COMPLETED", "SUCCESS"), ("compile", "IN_PROGRESS", None)])
+        # the daemon's snapshot is of an older head: a timer or copy judgment would wait for its next read
+        self.snaps[self.KEY] = {"schema": gg.ROLLUP_SCHEMA, "key": self.KEY, "head": LB,
+                                "fp": self.w.cache[self.KEY].get("fp"), "complete": True, "readAt": self.t,
+                                "rollup": {"nodes": self.NODES}}
+        for _ in range(3):
+            self.tick(60)
+        self.assertEqual(len(self.w.judgments()), 1)  # a quiet feed: nothing asked
+        events.append(self.t)
+        for _ in range(3):
+            self.tick(1)
+        self.assertEqual(len(self.w.judgments()), 1)  # not settled: the wait stands
+        settled[0] = True
+        self.w.answers.append(ok_answer(LA))
+        e = self.tick(gg.LAND_ROLLUP_SEEN_TTL)
+        for _ in range(2):
+            if len(self.w.judgments()) < 2:
+                e = self.tick(1)
+        events_seen = [h.get("event") for h in e["history"]]
+        self.assertEqual(len(self.w.judgments()), 2, events_seen)
+        self.assertEqual([h for h in e["history"] if h.get("event") == "judged"][-1].get("why"), "rollup_settled")
+        self.assertIn("rollup_settled", events_seen)
+        self.assertNotIn("snapshot_wait", events_seen)
+        self.assertNotIn(gg.LAND_SNAPSHOT_ENV, self.explain_env())
+        self.assert_merged_at(LA)
+
+    def test_a_check_completed_event_judges_live_with_no_snapshot_wait(self):
+        """LAND_EVENT_LIVE. The land host, 2026-11-22..30: 74 of 769 event judgments sat in a snapshot wait first (p50
+        192 s); cmux#69854's checks_done_event at 04:02Z was judged at 04:26Z. The event's judgment reads live now."""
+        self.feed()
+        done, _, _ = self.event_feed()
+        wait = {"kind": "wait_pr", "sha": LA, "until": "done", "timeout_s": 1800}
+        self.pr(LA)
+        self.land()
+        self.w.answers.append(refusal("checks_running", LA, wait))
+        self.tick()
+        self.pr(LA, checks=[("ci", "COMPLETED", "SUCCESS"), ("build", "IN_PROGRESS", None)])
+        self.snaps[self.KEY] = {"schema": gg.ROLLUP_SCHEMA, "key": self.KEY, "head": LB,
+                                "fp": self.w.cache[self.KEY].get("fp"), "complete": True, "readAt": self.t,
+                                "rollup": {"nodes": self.NODES}}
+        self.tick(60)
+        done.append(self.t)
+        self.w.answers.append(ok_answer(LA))
+        e = self.tick(1)
+        self.assertEqual(len(self.w.judgments()), 2, [h.get("event") for h in e["history"]])
+        self.assertEqual([h for h in e["history"] if h.get("event") == "judged"][-1].get("why"), "checks_done")
+        self.assertNotIn("snapshot_wait", [h.get("event") for h in e["history"]])
+        self.assert_merged_at(LA)
 
     def test_a_re_request_of_a_waiting_checks_row_judges_it_again(self):
         """glaeda#2744: two same-pin re-requests left the waiting row on its hour wake."""

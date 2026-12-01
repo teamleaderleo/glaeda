@@ -21,7 +21,7 @@ jobs:
       matrix:
         include:
           - runner: macos-15
-            private: mac-light
+            private: mac-std
             target: aarch64-apple-darwin
           - runner: ubuntu-24.04
             private: cmux-fleet-linux-x64
