@@ -2867,9 +2867,17 @@ class HookTest(unittest.TestCase):
         self.assertEqual(hook.learned_job_peaks(records)[self.PEAK_KEY], (60.0, "p90 of 3 runs here"),
                          "the warning's peak is unchanged")
         self.assertNotIn(self.PEAK_KEY, hook.learned_job_peaks(records, alone_only=True),
-                         "JOB_DISK_OWN_NEED's refusal reads no own-writes peak")
+                         "alone_only reads no own-writes peak")
         self.assertEqual(hook.learned_job_peaks(records, own_writes=True)[self.PEAK_KEY],
                          (30.0, "p90 of 3 runs here, its own writes"))
+        # OWN_NEED_OWN_WRITES: JOB_DISK_OWN_NEED refuses on the own-writes peak (10 margin + 30 = 40 GiB need)
+        state = self.dir / "own-need-state"
+        with mock.patch.object(hook, "free_gib", return_value=30.5):
+            why = hook.job_disk_own_refusal(os.fspath(self.dir), self.PEAK_KEY, log, state) or ""
+        self.assertIn("30.5 GiB free after the reclaim pass, under this job's own need of 40 GiB", why)
+        self.assertIn("p90 of 3 runs here, its own writes", why)
+        with mock.patch.object(hook, "free_gib", return_value=41.0):
+            self.assertIsNone(hook.job_disk_own_refusal(os.fspath(self.dir), self.PEAK_KEY, log, state))
         table = {**self.peak_runner("actions-runner-a", "mini-a", 4001),
                  **self.peak_runner("actions-runner-b", "mini-b", 4002)}
         running = [("actions-runner-a", 4001), ("actions-runner-b", 4002)]
