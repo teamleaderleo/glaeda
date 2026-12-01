@@ -7260,6 +7260,12 @@ ctl=${GLAEDA_GIT_SHIM_CTL:-$ctl}
 [ "$ctl" = off ] && ctl=
 ctl_ok=
 [ "$kind" = cmux ] && [ -n "$ids_only" ] && [ -n "$shallow" ] && [ -n "$ctl" ] && [ -n "$url" ] && ctl_ok=1
+# a proxy that failed once this job (2026-12-01 06:30Z: one stall of 95 s, one 503 in 13 s) is not asked again: with
+# six fetches a job, asking a broken proxy first would cost each of them its stall
+if [ -n "$ctl_ok" ] && [ -s "$log.ctlbad" ]; then
+  say "the build controller's git proxy failed earlier in this job ($(tail -1 "$log.ctlbad")); not asking it"
+  ctl_ok=
+fi
 from_ctl() {  # one bounded fetch through the controller's git proxy; exits 0 when it serves the fetch
   ctl_ok=
   left=$((budget - SECONDS))
@@ -7286,6 +7292,7 @@ from_ctl() {  # one bounded fetch through the controller's git proxy; exits 0 wh
   fi
   if [ -n "$stopped" ]; then say "the build controller's git proxy did not finish within $left s; stopped it (exit $rc)"
   else say "the build controller's git proxy failed too (exit $rc)"; fi
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) proxy exit $rc${stopped:+, stopped at $left s}" >> "$log.ctlbad" 2>/dev/null
   route=(${saved[@]+"${saved[@]}"})
 }
 if [ -n "$ctl_ok" ] && [ -s "$log.ctl" ]; then

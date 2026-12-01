@@ -26441,6 +26441,17 @@ class GitShimTest(unittest.TestCase):
         self.assertIn("asking github.com (try 2 of 3; at most 2 s;", result.stderr)
         self.assertEqual(self.log()[:3], ["github", "ctl", "github"])
 
+    def test_a_proxy_that_failed_once_is_not_asked_again_this_job(self) -> None:
+        _, env = self.stalled_direct_with_controller()
+        env = {**env, "GLAEDA_GIT_SHIM_CTL": f"file://{self.dir}/no-such-proxy", "GLAEDA_GIT_SHIM_ATTEMPT_S": "2",
+               "GLAEDA_GIT_SHIM_BUDGET_S": "40"}
+        self.checkout_fetch(self.pr_sha, env=env)
+        first = self.log()
+        self.assertIn("ctl", first)
+        result = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertIn("the build controller's git proxy failed earlier in this job", result.stderr)
+        self.assertNotIn("ctl", self.log()[len(first):])
+
     def test_a_controller_that_is_down_costs_a_connect_not_the_budget(self) -> None:
         _, env = self.stalled_direct_with_controller()
         port = socket.socket()
