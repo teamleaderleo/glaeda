@@ -25910,6 +25910,41 @@ class StepBackfillTest(unittest.TestCase):
         self.assertIn("light", self.fits())
         self.assertEqual(self.admit()[0], 0)
 
+    def test_fits_why_names_the_term_per_class_left_out(self) -> None:
+        """FITS_WHY: each class left out carries the one term that left it out (2026-12-01 05:0xZ: 10 busy minis read
+        "units beside PR jobs, or no simulator copy" and nothing said which)."""
+        self.hold_units(14 - self.light)  # room for a light step only
+        why: dict[str, str] = {}
+        fits = hook.step_fits(self.capacity, 14, 1, 1, os.fspath(self.dir / "fleet" / "host.lock"),
+                              os.fspath(self.dir / "no-reservation"), self.state, time.time(), why)
+        self.assertIn("light", fits)
+        self.assertNotIn("light", why)
+        self.assertIn(hook.SIMULATOR_STEP_CLASS, why)
+        self.assertEqual(why[hook.SIMULATOR_STEP_CLASS], "not a simulator host")
+        self.assertRegex(why["isolated"], rf"^units: {self.light} of 14 free < \d+ needed \+ \d+ reserved$")
+        self.waiter(8, hook.STEP_BACKFILL_S + 60)
+        why.clear()
+        self.assertEqual(hook.step_fits(self.capacity, 14, 1, 1, os.fspath(self.dir / "fleet" / "host.lock"),
+                                        os.fspath(self.dir / "no-reservation"), self.state, time.time(), why), [])
+        self.assertIn("no step takes a unit until it is admitted", why["light"])
+        self.assertTrue(why["light"].startswith("backfill: "))
+
+    def test_fits_why_names_a_simulator_copy_refusal(self) -> None:
+        with mock.patch.object(hook, "simulator_host", return_value=True), \
+                mock.patch.object(hook, "sim_copies", return_value=2), \
+                mock.patch.object(hook, "sim_copy_room", side_effect=lambda c, *a: "load1 12.0 >= 0.8 x 14 cores"
+                                  if c else None):
+            (self.capacity / f"{hook.SIM_TOKEN}.token").touch()
+            fd = hook.lock_file(self.capacity / f"{hook.SIM_TOKEN}.token", fcntl.LOCK_EX)
+            self.assertIsNotNone(fd)
+            self.held.append(fd)
+            why: dict[str, str] = {}
+            fits = hook.step_fits(self.capacity, 14, 1, 1, os.fspath(self.dir / "fleet" / "host.lock"),
+                                  os.fspath(self.dir / "no-reservation"), self.state, time.time(), why)
+        self.assertNotIn(hook.SIMULATOR_STEP_CLASS, fits)
+        self.assertEqual(why[hook.SIMULATOR_STEP_CLASS],
+                         f"token: {hook.SIM_TOKEN} ({hook.SIM_TOKEN} taken; {hook.SIM_TOKEN}-1: load1 12.0 >= 0.8 x 14 cores)")
+
     def test_old_markers_and_nightly_jobs_keep_the_old_turn(self) -> None:
         self.hold_units(14 - self.light)
         self.waiter(None, 60)  # a hook before STEP_BACKFILL names no need
@@ -26669,6 +26704,37 @@ class GitShimTest(unittest.TestCase):
         # a lazy blob fetch from any other command in the same repository skips it too
         other = self.shim("config", "--get-urlmatch", "http.proxy", "https://github.com/", env=env)
         self.assertEqual(other.stdout.strip(), "", other.stderr)
+
+    def test_a_token_fetch_that_fails_direct_tries_the_tunnel_next(self) -> None:
+        # cmux checks-mac, 2026-12-01 04:01-05:22Z (runs 46572748545, 46574703378, 46582166625): github.com direct
+        # disconnected while it built a pull request head's pack on every try, the tunnel was never tried, and
+        # actions/checkout timed out at 10 min on three minis
+        argv, curl_argv, env = self.proxied(curl_exit=0, first_fetch_error="fatal: early EOF")
+        self.git(self.ws, "config", "http.https://github.com/.extraheader", "AUTHORIZATION: basic dG9rZW4=")
+        result = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("this fetch carries the job's token, so it goes direct to github.com", result.stderr)
+        self.assertIn("the next try goes through the tunnel http://127.0.0.1:18434", result.stderr)
+        tries = argv.read_text().splitlines()
+        self.assertEqual(len(tries), 2, tries)
+        self.assertIn("-c http.proxy= -c http.https://github.com/.proxy=", tries[0])
+        self.assertNotIn(".proxy=", tries[1])
+        self.assertTrue(curl_argv.exists())  # the tunnel is probed before its try
+        self.assertTrue((self.temp / f"{hook.GIT_SHIM_LOG}.tunnel").exists())
+        self.assertEqual(self.git(self.ws, "rev-parse", "refs/remotes/origin/main"), self.pr_sha)
+        # actions/checkout's own retry in the same job starts on the tunnel
+        again = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("github.com direct failed earlier in this job", again.stderr)
+        self.assertNotIn(".proxy=", argv.read_text().splitlines()[-1])
+
+    def test_a_token_fetch_that_fails_for_good_is_not_retried_on_the_tunnel(self) -> None:
+        argv, curl_argv, env = self.proxied(curl_exit=0, first_fetch_error="fatal: couldn't find remote ref nope")
+        self.git(self.ws, "config", "http.https://github.com/.extraheader", "AUTHORIZATION: basic dG9rZW4=")
+        result = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("through the tunnel", result.stderr)
+        self.assertEqual(len(argv.read_text().splitlines()), 1)
 
     def test_a_token_fetch_skips_any_loopback_tunnel_not_only_18434(self) -> None:
         # mini-rollout.sh writes 18435 or 18436 when the cp forward is down; the shim matched 18434 alone, so a token
