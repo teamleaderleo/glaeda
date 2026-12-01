@@ -973,6 +973,9 @@ def gui_refusal(hook: Any, capacity: Path, ours: str = "") -> str:
     """A GUI job on this mini (the gui token held, an Xcode test, a take-gui) or another cmux DEV app."""
     if not hook.probe(capacity / "gui.token"):
         return "a job holds the gui token"
+    signer = getattr(hook, "SIGNER_TOKEN", None)  # SIGNING_PACK: packed signing jobs run beside nothing
+    if signer and (capacity / f"{signer}.token").exists() and not hook.probe(capacity / f"{signer}.token"):
+        return "packed signing jobs hold this mini"
     return gui_process(ours)
 
 
