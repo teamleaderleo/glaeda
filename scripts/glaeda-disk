@@ -17021,14 +17021,56 @@ def remove(path: Path, after_rename=None, *, boundary_root: Path | None = None) 
     shutil.rmtree(doomed, ignore_errors=False, onerror=_chmod_retry)
 
 
+# ITEM_DEADLINE_S bounds one item's delete in apply: past it the item is recorded incomplete:ItemDeadlineExceeded and
+# the pass goes on. The pass holds evict.lock throughout, so one item whose syscall never returns stopped every
+# eviction on the host: 2026-11-29 07:49Z cmux8s sat 38 min in chmod() on an app-bundle copy at 10 GiB free with
+# 76 GiB reclaimable, and the fleet's [cmux ram48] builds waited on it. A whole tree deletes in well under this.
+ITEM_DEADLINE_S = 300.0
+
+
+class ItemDeadlineExceeded(OSError):
+    """One item's delete ran past ITEM_DEADLINE_S (arm_item_deadline)."""
+
+
+def _item_deadline_alarm(_signum, _frame):
+    raise ItemDeadlineExceeded(f"its delete ran past {ITEM_DEADLINE_S:g} s; left for a later pass")
+
+
+def arm_item_deadline(seconds: float):
+    """Arm a SIGALRM that raises ItemDeadlineExceeded after seconds, and return its disarm. Nothing is armed off the
+    main thread or while another timer runs (the --refresh budget's): that timer keeps its own bound."""
+    import threading
+    if seconds <= 0 or threading.current_thread() is not threading.main_thread() or \
+            signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
+        return lambda: None
+    previous = signal.signal(signal.SIGALRM, _item_deadline_alarm)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+
+    def disarm() -> None:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    return disarm
+
+
 def _chmod_retry(func, p, _exc):  # read-only files in SwiftPM/Xcode checkouts
     rwx = stat.S_IWUSR | stat.S_IRUSR | stat.S_IXUSR
     parent = os.path.dirname(p)
+    if in_app_bundle(p):
+        # macOS App Management holds a chmod inside an app bundle (a cp -R copy of a vendor-signed app) until someone
+        # consents, which no one does on a headless mini: 2026-11-29 cmux8s sat 24 min in chmod() on a Claude.app copy's
+        # read-only Contents, holding evict.lock, so no eviction ran and the host fell to 10 GiB free. The deletion
+        # fails instead and apply records the item incomplete.
+        raise _exc[1] if isinstance(_exc, tuple) else _exc
     if not os.path.islink(parent):
         os.chmod(parent, rwx)
     if not os.path.islink(p):  # never chmod through a symlink to something outside the tree
         os.chmod(p, rwx)
     func(p)
+
+
+def in_app_bundle(path: str) -> bool:
+    """Whether path is an app bundle (a *.app directory) or lies inside one."""
+    return any(part.endswith(".app") for part in Path(path).parts)
 
 
 def archive_transcript(path: Path) -> Path:
@@ -17353,6 +17395,7 @@ def apply(items: list[Item], families: dict[str, Family], receipt: Path,
             if mirror_due(fam, p, idle_now) and LAST_FETCHED_TRUSTED:
                 i.reasons += sorted(set(LAST_FETCHED_TRUSTED))
             whole_state = fam.id == CMUX_NEXT_CI_FAMILY and p in cmux_next_ci_state_roots(fam.root)
+            disarm = arm_item_deadline(ITEM_DEADLINE_S)
             try:
                 common = git_common_dir(p) if fam.git_disposable else ""
                 if fam.transcripts:
@@ -17429,6 +17472,8 @@ def apply(items: list[Item], families: dict[str, Family], receipt: Path,
                 continue  # as the stop check before the rename
             except (OSError, subprocess.SubprocessError) as e:
                 outcome = f"incomplete:{e.__class__.__name__}"
+            finally:
+                disarm()
         is_sweep = halt is not None if receipt_sweep is None else receipt_sweep
         if outcome != "reclaimed" and outcome.startswith(("changed:", "incomplete:", "blocked:")):
             # Keep the post-apply health/accounting view honest when a candidate became

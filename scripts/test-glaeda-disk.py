@@ -1397,6 +1397,57 @@ class GlaedaDiskTest(unittest.TestCase):
             os.chmod(outside, 0o600)
             outside.unlink()
 
+    def test_remove_never_chmods_inside_an_app_bundle(self) -> None:
+        # 2026-11-29 07:49Z cmux8s: a --pressure --apply pass sat 24 min in chmod() on the read-only Contents of a
+        # cp -R copy of a vendor-signed Claude.app (perf-bench rivals-copies, com.apple.macl set). macOS App
+        # Management holds that chmod for a consent no one can give on a headless mini, so the pass held evict.lock
+        # and no eviction ran: 10 GiB free of 460, builds withheld, the host read "idle" to queued builds.
+        tree = self.root / ".glaeda-disk-deleting-claude-r1-1-2"
+        contents = tree / "Claude.app" / "Contents"
+        (contents / "MacOS").mkdir(parents=True)
+        (contents / "MacOS" / "Claude").write_text("x")
+        os.chmod(contents / "MacOS", 0o500)
+        os.chmod(contents, 0o500)
+        real, inside = os.chmod, []
+
+        def chmod(p, mode, *a, **k):
+            if any(part.endswith(".app") for part in Path(os.fspath(p)).parts):
+                inside.append(os.fspath(p))
+                raise AssertionError(f"chmod inside an app bundle would block on App Management: {p}")
+            return real(p, mode, *a, **k)
+        try:
+            with mock.patch.object(gd.os, "chmod", side_effect=chmod):
+                with self.assertRaises(OSError):
+                    gd.remove(tree)
+            self.assertEqual(inside, [])
+        finally:
+            for d in (contents, contents / "MacOS"):
+                if d.exists():
+                    real(d, 0o700)
+
+    def test_one_stuck_item_never_stops_the_pass(self) -> None:
+        # The class behind cmux8s (2026-11-29): one item whose delete blocks must not hold evict.lock for the whole
+        # pass. Past ITEM_DEADLINE_S the item is recorded incomplete and the pass goes on to the next one.
+        stuck, other = make(self.root / "stuck", mib=1), make(self.root / "other", mib=1)
+        items = {Path(i.path).name: i for i in gd.survey([self.fam], 24, 0)}
+        receipt = self.root.parent / f"{self.root.name}-receipt.jsonl"
+        self.addCleanup(lambda: receipt.unlink(missing_ok=True))
+        real = gd.remove
+
+        def remove(p, *a, **k):
+            if Path(p).name == "stuck":
+                time.sleep(30)  # a syscall that never returns
+            return real(p, *a, **k)
+        started = time.monotonic()
+        with mock.patch.object(gd, "ITEM_DEADLINE_S", 0.3), mock.patch.object(gd, "remove", side_effect=remove):
+            gd.apply([items["stuck"], items["other"]], {self.fam.id: self.fam}, receipt, None, 24)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertTrue(stuck.exists())
+        self.assertFalse(other.exists())
+        outcomes = {Path(json.loads(l)["path"]).name: json.loads(l)["outcome"] for l in receipt.read_text().splitlines()}
+        self.assertEqual(outcomes, {"stuck": "incomplete:ItemDeadlineExceeded", "other": "reclaimed"})
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
     def test_known_sizes_are_reused_and_new_items_measured(self) -> None:
         old, new = make(self.root / "old"), make(self.root / "new")
         known = {str(old): 7 * 1024**3}
