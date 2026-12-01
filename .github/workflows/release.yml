@@ -159,9 +159,9 @@ jobs:
 
   publish:
     needs: build
-    runs-on: ${{ github.repository == 'manaflow-ai/cmux-ci' && 'cmux-fleet-linux-x64' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
-    if: (github.repository == 'teamleaderleo/glaeda' || github.repository == 'manaflow-ai/cmux-ci') && github.ref == 'refs/heads/main'
+    if: github.repository == 'teamleaderleo/glaeda' && github.ref == 'refs/heads/main'
     # One group per commit: every push gets its durable release, and a newer push never replaces an
     # older pending publish (a shared group did). canary.json moves in the canary job below.
     concurrency:
@@ -197,10 +197,57 @@ jobs:
         if: github.repository == 'teamleaderleo/glaeda'
         with:
           subject-path: release-assets/*
+      - name: Publish the release
+        env:
+          TAG: ${{ steps.manifest.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # a re-run of the same commit: same tag, replace the assets
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "$TAG" --notes "glaeda $GITHUB_SHA. Installed by glaeda-update on the canary ring first (docs/GLAEDA_OTA.md)."
+          fi
+
+  # The private home's publish: its job token asks for contents: write only. With id-token and attestations
+  # also requested (the public job's attestation needs them), creating a release in manaflow-ai/cmux-ci
+  # answered 403 "Resource not accessible by integration" (runs 46624283141 and its re-run, 2026-12-01).
+  publish-private:
+    needs: build
+    runs-on: cmux-fleet-linux-x64
+    timeout-minutes: 15
+    if: github.repository == 'manaflow-ai/cmux-ci' && github.ref == 'refs/heads/main'
+    # One group per commit: every push gets its durable release, and a newer push never replaces an
+    # older pending publish (a shared group did). canary.json moves in the canary job below.
+    concurrency:
+      group: ota-release-private-${{ github.sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          show-progress: false
+          fetch-depth: 0  # canary only moves forward: the ancestry check needs history
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+      - name: Release manifest
+        id: manifest
+        run: |
+          tag=$(python3 scripts/glaeda_release.py tag --source "$GITHUB_SHA")
+          python3 scripts/glaeda_release.py manifest --source "$GITHUB_SHA" --tag "$tag" --assets release-assets
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          cat release-assets/release.json >> "$GITHUB_STEP_SUMMARY"
       - name: Sign release.json (private home)
         # glaeda-update checks release.json.sig against the public key it ships (SIGNING_KEY) before installing a
         # release from manaflow-ai/cmux-ci; every asset is pinned by release.json's digests.
-        if: github.repository == 'manaflow-ai/cmux-ci'
         env:
           OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
         run: |
@@ -226,10 +273,11 @@ jobs:
   # canary, read when it starts, and the run that replaced it started after that release existed.
   # scripts/test-delivery-concurrency.py holds the group.
   canary:
-    needs: publish
+    # one of the two publish jobs runs (each repository has its own); the other is skipped
+    needs: [publish, publish-private]
     runs-on: ${{ github.repository == 'manaflow-ai/cmux-ci' && 'cmux-fleet-linux-x64' || 'ubuntu-24.04' }}
     timeout-minutes: 15
-    if: (github.repository == 'teamleaderleo/glaeda' || github.repository == 'manaflow-ai/cmux-ci') && github.ref == 'refs/heads/main'
+    if: always() && contains(needs.*.result, 'success') && !contains(needs.*.result, 'failure') && (github.repository == 'teamleaderleo/glaeda' || github.repository == 'manaflow-ai/cmux-ci') && github.ref == 'refs/heads/main'
     concurrency:
       group: ota-canary
       cancel-in-progress: false
