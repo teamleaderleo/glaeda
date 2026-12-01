@@ -1118,6 +1118,34 @@ class FleetOps(unittest.TestCase):
                                    hold=lambda now: hold, eligible=lambda d: eligible, ec2=lambda: ec2, ctl=self.ctl,
                                    ledger=self.ledger, wait=lambda s: None)
 
+    def test_a_reserved_host_takes_only_the_while_reserved_ops(self) -> None:
+        # A host reserved for good (a nightly's own machine) took no fleet-ops update at all, so the orphan reaper's
+        # revoked-shell pass never reached it and two orphaned login shells spun at 98% CPU each for 14 h and 19 h.
+        flagged = sorted(n for n, op in self.doc["ops"].items() if op.get("while_reserved") is True)
+        self.assertEqual(flagged, ["holder-orphan-reap"], "only the reaper, whose own proof decides what it ends")
+        (self.ops_dir / "holder-orphan-reap").write_bytes(b"#!/bin/bash\n# older\n")
+        (self.ops_dir / "console-unlock-guard").write_bytes(b"#!/bin/bash\n# older\n")
+        self.ledger.write_text(json.dumps({"ops": ["gone-op"]}))
+        (self.ops_dir / "gone-op").write_bytes(b"#!/bin/bash\n")
+        out = self.run_ops(hold="reserved until later")
+        self.assertEqual(out["held"], "reserved until later")
+        self.assertEqual(out["whileReserved"], ["holder-orphan-reap"])
+        self.assertEqual(out["installed"], ["holder-orphan-reap"])
+        self.assertEqual((self.ops_dir / "holder-orphan-reap").read_bytes(),
+                         self.doc["ops"]["holder-orphan-reap"]["body"].encode())
+        self.assertEqual(self.loaded, {"system/ai.manaflow.holder-orphan-reap"})
+        self.assertEqual(out["ops"]["console-unlock-guard"]["state"], "stale")
+        self.assertEqual((self.ops_dir / "console-unlock-guard").read_bytes(), b"#!/bin/bash\n# older\n")
+        self.assertFalse((self.ops_dir / "symbol-cache-cap").exists())
+        self.assertTrue((self.ops_dir / "gone-op").exists(), "nothing is removed while held")
+        self.assertNotIn("removed", out)
+        self.assertEqual(self.run_ops(hold="x", eligible="an EC2 Mac")["installed"], [], "ineligible still gates all")
+
+    def test_while_reserved_must_be_a_boolean(self) -> None:
+        self.doc["ops"]["seed-root"]["while_reserved"] = "yes"
+        with self.assertRaisesRegex(heal.HealError, "while_reserved"):
+            heal.load_fleet_ops(json.dumps(self.doc).encode())
+
     def test_an_ec2_mac_keeps_its_installed_ops_current_and_installs_no_other(self) -> None:
         # aws-m4pro-7, 2026-11-27: the pass held every EC2 Mac, so an op installed there by hand never got a newer
         # body and each change took another hand install.
@@ -1249,7 +1277,13 @@ class FleetOps(unittest.TestCase):
         self.assertEqual([c[0] for c in self.calls], ["print"] * len(self.doc["ops"]),
                          "no bootout, no rewrite: only is it loaded")
 
+    def unflag(self) -> None:
+        for op in self.doc["ops"].values():
+            op.pop("while_reserved", None)
+        self.path.write_text(json.dumps(self.doc))
+
     def test_a_held_or_ineligible_host_installs_nothing_but_reports(self) -> None:
+        self.unflag()
         (self.ops_dir / "console-unlock-guard").write_bytes(b"#!/bin/bash\n# older\n")
         for kw in ({"hold": "reserved until later"}, {"eligible": "an EC2 Mac"}):
             out = self.run_ops(**kw)

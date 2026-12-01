@@ -1218,6 +1218,8 @@ def load_fleet_ops(raw: bytes) -> dict[str, Any]:
             raise HealError(f"{FLEET_OPS_NAME}: {name} body does not hash to its sha256 pin")
         if type(every) is not int or not 60 <= every <= DAY_S:
             raise HealError(f"{FLEET_OPS_NAME}: {name} every_s must be an integer from 60 to {DAY_S}")
+        if type(op.get("while_reserved", False)) is not bool:
+            raise HealError(f"{FLEET_OPS_NAME}: {name} while_reserved must be true or false")
         if not isinstance(src, dict) or not isinstance(src.get("repository"), str) \
                 or not isinstance(src.get("path"), str) or not SHA_RE.fullmatch(str(src.get("commit"))):
             raise HealError(f"{FLEET_OPS_NAME}: {name} source needs repository, path and a full commit")
@@ -1431,10 +1433,19 @@ def fleet_ops_pass(ops_path: Path, now: float, apply: bool, ops_dir: Path = FLEE
         out["ops"][name] = {"want": op["sha256"], "source": op["source"]["commit"],
                             "have": None if have is None else sha256(have),
                             "state": "missing" if have is None else "current" if sha256(have) == op["sha256"] else "stale"}
-    why = eligible(ops_dir) or hold(now)
+    why = eligible(ops_dir)
     if why:
         out["held"] = why
         return out
+    # A reserved host keeps its bytes, except an op marked while_reserved: a reaper whose own proof decides what it
+    # ends (a permanently reserved host otherwise never gets a newer one). Ops it no longer lists stay while held.
+    held = hold(now)
+    keep = {n for n, op in doc["ops"].items() if op.get("while_reserved") is True} if held else set(doc["ops"])
+    if held:
+        out["held"] = held
+        if not keep:
+            return out
+        out["whileReserved"] = sorted(keep)
     only_installed = ec2()
     if only_installed:
         out["scope"] = "an EC2 Mac (ec2-user): the ops installed here are kept current; a missing one is never installed"
@@ -1445,7 +1456,7 @@ def fleet_ops_pass(ops_path: Path, now: float, apply: bool, ops_dir: Path = FLEE
         check_root_dir(plist_dir)
     managed = load_json(ledger).get("ops")
     managed = {n for n in managed if isinstance(n, str) and OP_NAME.fullmatch(n)} if isinstance(managed, list) else set()
-    for name in sorted(managed - set(doc["ops"])):
+    for name in sorted(managed - set(doc["ops"]) if not held else ()):
         if not unload_op(name, ctl, wait):
             out.setdefault("errors", []).append(f"{name}: launchctl bootout did not unload it; kept, tried again next pass")
             continue
@@ -1456,6 +1467,8 @@ def fleet_ops_pass(ops_path: Path, now: float, apply: bool, ops_dir: Path = FLEE
         out.setdefault("removed", []).append(name)
     for name, op in sorted(doc["ops"].items()):
         target = ops_dir / name
+        if name not in keep:
+            continue
         if only_installed and out["ops"][name]["state"] == "missing" and not target.is_symlink():
             continue
         if target.is_symlink() or target.exists() and not target.is_file():
