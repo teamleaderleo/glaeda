@@ -3738,6 +3738,68 @@ class HookTest(unittest.TestCase):
         finally:
             self.finish("s3")
 
+    def test_measured_signing_jobs_pack_on_one_mini(self) -> None:
+        """SIGNING_PACK (Leo, 2026-11-30: stop holding single minis for jobs when they can pack more without affecting
+        others): a signing job with its own measured row takes its measured cores and RAM, not all 14 units. The first
+        one still waits for the mini to drain; then sibling signing jobs join it, and no other job is admitted beside
+        them, so nothing untrusted runs beside the key. GLAEDA_SIGNING_PACK=0 gives the whole mini back."""
+        self.fleet()
+        capacity = self.dir / "capacity"
+        capacity.mkdir(parents=True, exist_ok=True)
+        row = {"n": 90, "cores_p50": 0.3, "cores_p90": 0.57, "mem_peak_mib_p90": 586, "mem_peak_mib_max": 700,
+               "wall_s_p50": 300, "wall_s_p90": 1000}
+        doc = {"schema": hook.JOB_NEEDS_SCHEMA, "generated_at": datetime.datetime.now(datetime.timezone.utc)
+               .strftime("%Y-%m-%dT%H:%M:%SZ"), "window": {"from": "2026-11-08", "to": "2026-11-21"},
+               "min_samples": 20, "jobs": {"nightly.yml/publish-nightly": row,
+                                           "nightly.yml/keep-published-dsyms": row},
+               "classes": {}}
+        needs = self.dir / "needs.json"
+        needs.write_text(json.dumps(doc))
+        base = {hook.HOST_CORES_ENV: "14", hook.HOST_MEM_ENV: str(48 * 1024), hook.JOB_NEEDS_ENV: os.fspath(needs),
+                "GITHUB_WORKFLOW_REF": "manaflow-ai/cmux/.github/workflows/nightly.yml@refs/heads/nightly-next"}
+        with mock.patch.dict(os.environ, base):
+            self.assertEqual(hook.packed_signing_need("publish-nightly", "manaflow-ai/cmux", workflow="nightly.yml"),
+                             hook.Need(1, 586, "job", True))
+            self.assertIsNone(hook.packed_signing_need("sign-nightly-identity-legacy", "manaflow-ai/cmux",
+                                                       workflow="nightly.yml"), "no row of its own: the whole mini")
+            self.assertIsNone(hook.packed_signing_need("swift-package-tests", "manaflow-ai/cmux",
+                                                       workflow="nightly.yml"), "not a signing job")
+        github_env = self.dir / "github-env"
+        first = {**base, "GITHUB_ENV": os.fspath(github_env)}
+        busy = hook.lock_file(capacity / "unit-13", fcntl.LOCK_EX)  # one unit of a PR job still running
+        self.assertIsNotNone(busy)
+        try:
+            refused = self.job("publish-nightly", "s0", 14, None, "--gui-wait", "0", env=first)
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertIn("waits for this mini to drain (SIGNING_PACK)", refused.stdout)
+        finally:
+            os.close(busy)
+        try:
+            admitted = self.job("publish-nightly", "s0", 14, None, "--gui-wait", "0", env=first)
+            self.assertEqual(admitted.returncode, 0, admitted.stdout + admitted.stderr)
+            self.assertIn("holding 1/14 units+1/", admitted.stdout)
+            self.assertIn("+signer for publish-nightly (exclusive", admitted.stdout)
+            self.assertIn("GLAEDA_JOB_CLAIM=exclusive\n", github_env.read_text(), "the key's guard still holds")
+            self.assertEqual(hook.exclusive_claim(capacity), hook.SIGNER_PACK_HOLDS)
+            self.assertIsNone(hook.exclusive_claim(capacity, packable=True), "a signing listener joins it")
+            sibling = self.job("keep-published-dsyms", "s1", 14, None, "--gui-wait", "0", env=base)
+            self.assertEqual(sibling.returncode, 0, sibling.stdout + sibling.stderr)
+            self.assertIn("holding 1/14 units+1/", sibling.stdout)
+            beside = self.job("swift-package-tests", "s2", 14, None, "--gui-wait", "0")
+            self.assertEqual(beside.returncode, 1, beside.stdout + beside.stderr)
+            self.assertIn(hook.SIGNER_PACK_HOLDS, beside.stdout)
+        finally:
+            self.finish("s1")
+            self.finish("s0")
+        self.assertIsNone(hook.exclusive_claim(capacity), "the last signer gone, the mini is free again")
+        whole = self.job("publish-nightly", "s0", 14, None, "--gui-wait", "0",
+                         env={**base, hook.SIGNING_PACK_ENV: "0"})
+        try:
+            self.assertEqual(whole.returncode, 0, whole.stdout + whole.stderr)
+            self.assertIn("holding 14/14 units+", whole.stdout)
+        finally:
+            self.finish("s0")
+
     def test_nightly_promotion_holds_the_whole_mini_before_credentials(self) -> None:
         """The Release App job needs the same exclusive admission as certificate signing."""
         job = "promote-nightly-next"
