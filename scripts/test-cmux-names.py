@@ -84,5 +84,112 @@ class CmuxNamesTest(unittest.TestCase):
         self.assertIn("usage: cmux-disk-registry", b.stderr)
 
 
+def setup_aliases() -> dict[str, str]:
+    """glaeda-mini-setup's TOOL_ALIASES: every glaeda-* tool's cmux-* name (Leo, 2026-11-30: "we can start
+    transitioning to cmux-aliased names and whatnot")."""
+    import ast
+    tree = ast.parse((SCRIPTS / "glaeda-mini-setup").read_text())
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "TOOL_ALIASES":
+            return ast.literal_eval(node.value)
+    raise AssertionError("no TOOL_ALIASES")
+
+
+class EveryRenameTest(unittest.TestCase):
+    """Every row of the rename map (cmuxterm-hq docs/design/glaeda-into-cmux.md) has its shim, the shim runs its own
+    glaeda-* program under the new name, and the old name counts its uses."""
+
+    def setUp(self) -> None:
+        self.aliases = setup_aliases()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.bin = self.home / "bin"
+        self.bin.mkdir()
+        self.env = {"HOME": os.fspath(self.home), "PATH": f"{self.bin}:/usr/bin:/bin"}
+
+    def test_every_alias_has_a_shim_naming_its_program(self) -> None:
+        self.assertGreaterEqual(len(self.aliases), 45)  # every row of the rename map
+        for old, new in self.aliases.items():
+            with self.subTest(old=old):
+                self.assertTrue(new.startswith("cmux-") and "glaeda" not in new and "cmux-cmux" not in new, new)
+                shim = SCRIPTS / new
+                self.assertTrue(shim.is_file() and os.access(shim, os.X_OK), new)
+                text = shim.read_text()
+                self.assertIn(f'"{old}"' if text.startswith("#!/usr/bin/env python3") else f'"$here/{old}"', text)
+                self.assertIn(new, text)
+
+    def test_every_old_program_counts_its_old_name(self) -> None:
+        for old, new in self.aliases.items():
+            if not (SCRIPTS / old).is_file():  # glaeda-worktree-reclaim is the Rust binary: its shim counts nothing
+                continue
+            with self.subTest(old=old):
+                self.assertRegex((SCRIPTS / old).read_text(), rf'"?{old}"?,? "?{new}"?')
+
+    def fake_program(self, old: str, shell: bool) -> None:
+        body = ("#!/bin/sh\necho \"$CMUX_NAME_AS\"\nexit 7\n" if shell else
+                "#!/usr/bin/env python3\nimport os, sys\nprint(os.environ.get('CMUX_NAME_AS', ''), sys.argv[0])\n"
+                "raise SystemExit(7)\n")
+        (self.bin / old).write_text(body)
+        (self.bin / old).chmod(0o755)
+
+    def test_each_shim_runs_its_program_as_the_new_name_and_passes_the_exit_code(self) -> None:
+        for old, new in self.aliases.items():
+            if old == "glaeda-gh":  # cmux-gh names itself through GLAEDA_GH_AS (glaeda#2768), tested in its own suite
+                continue
+            shim = SCRIPTS / new
+            python = shim.read_text().startswith("#!/usr/bin/env python3")
+            with self.subTest(new=new):
+                self.fake_program(old, shell=not python)
+                shutil.copy2(shim, self.bin / new)
+                for argv in ([new], [os.fspath(self.bin / new)]):
+                    r = subprocess.run(argv, capture_output=True, text=True, env=self.env, timeout=60)
+                    self.assertEqual(r.returncode, 7, r.stderr)
+                    self.assertTrue(r.stdout.startswith(new), r.stdout)
+                    if python:
+                        self.assertIn(new, r.stdout.split()[-1])
+
+    def test_sh_shim_installed_under_the_old_name_refuses_instead_of_looping(self) -> None:
+        for old, new in self.aliases.items():
+            shim = SCRIPTS / new
+            if shim.read_text().startswith("#!/usr/bin/env python3") or old == "glaeda-gh":
+                continue
+            with self.subTest(new=new):
+                shutil.copy2(shim, self.bin / old)
+                r = subprocess.run([old], capture_output=True, text=True, env=self.env, timeout=30)
+                self.assertEqual(r.returncode, 127, r.stderr)
+
+    def test_shared_counter_counts_old_and_not_new(self) -> None:
+        sys.path.insert(0, os.fspath(SCRIPTS))
+        try:
+            import cmux_names
+        finally:
+            sys.path.pop(0)
+        state = self.home / "state"
+        env = {**os.environ, "XDG_STATE_HOME": os.fspath(state)}
+        env.pop("CMUX_NAME_AS", None)
+        run = [sys.executable, os.fspath(SCRIPTS / "cmux_names.py"), "count", "glaeda-route", "cmux-route"]
+        subprocess.run(run, env=env, check=True, timeout=30)
+        subprocess.run(run, env=env, check=True, timeout=30)
+        subprocess.run(run, env={**env, "CMUX_NAME_AS": "cmux-route"}, check=True, timeout=30)
+        data = json.loads((state / "cmux-names/glaeda-route.json").read_text())
+        self.assertEqual((data["old"], data["new"], sum(data["days"].values())), ("glaeda-route", "cmux-route", 2))
+        self.assertTrue(callable(cmux_names.count_old_name))
+
+    def test_old_sh_tool_counts_and_its_new_name_does_not(self) -> None:
+        state = self.home / "state"
+        env = {**self.env, "XDG_STATE_HOME": os.fspath(state)}
+        for name in ("glaeda-worktree-reclaim-all", "cmux-worktree-reclaim-all", "cmux_names.py"):
+            shutil.copy2(SCRIPTS / name, self.bin / name)
+        projects = self.home / "Projects"
+        projects.mkdir()
+        env["GLAEDA_PROJECTS_ROOT"] = os.fspath(projects)
+        subprocess.run(["cmux-worktree-reclaim-all", "--help"], env=env, capture_output=True, timeout=60)
+        self.assertFalse((state / "cmux-names/glaeda-worktree-reclaim-all.json").exists())
+        subprocess.run(["glaeda-worktree-reclaim-all", "--help"], env=env, capture_output=True, timeout=60)
+        data = json.loads((state / "cmux-names/glaeda-worktree-reclaim-all.json").read_text())
+        self.assertEqual(sum(data["days"].values()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

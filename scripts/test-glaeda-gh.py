@@ -39144,6 +39144,47 @@ class LandTest(Base):
         self.assertEqual(e["state"], "forwarded")
         self.broker = False
 
+    # cmux#70110 and glaeda#3337, 2026-11-30/12-01: land_judge's label write fell back to plain gh, which the VM's gh
+    # refuses before sending, the same on every call; three judgments stopped each green land "3 identical refusals".
+    TIER_ADD_UNSENT = ("land-judge: refused: cmux/land-tier is pending and the PR needs ready-to-land at " + LA + ". "
+                       "Could not add ready-to-land: gh: not sent: nothing left this VM for this call gh: gh api -X POST: "
+                       "only GET reads go through the broker")
+    TIER_REMOVE_UNSENT = ("land-judge: refused: glaeda/land-tier is pending and the PR needs ready-to-land added again at "
+                          + LA + ": a push after the label ran the cheap tier there, and only a new `labeled` event "
+                          "starts the full tier at the head land lands. Could not remove ready-to-land: gh: not sent: "
+                          "nothing left this VM for this call gh: gh api -X DELETE: onl\u2026")
+
+    def test_a_land_tier_stop_whose_label_write_the_vms_gh_refused_hands_the_land_off(self):
+        self.broker = True
+        self.pr(LA)
+        with mock.patch.object(gg, "policy_host", lambda: "host"):
+            self.land(requester="host/lane")
+            self.w.answers.append(refusal("land_tier_pending", LA, {"kind": "stop"}, reason=self.TIER_ADD_UNSENT))
+            e = self.tick()
+        [call] = self.handoffs()  # the first judgment, at its full head: never the 3-identical-refusals stop
+        self.assertEqual(json.loads(call[4]), {"number": 1, "sha": LA, "requester": "host/lane"})
+        self.assertEqual(e["state"], "forwarded")
+        self.assertFalse(e.get("stop"))
+        self.broker = False
+
+    def test_only_the_vms_gh_refusing_the_label_write_hands_a_land_tier_stop_off(self):
+        self.broker = True
+        e = {"state": "waiting"}
+        with mock.patch.object(gg, "policy_host", lambda: "host"):
+            for why in (self.TIER_ADD_UNSENT, self.TIER_REMOVE_UNSENT,  # the store's text, cut mid-word
+                        "land-judge: refused: x. Could not add ready-to-land: gh: gh api -X POST: only GET reads go "
+                        "through the broker"):
+                self.assertTrue(self.q.unjudgeable_here(e, {"code": "land_tier_pending", "reason": why}, {}, LA), why)
+            for why in ("land-judge: refused: x. Could not add ready-to-land: HTTP 502",
+                        "land-judge: refused: cmux/land-tier is pending on the cheap tier",
+                        "land-judge: refused: x. gh: not sent: nothing left this VM for this call"):
+                self.assertEqual(self.q.unjudgeable_here(e, {"code": "land_tier_pending", "reason": why}, {}, LA), "",
+                                 why)
+            self.assertEqual(self.q.unjudgeable_here(e, {"code": "ci", "reason": self.TIER_ADD_UNSENT}, {}, LA), "")
+        self.broker = False  # a host with its own login cycles the label itself, as before
+        self.assertEqual(self.q.unjudgeable_here(e, {"code": "land_tier_pending", "reason": self.TIER_ADD_UNSENT},
+                                                 {}, LA), "")
+
     def test_a_tool_error_naming_no_broker_refusal_or_off_a_lane_vm_stays_a_stop_here(self):
         self.broker = True
         e = {"state": "waiting"}

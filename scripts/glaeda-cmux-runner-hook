@@ -3808,12 +3808,16 @@ HQ_DISPATCH_REF = "refs/heads/main"
 # 2026-11-29: screen-share-viewer-only-probe.yml's record job (cmuxterm-hq#38965) dispatches the slot again when its
 # measure step found no worker (input `retry`, a count 1-2, never code); left out, that dispatch was refused at setup
 # (hq run 46239993725, 07:5xZ), so the viewer-only latency number waited for the next cron (goal screen-share-fast).
+# 2026-12-01: cloud-last-seen-probe.yml (no inputs; runs-on the app_probe pool) too. Left out, every main dispatch
+# was refused at setup (hq runs 46511765425, 46554852752), each a no_path row on probe cloud-last-seen-cold-start, so a
+# probe fix (cmuxterm-hq#43619) read back only at the next cron (goal cloud-machines-last-seen-cold-start).
 HQ_DISPATCH_WORKFLOWS = ("fleet-reconciler-*", "fleet-selfheal.yml", "freestyle-runners.yml", "next-dogfood.yml",
                          "synthetic-probes.yml", "synthetic-probes-environments-production.yml",
                          "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml",
                          "freestyle-loop.yml", "freestyle-pool.yml", "freestyle-template-store.yml",
                          "cloud-click-canary.yml", "ios-cold-launch-probe.yml", "ios-read-first-probe.yml",
-                         "screen-share-viewer-only-probe.yml", "app-chat-fault-production.yml")
+                         "screen-share-viewer-only-probe.yml", "app-chat-fault-production.yml",
+                         "cloud-last-seen-probe.yml")
 
 
 def hq_dispatch_workflow(workflow_path: str) -> bool:
@@ -19328,4 +19332,16 @@ def install_staged_hook(hook_dir: Path) -> str | None:
 
 
 if __name__ == "__main__":
+    try:  # the rename to cmux-runner-hook (cmuxterm-hq docs/design/glaeda-into-cmux.md): an old-name use is counted, silently
+        import importlib.util as _cmux_names_util
+        import os.path as _cmux_names_path
+        _cmux_names_spec = _cmux_names_util.spec_from_file_location(
+            "cmux_names", _cmux_names_path.join(_cmux_names_path.dirname(_cmux_names_path.abspath(__file__)), "cmux_names.py"))
+        _cmux_names = _cmux_names_util.module_from_spec(_cmux_names_spec)
+        import sys
+        sys.modules["cmux_names"] = _cmux_names
+        _cmux_names_spec.loader.exec_module(_cmux_names)
+        _cmux_names.count_old_name("glaeda-cmux-runner-hook", "cmux-runner-hook")
+    except Exception:  # noqa: BLE001  a missing or failing counter never costs the call
+        pass
     raise SystemExit(main())

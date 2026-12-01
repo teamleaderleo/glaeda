@@ -751,7 +751,7 @@ class HookTest(unittest.TestCase):
                      "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml", "freestyle-loop.yml",
                      "freestyle-pool.yml", "freestyle-template-store.yml", "cloud-click-canary.yml",
                      "ios-cold-launch-probe.yml", "ios-read-first-probe.yml", "screen-share-viewer-only-probe.yml",
-                     "app-chat-fault-production.yml"):
+                     "app-chat-fault-production.yml", "cloud-last-seen-probe.yml"):
             self.assertIsNone(hook.trusted_refusal(**{**args, "workflow_ref": wf.replace("synthetic-probes.yml", name)}))
         self.assertIsNotNone(hook.trusted_refusal(**{**args, "workflow_ref": wf.replace(
             "synthetic-probes.yml", "app-host-test-rerun.yml")}), "a workflow not on the list stays refused")
@@ -18175,8 +18175,10 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual([r["state"] for r in done["runners"]], ["updated"])
         self.assertEqual(done["hookSha256"], cr.sha256_bytes(HOOK.read_bytes()))
         # the hook and module are this copy's again; wrappers, plist, receipt are as --apply left them
-        self.assertEqual({k: v for k, v in self.tree().items() if not k.endswith("runner.lock")},
-                         {k: v for k, v in as_applied.items() if not k.endswith("runner.lock")})
+        # the old-name use counter (scripts/cmux_names.py) is the one other write: each call counts itself
+        def kept(tree: dict) -> dict:
+            return {k: v for k, v in tree.items() if not k.endswith("runner.lock") and "cmux-names" not in k}
+        self.assertEqual(kept(self.tree()), kept(as_applied))
         self.assertEqual(os.stat(hooks / cr.HOOK_NAME).st_mode & 0o777, 0o755)
         self.assertEqual(os.stat(hooks / cr.RESERVATION_NAME).st_mode & 0o777, 0o644)
         self.assertEqual(len(self.log()), calls, "no gh, launchctl or config.sh")
