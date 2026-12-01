@@ -4986,6 +4986,70 @@ def tailnet_look() -> tuple[str | None, str | None]:
     return state, via
 
 
+# CONTROLLER_NO_ROUTE: a mini whose Tailscale reads Running and routes TAILNET_PROBE_IP into its tunnel can still have
+# no path to the build-fleet controller. 2026-12-01 ~03:30Z: cmux21-glaeda-13 took 14 `cmux ios verify` jobs, and each
+# failed in "Run ./.github/actions/fleet-client" with "runner cmux21-glaeda-13 has no route to the controller (3 tries,
+# URLError)" (cmux job 142375836347); cmux21 was on the tailnet and the controller answered other hosts. The two
+# signals above saw nothing wrong, so the gate kept the listener up. When those two are clear, the same look also opens
+# a TCP connection to the controller (load_cap_controller) as this runner's user, the way the job's fleet-client step
+# reaches it. Holding the whole fleet during a controller outage must stay impossible, so a failed connect holds only
+# when it is a no-route failure (a timeout, EHOSTUNREACH, ENETUNREACH; never ECONNREFUSED, which proves a route) and
+# this mini's own Tailscale lists the controller's node Online, so the controller is up and the path from here is
+# what is broken. Any other answer (no CLI, the node offline or not listed, a controller off the tailnet's 100.64/10)
+# never holds. It shares the tailnet look's GATE_TAILNET_CONFIRM count and its GLAEDA_RUNNER_GATE_TAILNET=off switch.
+CONTROLLER_REACH_S = 5.0
+CONTROLLER_NO_ROUTE_ERRNOS = (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT)
+
+
+def controller_refusal(failure: str | None, online: bool | None) -> str | None:
+    """Why this runner has no route to the build-fleet controller: a no-route connect failure while Tailscale lists
+    the controller's node Online; None otherwise (a probe that cannot answer never holds). Pure."""
+    if failure and online is True:
+        return (f"no route to the build-fleet controller ({failure}) though Tailscale lists its node online, so the "
+                f"path from this runner is broken")
+    return None
+
+
+def controller_look() -> tuple[str | None, bool | None]:
+    """(the no-route failure connecting to the controller, None when it connected or failed otherwise; whether this
+    mini's Tailscale lists the controller's node Online, None when unknown or not looked up)."""
+    import ipaddress
+    import socket
+    import urllib.parse
+    base = load_cap_controller()
+    try:
+        url = urllib.parse.urlsplit(base or "")
+        host, port = url.hostname, url.port or (443 if url.scheme == "https" else 80)
+        if not host or ipaddress.ip_address(host) not in ipaddress.ip_network("100.64.0.0/10"):
+            return None, None
+    except ValueError:
+        return None, None
+    try:
+        socket.create_connection((host, port), timeout=CONTROLLER_REACH_S).close()
+        return None, None
+    except socket.timeout:
+        failure = f"connect timed out after {CONTROLLER_REACH_S:g} s"
+    except OSError as error:
+        if error.errno not in CONTROLLER_NO_ROUTE_ERRNOS:
+            return None, None
+        failure = os.strerror(error.errno) if error.errno else type(error).__name__
+    standalone = os.path.exists(TAILSCALE_STANDALONE) and "Tailscale.app" not in os.path.realpath(TAILSCALE_STANDALONE)
+    cli = TAILSCALE_STANDALONE if standalone else TAILSCALE_APP if os.path.exists(TAILSCALE_APP) else None
+    if cli is None:
+        return failure, None
+    try:
+        p = subprocess.run([cli, "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           errors="replace", timeout=15, check=False, env={**os.environ, **TAILSCALE_CLI_ENV})
+        peers = json.loads(p.stdout).get("Peer") or {}
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        return failure, None
+    online = None
+    for peer in peers.values() if isinstance(peers, dict) else ():
+        if isinstance(peer, dict) and host in (peer.get("TailscaleIPs") or []):
+            online = peer.get("Online") is True
+    return failure, online
+
+
 def toolchain_missing(env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
     """Why a job with this env (PATH, CARGO_HOME; default this process's) cannot run rustup, rustc or cargo, naming
     each tool, or None. A tool counts when PATH finds it executable. One that is not found is described by what is
@@ -14859,7 +14923,7 @@ class Gate:
 
             def look() -> None:
                 try:
-                    why = tailnet_refusal(*tailnet_look())
+                    why = tailnet_refusal(*tailnet_look()) or controller_refusal(*controller_look())
                 except Exception as error:  # noqa: BLE001 - a broken look must never stop the gate
                     why = None
                     gate_log(f"the tailnet look failed ({type(error).__name__}); not holding for it")

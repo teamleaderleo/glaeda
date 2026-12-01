@@ -11746,10 +11746,11 @@ class GateOffTheTailnet(unittest.TestCase):
         self.gate = hook.Gate(self.runner, os.fspath(self.tmp / "host.lock"), os.fspath(self.tmp / "none.json"),
                               self.state)
 
-    def look(self, state, via) -> str | None:
-        """One off_tailnet() poll whose look is due and reads (state, via), waited for."""
+    def look(self, state, via, controller=(None, None)) -> str | None:
+        """One off_tailnet() poll whose look is due and reads (state, via) and the controller look, waited for."""
         self.gate.tailnet_at -= hook.GATE_TAILNET_EVERY_S
-        with mock.patch.object(hook, "tailnet_look", return_value=(state, via)):
+        with mock.patch.object(hook, "tailnet_look", return_value=(state, via)), \
+                mock.patch.object(hook, "controller_look", return_value=controller):
             self.gate.off_tailnet()
             self.gate.tailnet_thread.join(120)
         return self.gate.off_tailnet()
@@ -11776,6 +11777,39 @@ class GateOffTheTailnet(unittest.TestCase):
         self.look("Stopped", None)
         self.assertIsNotNone(self.look("Stopped", None))
         self.assertIsNone(self.look(None, None), "no Tailscale CLI, or no answer: never held on a guess")
+
+    def test_no_route_to_the_controller_holds_only_while_its_node_is_online(self) -> None:
+        """2026-12-01 ~03:30Z: cmux21-glaeda-13 was on the tailnet by both signals yet had no route to the controller,
+        and took 14 jobs that each failed in fleet-client. The look's controller connect holds it; a controller that
+        is itself down (its node offline) or a probe that cannot say never holds the fleet."""
+        self.assertIsNone(hook.controller_refusal(None, True))
+        self.assertIsNone(hook.controller_refusal("connect timed out after 5 s", False), "a controller that is down")
+        self.assertIsNone(hook.controller_refusal("connect timed out after 5 s", None), "no CLI or not listed")
+        self.assertIn("no route to the build-fleet controller",
+                      hook.controller_refusal("No route to host", True) or "")
+        no_route = ("No route to host", True)
+        self.assertIsNone(self.look("Running", "utun4", no_route), "one look never holds")
+        self.assertIn("no route to the build-fleet controller", self.look("Running", "utun4", no_route) or "")
+        self.assertIn("no route to the build-fleet controller", self.gate.claimed() or "")
+        self.assertIsNone(self.look("Running", "utun4", ("No route to host", False)), "its node went offline: listen")
+        self.assertIsNone(self.look("Running", "utun4"), "a clear connect listens")
+
+    def test_controller_look_judges_only_no_route_failures(self) -> None:
+        import socket
+        status = mock.Mock(stdout=json.dumps({"Peer": {"k": {"TailscaleIPs": ["100.89.225.106"], "Online": True}}}))
+        cli = mock.patch.object(hook.os.path, "exists", side_effect=lambda p: p == hook.TAILSCALE_APP)
+        with cli, mock.patch.object(hook, "load_cap_controller", return_value="http://100.89.225.106:18765"), \
+                mock.patch.object(hook.subprocess, "run", return_value=status):
+            for error, want in ((socket.timeout(), ("connect timed out after 5 s", True)),
+                                (OSError(errno.EHOSTUNREACH, "x"), (os.strerror(errno.EHOSTUNREACH), True)),
+                                (ConnectionRefusedError(errno.ECONNREFUSED, "x"), (None, None))):
+                with mock.patch.object(socket, "create_connection", side_effect=error):
+                    self.assertEqual(hook.controller_look(), want, error)
+            with mock.patch.object(socket, "create_connection"):
+                self.assertEqual(hook.controller_look(), (None, None), "it connected")
+        with mock.patch.object(hook, "load_cap_controller", return_value="https://ci.example.com"), \
+                mock.patch.object(socket, "create_connection", side_effect=AssertionError("never dialed")):
+            self.assertEqual(hook.controller_look(), (None, None), "a controller off the tailnet is not judged")
 
     def test_a_broken_look_never_holds(self) -> None:
         self.gate.tailnet_at -= hook.GATE_TAILNET_EVERY_S
