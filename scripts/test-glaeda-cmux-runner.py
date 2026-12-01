@@ -751,7 +751,7 @@ class HookTest(unittest.TestCase):
                      "screen-share-zero-touch-probe.yml", "new-tab-startup-probe.yml", "freestyle-loop.yml",
                      "freestyle-pool.yml", "freestyle-template-store.yml", "cloud-click-canary.yml",
                      "ios-cold-launch-probe.yml", "ios-read-first-probe.yml", "screen-share-viewer-only-probe.yml",
-                     "app-chat-fault-production.yml"):
+                     "app-chat-fault-production.yml", "cloud-last-seen-probe.yml"):
             self.assertIsNone(hook.trusted_refusal(**{**args, "workflow_ref": wf.replace("synthetic-probes.yml", name)}))
         self.assertIsNotNone(hook.trusted_refusal(**{**args, "workflow_ref": wf.replace(
             "synthetic-probes.yml", "app-host-test-rerun.yml")}), "a workflow not on the list stays refused")
