@@ -934,4 +934,16 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    try:  # the rename to cmux-seed-lan (cmuxterm-hq docs/design/glaeda-into-cmux.md): an old-name use is counted, silently
+        import importlib.util as _cmux_names_util
+        import os.path as _cmux_names_path
+        _cmux_names_spec = _cmux_names_util.spec_from_file_location(
+            "cmux_names", _cmux_names_path.join(_cmux_names_path.dirname(_cmux_names_path.abspath(__file__)), "cmux_names.py"))
+        _cmux_names = _cmux_names_util.module_from_spec(_cmux_names_spec)
+        import sys
+        sys.modules["cmux_names"] = _cmux_names
+        _cmux_names_spec.loader.exec_module(_cmux_names)
+        _cmux_names.count_old_name("glaeda-seed-lan", "cmux-seed-lan")
+    except Exception:  # noqa: BLE001  a missing or failing counter never costs the call
+        pass
     sys.exit(main(sys.argv[1:]))
