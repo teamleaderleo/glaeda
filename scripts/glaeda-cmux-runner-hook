@@ -5346,12 +5346,22 @@ BATCH_REAP_S = 2.0  # after the deadline's SIGKILL, how long the batch's pipe ma
 MACOS_PLATFORM = "Platforms/MacOSX.platform"
 
 
+# With a pool Xcode, SDKROOT is the name macosx (POOL_SDKROOT), not unset: an unset SDKROOT lets xcrun take the Command
+# Line Tools' default SDK even with DEVELOPER_DIR on the pool Xcode. On 2026-11-30 Command Line Tools 27.2 moved
+# /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk to MacOSX27.2.sdk, every mini's xcrun resolved it, and the gate
+# held their runners off ("SDK 27.2 is newer than Xcode_26.6's SDK 26.5"). The name resolves through DEVELOPER_DIR
+# to the pool Xcode's own SDK (cmux26: MacOSX26.5.sdk), whatever the Command Line Tools ship; xcodebuild iOS
+# Simulator builds and cargo's iOS targets build unchanged under it (cmux26, 2026-12-01).
+POOL_SDKROOT = "macosx"
+
+
 def listener_env(environ: Any, xcode_app: str | None) -> dict[str, str]:
-    """A copy of environ for the runner (and every job it runs): no SDKROOT or TOOLCHAINS, and DEVELOPER_DIR on the
-    pool Xcode when the runner has one."""
+    """A copy of environ for the runner (and every job it runs): no TOOLCHAINS, and with a pool Xcode, DEVELOPER_DIR
+    on it and SDKROOT=macosx (POOL_SDKROOT); without one, no SDKROOT."""
     env = {key: value for key, value in environ.items() if key not in TOOLCHAIN_ENV}
     if xcode_app:
         env["DEVELOPER_DIR"] = os.fspath(Path(xcode_app) / "Contents" / "Developer")
+        env["SDKROOT"] = POOL_SDKROOT
     return env
 
 
