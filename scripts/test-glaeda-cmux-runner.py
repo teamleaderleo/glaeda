@@ -9765,7 +9765,7 @@ class XcodeToolchainTest(unittest.TestCase):
                           "xcodeSdkVersion": "26.5", "broken": []}, "the fake answers every probe: a pass is a real pass")
         self.assertIsNone(hook.xcode_refusal(os.fspath(xcode), env, cache=cache))
         seen = dict(line.split("=", 1) for line in (self.tmp / "xcrun.env").read_text().splitlines() if "=" in line)
-        self.assertNotIn("SDKROOT", seen)
+        self.assertEqual(seen.get("SDKROOT"), "macosx", "the probe sees the jobs' env: the name, never a path")
         self.assertNotIn("TOOLCHAINS", seen)
         self.assertEqual(seen["DEVELOPER_DIR"], os.fspath(xcode / "Contents/Developer"))
         clt = fake_clt(self.tmp)
