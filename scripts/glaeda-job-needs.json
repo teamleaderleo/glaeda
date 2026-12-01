@@ -553,6 +553,26 @@
   }
  },
  "generated_at": "2026-11-30T23:59:45Z",
+ "hosts": [
+  "cmux-austin-mini-0",
+  "cmux-austin-mini-1",
+  "cmux10s-mac-mini",
+  "cmux11s-mac-mini",
+  "cmux12s-mac-mini",
+  "cmux13s-mac-mini",
+  "cmux14",
+  "cmux17",
+  "cmux18",
+  "cmux19",
+  "cmux22",
+  "cmux23",
+  "cmux8s-mac-mini",
+  "cmux9s-mac-mini",
+  "cmuxs-mac-mini",
+  "cmuxs-mac-mini-3",
+  "cmuxs-mac-mini-4",
+  "ultra2"
+ ],
  "jobs": {
   "agent-brands.yml/swift-test": {
    "by_ncpu": {
