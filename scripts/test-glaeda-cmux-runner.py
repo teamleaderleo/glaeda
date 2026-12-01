@@ -3744,6 +3744,67 @@ class HookTest(unittest.TestCase):
         finally:
             self.finish("s3")
 
+    def test_measured_signing_jobs_pack_on_one_mini(self) -> None:
+        """SIGNING_PACK (Leo, 2026-11-30: stop holding single minis for jobs when they can pack more without affecting
+        others): a signing job with its own measured row takes its measured cores and RAM, not all 14 units. The first
+        one still waits for the mini to drain; then sibling signing jobs join it, and no other job is admitted beside
+        them, so nothing untrusted runs beside the key. GLAEDA_SIGNING_PACK=0 gives the whole mini back."""
+        self.fleet()
+        capacity = self.dir / "capacity"
+        capacity.mkdir(parents=True, exist_ok=True)
+        row = {"n": 90, "cores_p50": 0.3, "cores_p90": 0.57, "mem_peak_mib_p90": 586, "mem_peak_mib_max": 700,
+               "wall_s_p50": 300, "wall_s_p90": 1000}
+        doc = {"schema": hook.JOB_NEEDS_SCHEMA, "generated_at": datetime.datetime.now(datetime.timezone.utc)
+               .strftime("%Y-%m-%dT%H:%M:%SZ"), "window": {"from": "2026-11-08", "to": "2026-11-21"},
+               "min_samples": 20, "jobs": {"nightly.yml/publish-nightly": row,
+                                           "nightly.yml/keep-published-dsyms": row},
+               "classes": {}}
+        needs = self.dir / "needs.json"
+        needs.write_text(json.dumps(doc))
+        base = {hook.HOST_CORES_ENV: "14", hook.HOST_MEM_ENV: str(48 * 1024), hook.JOB_NEEDS_ENV: os.fspath(needs),
+                "GITHUB_WORKFLOW_REF": "manaflow-ai/cmux/.github/workflows/nightly.yml@refs/heads/nightly-next"}
+        with mock.patch.dict(os.environ, base):
+            self.assertEqual(hook.packed_signing_need("publish-nightly", "manaflow-ai/cmux", workflow="nightly.yml"),
+                             hook.Need(1, 586, "job", True))
+            self.assertIsNone(hook.packed_signing_need("sign-nightly-identity-legacy", "manaflow-ai/cmux",
+                                                       workflow="nightly.yml"), "no row of its own: the whole mini")
+            self.assertIsNone(hook.packed_signing_need("swift-package-tests", "manaflow-ai/cmux",
+                                                       workflow="nightly.yml"), "not a signing job")
+        github_env = self.dir / "github-env"
+        first = {**base, "GITHUB_ENV": os.fspath(github_env)}
+        busy = hook.lock_file(capacity / "unit-13", fcntl.LOCK_EX)  # one unit of a PR job still running
+        self.assertIsNotNone(busy)
+        try:
+            refused = self.job("publish-nightly", "s0", 14, None, "--gui-wait", "0", env=first)
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertIn("waits for this mini to drain (SIGNING_PACK)", refused.stdout)
+        finally:
+            os.close(busy)
+        try:
+            admitted = self.job("publish-nightly", "s0", 14, None, "--gui-wait", "0", env=first)
+            self.assertEqual(admitted.returncode, 0, admitted.stdout + admitted.stderr)
+            self.assertIn("holding 1/14 units+signer for publish-nightly (exclusive", admitted.stdout)
+            self.assertIn("GLAEDA_JOB_CLAIM=exclusive\n", github_env.read_text(), "the key's guard still holds")
+            self.assertEqual(hook.exclusive_claim(capacity), hook.SIGNER_PACK_HOLDS)
+            self.assertIsNone(hook.exclusive_claim(capacity, packable=True), "a signing listener joins it")
+            sibling = self.job("keep-published-dsyms", "s1", 14, None, "--gui-wait", "0", env=base)
+            self.assertEqual(sibling.returncode, 0, sibling.stdout + sibling.stderr)
+            self.assertIn("holding 1/14 units+signer for keep-published-dsyms (exclusive", sibling.stdout)
+            beside = self.job("swift-package-tests", "s2", 14, None, "--gui-wait", "0")
+            self.assertEqual(beside.returncode, 1, beside.stdout + beside.stderr)
+            self.assertIn(hook.SIGNER_PACK_HOLDS, beside.stdout)
+        finally:
+            self.finish("s1")
+            self.finish("s0")
+        self.assertIsNone(hook.exclusive_claim(capacity), "the last signer gone, the mini is free again")
+        whole = self.job("publish-nightly", "s0", 14, None, "--gui-wait", "0",
+                         env={**base, hook.SIGNING_PACK_ENV: "0"})
+        try:
+            self.assertEqual(whole.returncode, 0, whole.stdout + whole.stderr)
+            self.assertIn("holding 14/14 units+", whole.stdout)
+        finally:
+            self.finish("s0")
+
     def test_nightly_promotion_holds_the_whole_mini_before_credentials(self) -> None:
         """The Release App job needs the same exclusive admission as certificate signing."""
         job = "promote-nightly-next"
@@ -14780,6 +14841,28 @@ class GateTest(unittest.TestCase):
             write(by=hook.CMUX_CI_DRAIN_BY, since=now - 10 * 3600)
             self.assertIsNotNone(gate.draining(), "0 turns the bound off")
 
+    def test_a_hidden_account_runner_ignores_the_measurement_drain(self) -> None:
+        """HIDDEN_ACCOUNT_NO_MEASURE_DRAIN: a runner under /Users/cmuxci-gui-N runs in its own GUI session, so cmux-ci's
+        drain marker (its own or the host's) holds it off for nothing (cmux12s hq-app-probe, 2026-12-01); a hand
+        drain still holds it, and the build user's runners still drain."""
+        hidden = Path("/Users/cmuxci-gui-03/actions-runner-glaeda-hq-app-probe")
+        self.assertTrue(hook.hidden_account_runner_dir(hidden))
+        for other in ("/Users/cmux/actions-runner-glaeda", "/Users/cmuxci-gui-03/x/actions-runner-glaeda",
+                      "/Users/cmuxci-gui-x/actions-runner-glaeda", "/tmp/cmuxci-gui-03/actions-runner-glaeda"):
+            self.assertFalse(hook.hidden_account_runner_dir(Path(other)), other)
+        lend = {"reason": "cmux-ci lend drain: a measurement waits for this mini", "until": time.time() + 600,
+                "by": hook.CMUX_CI_DRAIN_BY, "since": time.time()}
+        now = time.time()
+        with mock.patch.object(hook, "runner_drain_doc", return_value=lend), \
+                mock.patch.object(hook, "gateway_runner_dir", return_value=False):
+            self.assertIsNone(hook.runner_drain(hidden, now), "a hidden account's runner takes no lend drain")
+            self.assertIn("draining for cmux-ci lend drain",
+                          hook.runner_drain(Path("/Users/cmux/actions-runner-glaeda"), now) or "")
+        hand = {"reason": "a repair", "until": time.time() + 600, "by": "operator"}
+        with mock.patch.object(hook, "runner_drain_doc", return_value=hand), \
+                mock.patch.object(hook, "gateway_runner_dir", return_value=False):
+            self.assertEqual(hook.runner_drain(hidden, now), "draining for a repair", "a hand drain still holds it")
+
     def test_a_gateway_runner_ignores_the_measurement_drain_and_fleet_builds(self) -> None:
         """GATEWAY_NO_MEASURE_DRAIN: a gateway runner's client takes no host.lock (GATEWAY_NO_HOST_LOCK), so a
         measurement's drain, a fleet build's host.lock and its waiters held it off for nothing (2026-11-28)."""
@@ -21100,6 +21183,34 @@ print(json.dumps({{"actions": [{{"kind": "register", "labels": {labels!r}}}]}}))
             self.assertEqual(self.invoke()["scriptCopy"]["state"], "stale")
         with self.sources(None):
             self.assertEqual(self.invoke()["scriptCopy"]["against"], "staged")
+
+    def test_two_stamps_of_one_day_are_ordered_by_commit_time(self) -> None:
+        # Xcode 27.2, 2026-12-01: `fleet runner relabel` staged main 2ea06b4 (04:35Z) beside a copy runner-apply had
+        # staged from an earlier commit that day, and preflight scriptCopy refused every label plan on those hosts.
+        self.staged_copy(["self-hosted"], source="f" * 40)
+        stamp = self.home / cr.STAGED_DIR / cr.SOURCE_STAMP
+        stamp.write_text(json.dumps({"by": "glaeda-cmux-runner-fleet", "date": "2026-11-29", "source": "f" * 40,
+                                     "commitTime": "2026-11-29T04:11:40Z"}))
+        newer = {"date": "2026-11-29", "source": "b" * 40, "tag": None, "via": "stamp by fleet runner",
+                 "commitTime": "2026-11-29T04:35:01Z"}
+        with self.sources(newer):
+            self.assertNotIn("scriptCopy", self.invoke())
+        older = {**newer, "commitTime": "2026-11-29T03:00:00Z"}
+        with self.sources(older):
+            self.assertEqual(self.invoke()["scriptCopy"]["state"], "stale")
+        untimed = {**newer, "commitTime": None}
+        with self.sources(untimed):
+            self.assertEqual(self.invoke()["scriptCopy"]["state"], "stale")
+
+    def test_script_source_reads_a_stamps_commit_time(self) -> None:
+        staged = Path(self.tmp.name) / "timed/scripts"
+        staged.mkdir(parents=True)
+        (staged / cr.SOURCE_STAMP).write_text(json.dumps({"date": "2026-12-01", "source": "d" * 40,
+                                                          "commitTime": "2026-12-01T04:35:01Z"}))
+        self.assertEqual(cr.script_source(staged)["commitTime"], "2026-12-01T04:35:01Z")
+        (staged / cr.SOURCE_STAMP).write_text(json.dumps({"date": "2026-12-01", "source": "d" * 40,
+                                                          "commitTime": "noon"}))
+        self.assertIsNone(cr.script_source(staged)["commitTime"])
 
     def test_the_staged_copy_itself_or_an_unstamped_one_is_never_checked(self) -> None:
         scripts = self.home / cr.STAGED_DIR
