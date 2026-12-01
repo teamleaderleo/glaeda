@@ -7270,11 +7270,22 @@ go_direct() {  # $1: why. This attempt, the rest and the job's later git calls s
 if [ -n "$proxy" ] && [ -s "$log.direct" ]; then
   route=(-c "http.proxy=" -c "http.https://github.com/.proxy=")
   say "the github.com proxy $proxy failed earlier in this job ($(tail -1 "$log.direct")); going direct to github.com"
+elif [[ $proxy == "$tunnel"* ]] && [ -s "$log.tunnel" ]; then
+  # a token's direct fetch failed earlier in this job (go_tunnel): actions/checkout's own retry takes the tunnel too
+  say "github.com direct failed earlier in this job ($(tail -1 "$log.tunnel")); this fetch goes through the tunnel $proxy"
 elif [[ $proxy == "$tunnel"* ]] && [ "$kind" != submodule ] && authed; then
   # not a submodule update: its clones are other repositories, with no token, and -c reaches them
   route=(-c "http.proxy=" -c "http.https://github.com/.proxy=")
+  token_direct=1
   say "this fetch carries the job's token, so it goes direct to github.com (the tunnel $proxy is for anonymous fetches)"
 fi
+go_tunnel() {  # $1: why. A token's direct fetch failed: the next tries, and the job's later github.com git calls,
+  # take the tunnel (the reverse of go_direct; its mark in RUNNER_TEMP reaches actions/checkout's own retry)
+  route=()
+  token_direct=
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $1" >> "$log.tunnel" 2>/dev/null
+  say "github.com direct $1; the next try goes through the tunnel $proxy"
+}
 probe_proxy() {  # one CONNECT through the proxy, bounded; any HTTP answer from github.com means the path works
   [ -n "$proxy" ] && [ ${#route[@]} -eq 0 ] && command -v curl >/dev/null 2>&1 || return 0
   curl -sS -o /dev/null --head -m "$probe_s" -x "$proxy" https://github.com/ 2>/dev/null && return 0
@@ -7387,6 +7398,13 @@ while :; do
   if [ -n "$ctl_ok" ] && [ -n "$refused" ]; then
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) direct exit $rc${stopped:+, stopped at $bound s}" >> "$log.ctl" 2>/dev/null
     from_ctl
+  fi
+  # if the controller's proxy did not serve it either:
+  # cmux checks-mac, 2026-12-01 04:01-05:22Z (runs 46572748545, 46574703378, 46582166625 on glaeda-10, -1, -13):
+  # github.com direct disconnected or went silent while it built the pack of a pull request's head, every try, and
+  # nothing tried another path until actions/checkout's 10 min step timeout. A token's fetch is allowed on the tunnel.
+  if [ -n "$token_direct" ] && [ -n "$refused" ] && [ "$try" -lt "$tries" ]; then
+    go_tunnel "failed this attempt (exit $rc${stopped:+, stopped at $bound s})"
   fi
   if [ -z "$refused" ] || [ "$try" -ge "$tries" ]; then
     say "github.com git fetches this job: $(count); this one failed (exit $rc)"
