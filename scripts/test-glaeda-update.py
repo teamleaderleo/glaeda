@@ -33,6 +33,14 @@ mh = importlib.util.module_from_spec(importlib.util.spec_from_loader("glaeda_min
 health_loader.exec_module(mh)
 
 TARGET = "aarch64-apple-darwin"
+
+def enter_context(case, cm):
+    """TestCase.enterContext is 3.11+; the minis run 3.9 (ci.yml mini-python-tests)."""
+    value = cm.__enter__()
+    case.addCleanup(cm.__exit__, None, None, None)
+    return value
+
+
 SOURCES = ["a" * 40, "b" * 40, "c" * 40]
 
 # A stand-in for a release's glaeda-mini-setup: installs three tools into $GLAEDA_TEST_BIN that exit
@@ -40,6 +48,7 @@ SOURCES = ["a" * 40, "b" * 40, "c" * 40]
 FAKE_SETUP = """#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
+
 if "--help" in sys.argv:
     print("options: --hygiene-only --headless --reclaim-binary")
     raise SystemExit(0)
@@ -1317,13 +1326,13 @@ class UpdateTest(unittest.TestCase):
     def private_release(self, entry_source: str, sign: bool = True, key: str | None = None) -> tuple[dict, list[str]]:
         """A release in gu.PRIVATE through a stand-in controller, signed by a fresh key that SIGNING_KEY is set to."""
         ctl = "http://controller.test:18765"
-        self.enterContext(mock.patch.object(gu, "probe_controller", return_value=ctl))
+        enter_context(self, mock.patch.object(gu, "probe_controller", return_value=ctl))
         keydir = Path(self.tmp.name) / "key"
         keydir.mkdir(exist_ok=True)
         if not (keydir / "k").exists():
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(keydir / "k")], check=True)
         pub = " ".join((keydir / "k.pub").read_text().split()[:2])
-        self.enterContext(mock.patch.object(gu, "SIGNING_KEY", key or pub))
+        enter_context(self, mock.patch.object(gu, "SIGNING_KEY", key or pub))
         self.server.source = gu.PRIVATE
         with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": gu.PRIVATE}), \
                 mock.patch.object(gr, "HOME_REPOSITORY", gu.PRIVATE):
@@ -1417,7 +1426,7 @@ class UpdateTest(unittest.TestCase):
         return response
 
     def test_a_host_with_a_controller_probes_through_it_and_never_asks_github(self) -> None:
-        self.enterContext(mock.patch.object(gu, "probe_controller", REAL_PROBE_CONTROLLER))  # setUp stubs it out
+        enter_context(self, mock.patch.object(gu, "probe_controller", REAL_PROBE_CONTROLLER))  # setUp stubs it out
         answer = {"repo": "teamleaderleo/glaeda", "tag": "ota-channels", "status": 200,
                   "assets": {"control.json": "1:2026-11-27T00:00:00Z:10", "stable.json": "2:2026-11-27T00:00:00Z:20"}}
         asked = []
