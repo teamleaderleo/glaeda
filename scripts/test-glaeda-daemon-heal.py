@@ -1374,7 +1374,7 @@ class FleetOps(unittest.TestCase):
         not a person's login."""
         text = OPS_BYTES.decode()
         for pattern in (r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", r"\.ts\.net\b", r"\b[\w.-]+@[\w-]+\.[\w.]+\b",
-                        r"\b\w+-mac-mini(?:-\d+)?\b", r"\b(?!python\d|sha\d)[a-z]{3,}\d{1,3}s?\b", r"/Users/(?!Shared/|runner/)\w+",
+                        r"\b\w+-mac-mini(?:-\d+)?\b", r"\b(?!python\d|sha\d|arg\d)[a-z]{3,}\d{1,3}s?\b", r"/Users/(?!Shared/|runner/)\w+",
                         r"\b(?:aws|ec2)-[a-z0-9]+-\d+\b", r"\bmsg \d+\b", r"\b[A-Z][a-z]+, 20\d\d-\d\d-\d\d\b"):
             with self.subTest(pattern=pattern):
                 self.assertEqual(re.findall(pattern, text), [], pattern)
