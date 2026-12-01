@@ -13822,7 +13822,7 @@ class GateTest(unittest.TestCase):
         with mock.patch.dict(os.environ, leaked), mock.patch.object(hook.subprocess, "Popen") as popen:
             gate.start()
         env = popen.call_args.kwargs["env"]
-        self.assertNotIn("SDKROOT", env)
+        self.assertEqual(env["SDKROOT"], "macosx", "the leaked path is replaced by the name the pool Xcode resolves")
         self.assertNotIn("TOOLCHAINS", env)
         self.assertEqual(env["DEVELOPER_DIR"], "/Applications/Xcode_26.6.app/Contents/Developer")
         self.assertEqual(env["PATH"], os.environ["PATH"])
