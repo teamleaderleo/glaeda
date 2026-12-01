@@ -1667,6 +1667,25 @@ def toolchain_generation_of(toolchain: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(canonical(toolchain)).hexdigest()
 
 
+# CLASS_GIT_DRIFT: what a class receipt binds of an observation, where that is less than the observation. Git
+# builds nothing (it only fetches the source the receipt names by commit and tree), the runner gate never probes it,
+# and glaeda-mini-setup holds every host at its floor; so a `brew upgrade` that moved Homebrew's git from 2.55.0 to
+# 2.56.0 on 3 of 12 minis (2026-11-30) must not take them out of the class. Only git's major version is the class.
+# The receipt and the node keep recording the exact observation and its toolchainGeneration, so receipts seeded
+# before this keep validating, and a node's own acceptance still rests on its own generation.
+GIT_VERSION_RE = re.compile(r"git version (\d+)\.\d+(?:\.\d+)?(?: .*)?")
+
+
+def class_toolchain_identity(toolchain: dict[str, Any]) -> dict[str, Any]:
+    """The toolchain as a class receipt binds it: every observation exact, except git, at its major version."""
+    identity = dict(toolchain)
+    git = identity.get("gitVersion")
+    match = GIT_VERSION_RE.fullmatch(git) if isinstance(git, str) else None
+    if match:
+        identity["gitVersion"] = f"git version {match.group(1)}"
+    return identity
+
+
 def _validate_toolchain_observations(value: object, label: str) -> dict[str, Any]:
     if (
         not isinstance(value, dict)
@@ -1887,18 +1906,25 @@ def class_acceptance_mismatches(
     """Every field in which this node differs from the class receipt, named."""
     found: list[str] = []
 
-    def compare(name: str, here: object, there: object) -> None:
-        if here != there:
+    def compare(name: str, here: object, there: object, bound: tuple[object, object] | None = None) -> None:
+        # bound: what the class binds of the two (CLASS_GIT_DRIFT); the refusal still shows what was observed
+        if (bound or (here, there))[0] != (bound or (here, there))[1]:
             found.append(f"{name} (here {_describe(here)}, class {_describe(there)})")
 
+    bound_here = class_toolchain_identity(identity["toolchain"])
+    bound_there = class_toolchain_identity(class_receipt["toolchain"])
     for field in CLASS_IDENTITY_FIELDS:
         here, there = identity[field], class_receipt[field]
         if isinstance(here, dict) and isinstance(there, dict):
             for key in sorted(set(here) | set(there)):
-                compare(f"{field}.{key}", here.get(key), there.get(key))
+                bound = (bound_here.get(key), bound_there.get(key)) if field == "toolchain" else None
+                compare(f"{field}.{key}", here.get(key), there.get(key), bound)
         else:
             compare(field, here, there)
-    compare("toolchainGeneration", identity["toolchainGeneration"], class_receipt["toolchainGeneration"])
+    # The generation the class binds, from the same observations each side's toolchainGeneration digests (both
+    # were checked against them), so it differs exactly when a bound toolchain field does.
+    compare("toolchainGeneration", identity["toolchainGeneration"], class_receipt["toolchainGeneration"],
+            (toolchain_generation_of(bound_here), toolchain_generation_of(bound_there)))
     compare("glaedaGeneration", identity["glaedaGeneration"], class_receipt["glaedaGeneration"])
     compare(
         "glaedaFleetContractGeneration",
