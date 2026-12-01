@@ -42461,6 +42461,8 @@ GH_CACHE_KEEP = 600.0  # stored answers older than this are deleted
 GH_CACHE_PRUNE_EVERY = 60.0
 GH_CACHE_DRAIN = 3.0  # after a fill is killed, how long its pipes are read before they are dropped
 GH_CACHE_FILL_DEADLINE = 600.0
+GH_CACHE_WRITE_DEADLINE = 300.0  # a tool's write (no terminal) gh_cache_child runs: stopped past this (write_deadline)
+WRITE_DEADLINE_ENV = "GLAEDA_GH_WRITE_DEADLINE"
 GH_CACHE_LOCK_KEEP = 3600.0  # a fill lock file is removed this long after its last use  # a filling gh still running after this is killed with its process group
 GH_CACHE_DEBUG_ENV = ("GH_DEBUG", "DEBUG")  # gh prints request headers under these: never stored
 # What changes the bytes gh prints for the same arguments: colour, a forced tty, the markdown style,
@@ -43660,17 +43662,43 @@ def gh_cache_child(real: str, args: list[str], capture: bool, deadline: float | 
                     proc.communicate(timeout=GH_CACHE_DRAIN)
                 return 124, b"", f"glaeda-gh: gh ran past {int(deadline or 0)} s and was stopped\n".encode()
             return proc.returncode, out, err
+    # A write with no terminal on either end is a tool's, and gets GH_CACHE_WRITE_DEADLINE: gh has no overall
+    # deadline of its own, so one whose answer stopped mid-stream waited here, and held its caller, for good
+    # (cosmic-gray, 2026-12-01: three `gh api -X PATCH` pr-owner comment edits 6 h old). A person's write at a
+    # terminal (a prompt, an editor) keeps no bound.
+    bound = None if sys.stdin.isatty() or sys.stdout.isatty() else write_deadline()
     with subprocess.Popen([real, *args], env=env) as proc:
         # Set only after the fork: a disposition of SIG_IGN would survive gh's exec, and ^C would
         # then not stop a write it stops without the broker.
         previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
         forward = signal.signal(signal.SIGTERM, lambda *_: proc.send_signal(signal.SIGTERM))
         try:
-            code = proc.wait()
+            try:
+                code = proc.wait(timeout=bound)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=GH_CACHE_DRAIN)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                print(f"glaeda-gh: gh {' '.join(args[:2])} ran past {bound:g} s with no answer and was stopped; "
+                      f"whether GitHub applied it is unknown: read it back before sending it again "
+                      f"({WRITE_DEADLINE_ENV} sets the bound)", file=sys.stderr)
+                return 124, b"", b""
         finally:
             signal.signal(signal.SIGTERM, forward)
             signal.signal(signal.SIGINT, previous)
     return (128 - code if code < 0 else code), b"", b""
+
+
+def write_deadline() -> float:
+    """The bound on a tool's write gh_cache_child runs: WRITE_DEADLINE_ENV seconds, else GH_CACHE_WRITE_DEADLINE."""
+    with contextlib.suppress(ValueError, TypeError):
+        named = float(os.environ.get(WRITE_DEADLINE_ENV) or "")
+        if named > 0 and math.isfinite(named):
+            return named
+    return GH_CACHE_WRITE_DEADLINE
 
 
 @contextlib.contextmanager

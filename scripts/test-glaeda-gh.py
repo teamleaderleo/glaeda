@@ -24120,6 +24120,36 @@ class BrokerSupersetTest(CountingGhBase):
         self.assertEqual(self.runs(), 2)
 
 
+class BrokerWriteBoundTest(CountingGhBase):
+    """cosmic-gray, 2026-12-01: three `gh api -X PATCH` writes sat 6 h under the broker; a tool's write now has a bound."""
+
+    def test_a_tools_write_that_never_answers_is_stopped_at_its_bound(self) -> None:
+        gh = self.home / "bin" / "gh"
+        gh.write_text("#!/bin/sh\nexec sleep 30\n")
+        gh.chmod(0o755)
+        os.environ[gg.WRITE_DEADLINE_ENV] = "0.5"
+        self.addCleanup(os.environ.pop, gg.WRITE_DEADLINE_ENV, None)
+        started = time.monotonic()
+        code, _out, err, _ = self.run_gh(["api", "-X", "PATCH", "repos/o/r/issues/comments/1", "-f", "body=x"])
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(code, 124)
+        self.assertIn("was stopped", err)
+        self.assertIn("read it back", err)
+
+    def test_a_write_that_answers_inside_its_bound_keeps_its_answer(self) -> None:
+        os.environ[gg.WRITE_DEADLINE_ENV] = "20"
+        self.addCleanup(os.environ.pop, gg.WRITE_DEADLINE_ENV, None)
+        code, _out, _err, _ = self.run_gh(["api", "-X", "PATCH", "repos/o/r/issues/comments/1", "-f", "body=x"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.runs(), 1)
+
+    def test_the_bound_reads_its_knob_and_falls_back(self) -> None:
+        with mock.patch.dict(os.environ, {gg.WRITE_DEADLINE_ENV: "nonsense"}):
+            self.assertEqual(gg.write_deadline(), gg.GH_CACHE_WRITE_DEADLINE)
+        with mock.patch.dict(os.environ, {gg.WRITE_DEADLINE_ENV: "7"}):
+            self.assertEqual(gg.write_deadline(), 7.0)
+
+
 class BrokerWriteScopeTest(CountingGhBase):
     """What a write stamps (gh_cache_write_scope)."""
 
