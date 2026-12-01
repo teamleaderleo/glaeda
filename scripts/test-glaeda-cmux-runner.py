@@ -26175,7 +26175,8 @@ class GitShimTest(unittest.TestCase):
                     "GIT_CONFIG_GLOBAL": os.fspath(self.gitconfig), "TMPDIR": os.fspath(self.dir),
                     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
                     "GIT_COMMITTER_EMAIL": "t@example.com", "GLAEDA_GIT_SHIM_POLL_S": "1",
-                    "GLAEDA_GIT_SHIM_BACKOFF_S": "1", "GLAEDA_GIT_SHIM_WAIT_S": "0"}
+                    "GLAEDA_GIT_SHIM_BACKOFF_S": "1", "GLAEDA_GIT_SHIM_WAIT_S": "0",
+                    "GLAEDA_GIT_SHIM_CTL": "off"}  # the controller proxy failover has its own tests
         src = self.dir / "src"
         src.mkdir()
         self.git(src, "init", "-q", "-b", "main")
@@ -26505,6 +26506,96 @@ class GitShimTest(unittest.TestCase):
         self.assertIn("no try left in the shim's 4 s budget", result.stderr)
         self.assertIn("-c http.lowSpeedLimit=1 -c http.lowSpeedTime=60", argv.read_text())
         self.assertEqual(self.log(), ["github"])
+
+    def stalled_direct_with_controller(self) -> tuple[Path, dict]:
+        """github.com (the direct fetch) never answers; the build controller's git proxy (a local repository at
+        ctl, as the proxy serves any commit GitHub does) has the pull request's merge commit."""
+        self.install()
+        ctl = self.dir / "ctl" / "manaflow-ai" / "cmux"
+        ctl.parent.mkdir(parents=True)
+        self.git(self.dir, "clone", "-q", "--bare", os.fspath(self.github), os.fspath(ctl))
+        self.git(ctl, "config", "uploadpack.allowAnySHA1InWant", "true")
+        argv = self.dir / "argv"
+        fake = self.dir / "fake-git"
+        fake.write_text("#!/bin/bash\n"
+                        f"if [[ \" $* \" == *' fetch '* ]]; then echo \"$*\" >> {argv};"
+                        f" [[ \" $* \" == *'.insteadOf='* ]] || sleep 300; fi\n"
+                        'exec /usr/bin/git "$@"\n')
+        fake.chmod(0o755)
+        shim = self.temp / hook.GIT_SHIM_DIR / "git"
+        shim.write_text(shim.read_text().replace("real=/usr/bin/git", f"real={fake}", 1))
+        return argv, {"GLAEDA_GIT_SHIM_CTL": f"file://{ctl}", "GLAEDA_GIT_SHIM_FIRST_S": "2",
+                      "GLAEDA_GIT_SHIM_BUDGET_S": "40"}
+
+    def test_a_stalled_pull_request_fetch_fails_over_to_the_controller_proxy(self) -> None:
+        # cmux#69596 run 46566484552 (2026-12-01, glaeda-20): six direct fetches of the PR merge commit stalled to the
+        # watchdog, the mirror (branches only) could serve none, and the job died 12.5 min in
+        argv, env = self.stalled_direct_with_controller()
+        started = time.monotonic()
+        result = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertIn("asking github.com (try 1 of 3; at most 2 s;", result.stderr)
+        self.assertIn("github.com did not finish within 2 s; stopped it", result.stderr)
+        self.assertIn(f"asking the build controller's git proxy {env['GLAEDA_GIT_SHIM_CTL']}", result.stderr)
+        self.assertIn("served by the build controller's git proxy; github.com git fetches this job: 1", result.stderr)
+        self.assertEqual(self.log(), ["github", "ctl"])
+        self.assertEqual(self.git(self.ws, "rev-parse", "refs/remotes/origin/main"), self.pr_sha)
+        self.assertIn("http.proxy=", argv.read_text().splitlines()[-1])
+        # the job's next fetch (actions/checkout fetches again, a later step) asks the proxy first: no second stall
+        started = time.monotonic()
+        again = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIn("asking the build controller's git proxy first", again.stderr)
+        self.assertEqual(self.log(), ["github", "ctl", "ctl"])
+
+    def test_the_controller_proxy_failing_too_leaves_the_direct_retries(self) -> None:
+        argv, env = self.stalled_direct_with_controller()
+        env["GLAEDA_GIT_SHIM_CTL"] = f"file://{self.dir}/no-such-proxy"
+        result = self.checkout_fetch(self.pr_sha, env={**env, "GLAEDA_GIT_SHIM_ATTEMPT_S": "2",
+                                                       "GLAEDA_GIT_SHIM_BUDGET_S": "40"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the build controller's git proxy failed too", result.stderr)
+        self.assertIn("asking github.com (try 2 of 3; at most 2 s;", result.stderr)
+        self.assertEqual(self.log()[:3], ["github", "ctl", "github"])
+
+    def test_a_proxy_that_failed_once_is_not_asked_again_this_job(self) -> None:
+        _, env = self.stalled_direct_with_controller()
+        env = {**env, "GLAEDA_GIT_SHIM_CTL": f"file://{self.dir}/no-such-proxy", "GLAEDA_GIT_SHIM_ATTEMPT_S": "2",
+               "GLAEDA_GIT_SHIM_BUDGET_S": "40"}
+        self.checkout_fetch(self.pr_sha, env=env)
+        first = self.log()
+        self.assertIn("ctl", first)
+        result = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertIn("the build controller's git proxy failed earlier in this job", result.stderr)
+        self.assertNotIn("ctl", self.log()[len(first):])
+
+    def test_a_controller_that_is_down_costs_a_connect_not_the_budget(self) -> None:
+        _, env = self.stalled_direct_with_controller()
+        port = socket.socket()
+        port.bind(("127.0.0.1", 0))
+        dead = port.getsockname()[1]
+        port.close()  # nothing listens: a refused connect, as a controller host that is down answers
+        env["GLAEDA_GIT_SHIM_CTL"] = f"http://127.0.0.1:{dead}/v1/git/manaflow-ai/cmux"
+        result = self.checkout_fetch(self.pr_sha, env={**env, "GLAEDA_GIT_SHIM_ATTEMPT_S": "2"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"the build controller's git proxy http://127.0.0.1:{dead} did not answer a connect in 3 s",
+                      result.stderr)
+        self.assertNotIn("ctl", self.log())
+
+    def test_a_fetch_the_mirror_holds_never_asks_the_controller_proxy(self) -> None:
+        _, env = self.stalled_direct_with_controller()
+        result = self.checkout_fetch(self.main_sha, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("controller", result.stderr)
+        self.assertEqual(self.log(), ["mirror"])
+
+    def test_the_shim_carries_the_controller_proxy_url(self) -> None:
+        self.install()
+        text = (self.temp / hook.GIT_SHIM_DIR / "git").read_text()
+        self.assertIn(f"ctl={hook.git_shim_controller()}\n", text)
+        self.assertTrue(hook.git_shim_controller().endswith("/v1/git/manaflow-ai/cmux"))
 
     def proxied(self, curl_exit: int, first_fetch_error: str = "", port: int = 18434) -> tuple[Path, Path, dict]:
         """A mini's setup: github.com through a loopback CONNECT proxy (mini-rollout.sh's http.<url>.proxy), a curl

@@ -1371,10 +1371,10 @@ class FleetOps(unittest.TestCase):
         """This file is public: no host, address, account or person in it. The real fleet's names are checked
         where they live, against this file as published; here, the shapes they take. /Users/runner is the
         CI runner account every Actions mini has (seed-root's /Users/runner/_work/cmux, glaeda-disk CMUX_SEED_ROOT),
-        not a person's login."""
+        not a person's login; arg0 is holder-orphan-reap's shell variable (`read -r arg0`), not a host."""
         text = OPS_BYTES.decode()
         for pattern in (r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", r"\.ts\.net\b", r"\b[\w.-]+@[\w-]+\.[\w.]+\b",
-                        r"\b\w+-mac-mini(?:-\d+)?\b", r"\b(?!python\d|sha\d)[a-z]{3,}\d{1,3}s?\b", r"/Users/(?!Shared/|runner/)\w+",
+                        r"\b\w+-mac-mini(?:-\d+)?\b", r"\b(?!python\d|sha\d|arg\d)[a-z]{3,}\d{1,3}s?\b", r"/Users/(?!Shared/|runner/)\w+",
                         r"\b(?:aws|ec2)-[a-z0-9]+-\d+\b", r"\bmsg \d+\b", r"\b[A-Z][a-z]+, 20\d\d-\d\d-\d\d\b"):
             with self.subTest(pattern=pattern):
                 self.assertEqual(re.findall(pattern, text), [], pattern)
