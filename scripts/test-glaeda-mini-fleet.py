@@ -4250,6 +4250,21 @@ class RepairTests(unittest.TestCase):
         self.assertEqual((code, calls), (0, []))
         self.assertIn("would: renew and adopt the class receipt", out)
 
+    def test_class_mode_relinks_a_class_node_naming_another_receipt(self) -> None:
+        manifest = pinned_manifest(self.tmp.name)
+        loaded = mf.load_manifest(manifest)
+        klass = "pf_acceptance\taccepted\npf_acceptance_class\tglaeda-class-acceptance/v1"
+        with mock.patch.object(mf, "PINNED_CANDIDATE", loaded["candidate"]):
+            for linked, want in ((None, False), (RECEIPT_SHA, False), ("none", True), ("sha256:" + "0" * 64, True)):
+                text = on_candidate(generation=NEW_GEN).replace("pf_acceptance\taccepted", klass, 1)
+                if linked:
+                    text = text.replace("pf_enroll_state\teligible", f"pf_enroll_state\teligible\npf_enroll_class_sha\t{linked}", 1)
+                result = mf.preflight_host(loaded, "build-mini-1", observed(h=text)["hosts"]["h"])
+                self.assertEqual(mf.missing_class_acceptance(loaded, "build-mini-1", result), want, linked)
+            code, out, calls = run_command({"build-mini-1": text}, command="repair", manifest=manifest)
+        self.assertEqual((code, calls), (0, []))
+        self.assertIn("would: renew and adopt the class receipt", out)
+
     def test_class_mode_relinks_a_current_node_before_adopting(self) -> None:
         manifest = pinned_manifest(self.tmp.name)
         code, out, calls = run_command(

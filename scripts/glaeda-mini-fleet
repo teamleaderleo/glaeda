@@ -1157,6 +1157,8 @@ def parse_preflight(out: dict[str, Any]) -> dict[str, Any]:
         "enroll_state": out.get("pf_enroll_state"),
         "enroll_generation": out.get("pf_enroll_generation") or None,
         "enroll_reason": out.get("pf_enroll_reason") or None,
+        # sha256:..., "none", or None from an older probe (unknown: never read as a mismatch).
+        "enroll_class_sha": out.get("pf_enroll_class_sha") or None,
         "acceptance": out.get("pf_acceptance"),
         "acceptance_class": out.get("pf_acceptance_class") or None,
         "brew_owner": out.get("pf_brew_owner"),
@@ -3110,6 +3112,7 @@ def preflight_host(manifest: dict[str, Any], name: str, obs: dict[str, Any],
             "enrollment": {"state": state, "generation": pf.get("enroll_generation"), "stale": stale,
                            "accepted": accepted, "reason": pf.get("enroll_reason"),
                            "acceptance_class": pf.get("acceptance_class"),
+                           "class_sha": pf.get("enroll_class_sha"),
                            "local": pf.get("acceptance_class") not in {None, "glaeda-class-acceptance/v1"}},
             "runners": runners}
 
@@ -4850,13 +4853,21 @@ def missing_class_acceptance(manifest: dict[str, Any], name: str,
     A node-local acceptance makes the enrollment look healthy to preflight, but the runner hook
     deliberately admits only an enrollment that names the class receipt. This is the recovery path
     for nodes that were renewed with --acceptance node or lost the class link during an older renewal.
+
+    A class-derived acceptance whose enrollment names another receipt than the recorded one (or none) is the same
+    refusal: 2026-12-01, cmux12s-mac-mini, eligible on the pinned candidate with a class acceptance, was refused on
+    every runner with "the enrollment does not reference the m4pro-48 class receipt", and repair called it ok.
     """
     enrollment = result.get("enrollment") or {}
-    if (enrollment.get("state") != "eligible" or
-            enrollment.get("acceptance_class") == "glaeda-class-acceptance/v1"):
+    if enrollment.get("state") != "eligible":
         return False
     recorded, _ = class_acceptance(manifest, name)
-    return bool(recorded and recorded.get("receipt"))
+    if not (recorded and recorded.get("receipt")):
+        return False
+    if enrollment.get("acceptance_class") != "glaeda-class-acceptance/v1":
+        return True
+    linked = enrollment.get("class_sha")
+    return linked is not None and linked != recorded.get("receipt_sha256")
 
 
 def adoption_mismatch(log_path: Path) -> list[str]:
