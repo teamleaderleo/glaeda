@@ -14877,6 +14877,28 @@ class GateTest(unittest.TestCase):
             write(by=hook.CMUX_CI_DRAIN_BY, since=now - 10 * 3600)
             self.assertIsNotNone(gate.draining(), "0 turns the bound off")
 
+    def test_a_hidden_account_runner_ignores_the_measurement_drain(self) -> None:
+        """HIDDEN_ACCOUNT_NO_MEASURE_DRAIN: a runner under /Users/cmuxci-gui-N runs in its own GUI session, so cmux-ci's
+        drain marker (its own or the host's) holds it off for nothing (cmux12s hq-app-probe, 2026-12-01); a hand
+        drain still holds it, and the build user's runners still drain."""
+        hidden = Path("/Users/cmuxci-gui-03/actions-runner-glaeda-hq-app-probe")
+        self.assertTrue(hook.hidden_account_runner_dir(hidden))
+        for other in ("/Users/cmux/actions-runner-glaeda", "/Users/cmuxci-gui-03/x/actions-runner-glaeda",
+                      "/Users/cmuxci-gui-x/actions-runner-glaeda", "/tmp/cmuxci-gui-03/actions-runner-glaeda"):
+            self.assertFalse(hook.hidden_account_runner_dir(Path(other)), other)
+        lend = {"reason": "cmux-ci lend drain: a measurement waits for this mini", "until": time.time() + 600,
+                "by": hook.CMUX_CI_DRAIN_BY, "since": time.time()}
+        now = time.time()
+        with mock.patch.object(hook, "runner_drain_doc", return_value=lend), \
+                mock.patch.object(hook, "gateway_runner_dir", return_value=False):
+            self.assertIsNone(hook.runner_drain(hidden, now), "a hidden account's runner takes no lend drain")
+            self.assertIn("draining for cmux-ci lend drain",
+                          hook.runner_drain(Path("/Users/cmux/actions-runner-glaeda"), now) or "")
+        hand = {"reason": "a repair", "until": time.time() + 600, "by": "operator"}
+        with mock.patch.object(hook, "runner_drain_doc", return_value=hand), \
+                mock.patch.object(hook, "gateway_runner_dir", return_value=False):
+            self.assertEqual(hook.runner_drain(hidden, now), "draining for a repair", "a hand drain still holds it")
+
     def test_a_gateway_runner_ignores_the_measurement_drain_and_fleet_builds(self) -> None:
         """GATEWAY_NO_MEASURE_DRAIN: a gateway runner's client takes no host.lock (GATEWAY_NO_HOST_LOCK), so a
         measurement's drain, a fleet build's host.lock and its waiters held it off for nothing (2026-11-28)."""
