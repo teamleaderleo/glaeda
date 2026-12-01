@@ -17734,8 +17734,18 @@ LAND_HANDOFF_BROKER_ONLY = frozenset({"full_tier_label"})
 # list, or a land_judge from before the lane cycle), or full-ci's fallback pulse ("Could not add full-ci through this
 # lane VM's broker", "Took full-ci off but could not add it back"). Any other land_tier_pending is a step here: the
 # cycle (LAND_COMMAND_PULSE), the base merge of a spent cycle, or the label add.
+# And the label write a lane VM's own gh refused before sending it: land_judge's add or remove of ready-to-land fell
+# back to `gh api -X POST|DELETE .../labels`, which a broker client's gh never carries ("gh: not sent: nothing left this
+# VM for this call", "gh api -X POST: only GET reads go through the broker"). The same on every call, so the three
+# judgments that followed stopped the entry "3 identical refusals in a row" in about 90 s, green, and its requester was
+# asked to run that same POST, which the VM refuses again. A lane VM, 2026-11-30 18:20Z to 12-01 00:20Z: all 3
+# land_tier_pending stops in its store in 24 h read so (cmux#70016, cmux#70110, glaeda#3337); glaeda#3337 merged
+# minutes after a hand-off by hand. Now the first such judgment is handed off, once per head, as the refusals above.
+# Detector: test-glaeda-gh.py test_a_land_tier_stop_whose_label_write_the_vms_gh_refused_hands_the_land_off.
 LAND_HANDOFF_LABEL_REFUSED = (r"|\blane VM's broker cannot take\b|\bCould not (?:add|take off) full-ci through this lane "
-                              r"VM's broker\b|\bTook full-ci off but could not add it back\b")
+                              r"VM's broker\b|\bTook full-ci off but could not add it back\b"
+                              r"|\bCould not (?:add|remove) ready-to-land: gh: (?:not sent: nothing left this VM for this "
+                              r"call\b|[^\n]{0,200}?\bonly GET reads go through the broker\b)")
 LAND_HANDOFF_BROKER_REFUSED_CODES = frozenset({"tool_error", "compile_missing", "land_tier_pending"})
 LAND_HANDOFF_BROKER_REFUSED = re.compile(r"\blane-gh broker refuse[sd]\b|\blane-gh call \S+ \S+: refused: "
                                          + LAND_HANDOFF_LABEL_REFUSED)
@@ -18810,7 +18820,7 @@ LAND_FRESH_WAIT = 120.0
 LAND_COMMAND_WAIT_RUN = re.compile(r"\s*glaeda-gh wait run ([\w.-]+/[\w.-]+)/(\d+)((?:\s+--[a-z-]+(?:[ =]\S+)?)*)\s*")
 LAND_COMMAND_WAIT_PR = re.compile(r"\s*glaeda-gh wait pr ([\w.-]+/[\w.-]+)#(\d+)((?:\s+--[a-z-]+(?:[ =]\S+)?)*)\s*")
 LAND_COMMAND_TIMEOUT = re.compile(r"--timeout[ =](\d+)")
-LAND_COMMAND_UNTIL = re.compile(r"--until[ =](green|done|required|merged)\b")
+LAND_COMMAND_UNTIL = re.compile(r"--until[ =](green|done|landable|required|merged)\b")
 # The other half of that same answer: a "command" step that is a rerun, which this queue runs too.
 # land_judge's deferred_daemon_wait answers a head whose `cmux-next path routing` routed the daemon tier with the
 # same-tree cmux-tui deferred with one of two next steps, both carried as a "command" under code `checks_running`:
@@ -35043,6 +35053,86 @@ def straggler_of(c: dict, data: dict, now: float, bound: float = STRAGGLER_AFTER
             "required": check_required(c, data), "jobId": c.get("jobId")}
 
 
+# --until landable (2026-12-01). Five waiting cmux heads each carried 226 to 737 check contexts with 0 required and 0
+# failed, and `wait --until done` never ended because a few advisory checks sat queued with no runner or were cancelled
+# by a second event at the same head: `warn` (Familiar intent review warning (advisory)), `PR checks (advisory)`,
+# `risk evidence`. One wait ended at its 3300 s ceiling with 232 passed, 0 failed, 3 pending. Leo asked why a one-line
+# change (a dot) waited that long. land_judge already lets such a check go
+# (engine.py ADVISORY_WORKFLOW, advisory_unfinished: "non-required checks never block"), so a done wait held the agent
+# for checks the land never reads. landable is done without them: a check is advisory when nothing requires it and its
+# name or workflow says so (the same pattern as land_judge's), and an advisory check that is unfinished or cancelled
+# is left out and named; every other check is judged as done judges it, so a compile or test check still pending
+# holds the wait as before, and a red still fails it.
+LANDABLE_ADVISORY = re.compile(r"\badvisory\)\s*$|(?:^|/)\s*risk (?:tier|evidence)\s*(?:\(Actions run \d+\))?\s*$",
+                               re.IGNORECASE)
+
+
+def advisory_check(c: dict, data: dict) -> bool:
+    """Whether the check C of DATA is advisory: nothing requires it, and its name or workflow ends "(advisory)" or is
+    the risk tier's evidence (land_judge's ADVISORY_WORKFLOW)."""
+    if check_required(c, data):
+        return False
+    return any(isinstance(said, str) and LANDABLE_ADVISORY.search(said) for said in (c.get("name"), c.get("workflow")))
+
+
+def landable_cut(data: dict, now: float) -> dict:
+    """DATA without its advisory checks that are unfinished or cancelled, which are kept as notWaited (their names),
+    and without its advisory queued stragglers at once (no 30-minute bound): what a landable wait judges as done. A
+    rollup past one page has its counts lowered by what was cut, as straggler_cut does."""
+    if data.get("notWaited") is not None:
+        return data
+    def idle(c: dict) -> bool:
+        return c.get("status") != "COMPLETED" or str(c.get("conclusion") or "").upper() in {"CANCELLED", "STALE"}
+    checks = data.get("checks") or []
+    cut_shown = [c for c in checks if advisory_check(c, data) and idle(c)]
+    ids = {id(c) for c in cut_shown}
+    out = {**data, "checks": [c for c in checks if id(c) not in ids],
+           "notWaited": [str(c.get("name") or "?") for c in cut_shown]}
+    # queued advisory runs past page 1 (the queued list straggler_pass reads, its jobs naming their workflow)
+    jobs = data.get("queuedJobs") or {}
+    shown_jobs = {c.get("jobId") for c in checks}
+    past = []
+    for c in data.get("queuedRuns") or []:
+        if not isinstance(c, dict) or c.get("jobId") in shown_jobs:
+            continue
+        job = jobs.get(str(c.get("jobId"))) if isinstance(jobs, dict) else None
+        named = str((job or {}).get("workflow") or "")
+        probe = {**c, "workflow": c.get("workflow") or ("" if ";" in named else named)}
+        if advisory_check(probe, data):
+            past.append(probe)
+    out["notWaitedWorkflows"] = sorted({str(c.get("workflow")) for c in [*cut_shown, *past] if c.get("workflow")})
+    if past:
+        gone = {c.get("jobId") for c in past}
+        out["queuedRuns"] = [c for c in data.get("queuedRuns") or [] if c.get("jobId") not in gone]
+        out["notWaited"] += [str(c.get("name") or "?") for c in past]
+    if data.get("checksTruncated") and isinstance(data.get("checkCounts"), dict) and (past or cut_shown):
+        counts = data["checkCounts"]
+        runs = dict(counts.get("runs") or {})
+        for c in [*cut_shown, *past]:
+            state = "QUEUED" if c.get("status") == "QUEUED" else (
+                "IN_PROGRESS" if c.get("status") != "COMPLETED" else str(c.get("conclusion") or "").upper())
+            if runs.get(state):
+                runs[state] -= 1
+        out["checkCounts"] = {**counts, "runs": runs}
+        out["queuedRunsCount"] = counts_print(out) if data.get("queuedRunsCount") == counts_print(data) \
+            else data.get("queuedRunsCount")
+        if data.get("checkState") not in {"FAILURE", "ERROR"} or not any(
+                n for state, n in [*runs.items(), *(counts.get("statuses") or {}).items()] if state in COUNT_BAD):
+            pending = any(n for state, n in [*runs.items(), *(counts.get("statuses") or {}).items()]
+                          if state in COUNT_PENDING)
+            out["checkState"] = "PENDING" if pending else "SUCCESS"
+    return out
+
+
+def landable_runs(names: list[str], cut: dict) -> list[str]:
+    """NAMES, a head's unfinished Actions runs, less those of an advisory workflow, and those of a workflow whose
+    unfinished checks were all left out by landable_cut (CUT): its notWaitedWorkflows with none of its checks still
+    unfinished in CUT."""
+    still = {str(c.get("workflow") or "") for c in cut.get("checks") or [] if c.get("status") != "COMPLETED"}
+    gone = set(cut.get("notWaitedWorkflows") or []) - still
+    return [n for n in names if not LANDABLE_ADVISORY.search(n) and n not in gone]
+
+
 def straggler_cut(data: dict, now: float, bound: float = STRAGGLER_AFTER) -> dict | None:
     """DATA without its stragglers, when every unfinished context is one that nothing requires (straggler_of): the
     head as if they were not there, for check_verdict to judge as before (its "stragglers" name them). None when any
@@ -35158,7 +35248,7 @@ head_runs_get = straggler_get  # head_runs_unfinished's reader outside the daemo
 
 
 def straggler_pass(key: str, data: dict, now: float, get: Callable[[str, list[str]], dict] | None = None,
-                   bound: float = STRAGGLER_AFTER) -> dict:
+                   bound: float = STRAGGLER_AFTER, read_bound: float | None = None) -> dict:
     """DATA with what is known of its queued check runs (queuedRuns, queuedRunsCount, queuedJobs), reading only what
     straggler_wants names and only as often as STRAGGLER_REREAD allows: one `commits/SHA/check-runs?status=queued`
     (sized by the queued runs, not by the head's checks) and one `actions/jobs/ID` per queued run past BOUND."""
@@ -35174,7 +35264,8 @@ def straggler_pass(key: str, data: dict, now: float, get: Callable[[str, list[st
     merged = {**data, "queuedJobs": jobs}
     if isinstance(store.get("runs"), list):
         merged.update(queuedRuns=store["runs"], queuedRunsCount=store.get("count", -1), queuedRunsAt=store.get("at"))
-    want_list, want_jobs = straggler_wants(merged, now, bound)
+    # READ_BOUND (a landable wait: 0) reads a queued run's job sooner, for its workflow's name; the notices keep BOUND
+    want_list, want_jobs = straggler_wants(merged, now, bound if read_bound is None else min(bound, read_bound))
     count = counts_print(data)
     age = now - num(store.get("at"))
     if want_list:
@@ -35616,6 +35707,8 @@ def check_verdict(data: dict, until: str = "green", now: float | None = None,
     (straggler_cut): they are still queued, and run if a runner comes, so the head is not done (hq#13438, hq#13202:
     the cut used to judge the head without them and said success while 7 and 8 of 13 checks were queued)."""
     now = time.time() if now is None else now
+    if until == "landable":
+        return check_verdict(landable_cut(data, now), "done", now, grace, settle)
     if until == "done":
         cut = straggler_cut(data, now)
         if cut is not None:
@@ -36094,6 +36187,11 @@ def summary(key: str, entry: dict | None, until: str = "done", grace: float = RE
         if until in ("done", "merged"):
             cut = straggler_cut(data, now)
             lines += straggler_lines(cut if cut is not None else data, now)
+        if until == "landable":
+            left_out = landable_cut(data, now).get("notWaited") or []
+            if left_out:
+                lines.append(f"  not waited for (advisory, nothing requires them; land-judge does not wait for them "
+                             f"either): {', '.join(sorted(set(left_out)))}")
         # Required checks first, then real failures before cancelled ones: the capped list leads with what to fix.
         own_failed, inherited_failed = split_inherited(data, groups["failed"], now)
         bad = sorted(own_failed, key=lambda c: (marked and not c.get("required"),
@@ -37618,7 +37716,8 @@ def run_unconfirmed(entry: dict | None, since: float, now: float) -> bool:
 # merged (wait_until_chosen) and says it chose that; the land's own stop turns it back into the green wait it would have
 # been (wait_land_ended), so it never outlives the land.
 WAIT_OPEN_PASS = {"green": ("green", "checks passed"), "required": ("green", "required checks passed"),
-                  "done": ("done", "every check finished and passed")}
+                  "done": ("done", "every check finished and passed"),
+                  "landable": ("landable", "every check that can block finished and passed")}
 LAND_WAIT_ACTIVE = frozenset(LAND_STATES) - {"merged", "stopped", "cancelled"}  # a forwarded one runs on its executor
 
 
@@ -37729,17 +37828,19 @@ def wait_step(req: dict, now: float, get: Callable[[str, list[str]], dict] | Non
             req.pop("unseenSince", None)  # the head caught up: a later push counts as pending again
             req.pop("shaHere", None)
     settle = float(req.get("settle", SETTLE_GRACE))
-    if usable and kind == "pr" and until == "done" and data.get("state") == "OPEN":
+    if usable and kind == "pr" and until in ("done", "landable") and data.get("state") == "OPEN":
         try:
             # the queued runs a done wait may end without (straggler_cut), read only once nothing else is unfinished
-            data = straggler_pass(key, data, now, get)
+            data = straggler_pass(key, data, now, get, read_bound=0 if until == "landable" else None)
             entry = {**entry, "data": data}
         except Exception as error:  # noqa: BLE001  a straggler read never stops the wait
             log({"event": "straggler-pass-failed", "key": key, "error": describe(error)})
     result = (verdict(kind, data, until, sha, (entry or {}).get("jobs"), time.time(), grace, f"{owner}/{repo}", settle)
               if usable else None)
-    if result == EXIT_OK and kind == "pr" and until in ("done", "green") and data.get("state") == "OPEN":
+    if result == EXIT_OK and kind == "pr" and until in ("done", "green", "landable") and data.get("state") == "OPEN":
         runs = head_runs_unfinished(key, data, now, get)
+        if runs and until == "landable":
+            runs = landable_runs(runs, landable_cut(data, now))
         if runs is None:
             req["runsUnread"] = True  # held; at the deadline, inconclusive
             result = None
@@ -47134,6 +47235,7 @@ class Parser(argparse.ArgumentParser):
 CHOICE_SYNONYMS = {
     "done": ("checks-done", "checks", "complete", "completed", "finished", "finish", "all-done", "settled",
              "terminal", "ended", "end", "over", "checks-finished", "checks-complete", "ci-done"),
+    "landable": ("land-ready", "can-land", "landable-checks"),  # no merge- words: `merg` stays `merged`
     "green": ("pass", "passed", "passing", "passes", "success", "succeeded", "successful", "ok", "okay",
               "all-green", "checks-green", "checks-pass", "checks-passed", "ci-green", "good"),
     "required": ("req", "required-checks", "requires", "require", "must", "needed", "mandatory",
@@ -47576,14 +47678,16 @@ def parser() -> argparse.ArgumentParser:
                             "by default the summary counts the superseded ones and lists 10 failures")
         if name == "wait":
             until = s.add_mutually_exclusive_group()
-            until.add_argument("--until", choices=("green", "done", "required", "merged"), default=None,
+            until.add_argument("--until", choices=("green", "done", "landable", "required", "merged"), default=None,
                            help="PRs: green (every check passes; fail fast), done (every check finished), "
+                                "landable (done, except that advisory checks nothing requires, unfinished or "
+                                "cancelled, are not waited for and are named), "
                                 "required (only the checks GitHub requires decide; fail fast) or merged; "
                                 "default green, or merged while glaeda land holds a request for the PR (said on "
                                 "stderr; the land's own stop turns it back to green); "
                                 "all but merged exit 4 once the PR conflicts with its base. A synonym or a typo "
                                 "of one (checks-done, passed, merge) runs as it, said on stderr")
-            for word in ("green", "done", "required", "merged"):
+            for word in ("green", "done", "landable", "required", "merged"):
                 until.add_argument(f"--{word}", dest="until", action=ShorthandFlag, nargs=0, const=word,
                                    canonical="`--until {}`", help=f"the same as --until {word}")
             s.add_argument("--timeout", "--wait", dest="timeout", type=seconds, default=WAIT_DEFAULT_TIMEOUT,

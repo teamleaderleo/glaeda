@@ -67,7 +67,7 @@ What --apply installs (templated for the current user):
     ~/.config/glaeda/lan-cache/config.json     on a macOS host with a GitHub Actions runner: glaeda-git-mirror's
                                                source {"schema": 1, "source": "direct"}, written once when absent
     ~/.config/glaeda/update.json               its release ring and source, written once (--ota-ring canary|stable,
-                                               --ota-source teamleaderleo/glaeda|manaflow-ai/glaeda)
+                                               --ota-source teamleaderleo/glaeda|manaflow-ai/glaeda|manaflow-ai/cmux-ci)
     ~/Library/LaunchAgents/com.teamleaderleo.glaeda.{disk-pressure,idle-repair,disk-dedupe,worktree-reclaim,fleet-cas-prune,seed-prefetch,git-mirror,lan-fetch,
                                   idle-warm,idle-fuzz,mini-health,local-guard,update,gh-watch}.plist
     build-host directories and three git defaults, each set only when unset
@@ -264,8 +264,9 @@ INTENT_SOURCES = (REPO / "scripts/intent.py", REPO / "scripts/intent_aliases.jso
 # glaeda-update runs this command from a release; it sets this so setup never unloads the job running it
 UPDATE_ENV = "GLAEDA_UPDATE_RUNNING"
 OTA_RINGS = ("canary", "stable")
-# where glaeda-update downloads releases: the repository, or the Manaflow fleet's read-only mirror of it
-OTA_SOURCES = ("teamleaderleo/glaeda", "manaflow-ai/glaeda")
+# where glaeda-update downloads releases: the repository, the Manaflow fleet's read-only mirror of it, or the private
+# home manaflow-ai/cmux-ci (read through the fleet controller's release proxy; a host with a controller defaults to it)
+OTA_SOURCES = ("teamleaderleo/glaeda", "manaflow-ai/glaeda", "manaflow-ai/cmux-ci")
 # with --hygiene-only, only these preflight failures block: the agents run python3, and on
 # Linux the timers need a systemd user manager
 HYGIENE_BLOCKING = frozenset({"python", "systemdUser"})
