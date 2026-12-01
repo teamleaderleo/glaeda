@@ -26460,6 +26460,37 @@ class GitShimTest(unittest.TestCase):
         other = self.shim("config", "--get-urlmatch", "http.proxy", "https://github.com/", env=env)
         self.assertEqual(other.stdout.strip(), "", other.stderr)
 
+    def test_a_token_fetch_that_fails_direct_tries_the_tunnel_next(self) -> None:
+        # cmux checks-mac, 2026-12-01 04:01-05:22Z (runs 46572748545, 46574703378, 46582166625): github.com direct
+        # disconnected while it built a pull request head's pack on every try, the tunnel was never tried, and
+        # actions/checkout timed out at 10 min on three minis
+        argv, curl_argv, env = self.proxied(curl_exit=0, first_fetch_error="fatal: early EOF")
+        self.git(self.ws, "config", "http.https://github.com/.extraheader", "AUTHORIZATION: basic dG9rZW4=")
+        result = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("this fetch carries the job's token, so it goes direct to github.com", result.stderr)
+        self.assertIn("the next try goes through the tunnel http://127.0.0.1:18434", result.stderr)
+        tries = argv.read_text().splitlines()
+        self.assertEqual(len(tries), 2, tries)
+        self.assertIn("-c http.proxy= -c http.https://github.com/.proxy=", tries[0])
+        self.assertNotIn(".proxy=", tries[1])
+        self.assertTrue(curl_argv.exists())  # the tunnel is probed before its try
+        self.assertTrue((self.temp / f"{hook.GIT_SHIM_LOG}.tunnel").exists())
+        self.assertEqual(self.git(self.ws, "rev-parse", "refs/remotes/origin/main"), self.pr_sha)
+        # actions/checkout's own retry in the same job starts on the tunnel
+        again = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("github.com direct failed earlier in this job", again.stderr)
+        self.assertNotIn(".proxy=", argv.read_text().splitlines()[-1])
+
+    def test_a_token_fetch_that_fails_for_good_is_not_retried_on_the_tunnel(self) -> None:
+        argv, curl_argv, env = self.proxied(curl_exit=0, first_fetch_error="fatal: couldn't find remote ref nope")
+        self.git(self.ws, "config", "http.https://github.com/.extraheader", "AUTHORIZATION: basic dG9rZW4=")
+        result = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("through the tunnel", result.stderr)
+        self.assertEqual(len(argv.read_text().splitlines()), 1)
+
     def test_a_token_fetch_skips_any_loopback_tunnel_not_only_18434(self) -> None:
         # mini-rollout.sh writes 18435 or 18436 when the cp forward is down; the shim matched 18434 alone, so a token
         # fetch rode a dead 18435 tunnel (cmuxterm-hq onboarding-new-person-production job 140667177526, 2026-11-27)
