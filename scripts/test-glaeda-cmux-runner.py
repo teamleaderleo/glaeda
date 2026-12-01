@@ -11779,12 +11779,12 @@ class GateOffTheTailnet(unittest.TestCase):
         self.assertIsNone(self.look(None, None), "no Tailscale CLI, or no answer: never held on a guess")
 
     def test_no_route_to_the_controller_holds_only_while_its_node_is_online(self) -> None:
-        """2026-12-01 ~03:30Z: cmux21-glaeda-13 was on the tailnet by both signals yet had no route to the controller,
-        and took 14 jobs that each failed in fleet-client. The look's controller connect holds it; a controller that
-        is itself down (its node offline) or a probe that cannot say never holds the fleet."""
+        """A runner on the tailnet by both signals yet with no route to the controller takes jobs that each fail in
+        fleet-client. The look's controller connect holds it; a controller that is itself down (its node offline) or
+        a probe that cannot say never holds the fleet."""
         self.assertIsNone(hook.controller_refusal(None, True))
-        self.assertIsNone(hook.controller_refusal("connect timed out after 5 s", False), "a controller that is down")
-        self.assertIsNone(hook.controller_refusal("connect timed out after 5 s", None), "no CLI or not listed")
+        self.assertIsNone(hook.controller_refusal("No route to host", False), "a controller that is down")
+        self.assertIsNone(hook.controller_refusal("No route to host", None), "no CLI or not listed")
         self.assertIn("no route to the build-fleet controller",
                       hook.controller_refusal("No route to host", True) or "")
         no_route = ("No route to host", True)
@@ -11800,8 +11800,10 @@ class GateOffTheTailnet(unittest.TestCase):
         cli = mock.patch.object(hook.os.path, "exists", side_effect=lambda p: p == hook.TAILSCALE_APP)
         with cli, mock.patch.object(hook, "load_cap_controller", return_value="http://100.89.225.106:18765"), \
                 mock.patch.object(hook.subprocess, "run", return_value=status):
-            for error, want in ((socket.timeout(), ("connect timed out after 5 s", True)),
+            for error, want in ((socket.timeout(), (None, None)),
+                                (OSError(errno.ETIMEDOUT, "x"), (None, None)),
                                 (OSError(errno.EHOSTUNREACH, "x"), (os.strerror(errno.EHOSTUNREACH), True)),
+                                (OSError(errno.ENETUNREACH, "x"), (os.strerror(errno.ENETUNREACH), True)),
                                 (ConnectionRefusedError(errno.ECONNREFUSED, "x"), (None, None))):
                 with mock.patch.object(socket, "create_connection", side_effect=error):
                     self.assertEqual(hook.controller_look(), want, error)

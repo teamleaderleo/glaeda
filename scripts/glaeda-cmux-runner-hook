@@ -4987,18 +4987,18 @@ def tailnet_look() -> tuple[str | None, str | None]:
 
 
 # CONTROLLER_NO_ROUTE: a mini whose Tailscale reads Running and routes TAILNET_PROBE_IP into its tunnel can still have
-# no path to the build-fleet controller. 2026-12-01 ~03:30Z: cmux21-glaeda-13 took 14 `cmux ios verify` jobs, and each
-# failed in "Run ./.github/actions/fleet-client" with "runner cmux21-glaeda-13 has no route to the controller (3 tries,
-# URLError)" (cmux job 142375836347); cmux21 was on the tailnet and the controller answered other hosts. The two
-# signals above saw nothing wrong, so the gate kept the listener up. When those two are clear, the same look also opens
+# no path to the build-fleet controller, and a listener there takes jobs whose fleet-client step then fails (the
+# 2026-12-01 ~03:30Z cmux21-glaeda-13 reds read "no route to the controller", though that fetch then labelled every
+# URLError so, timeouts included). When those two are clear, the same look also opens
 # a TCP connection to the controller (load_cap_controller) as this runner's user, the way the job's fleet-client step
 # reaches it. Holding the whole fleet during a controller outage must stay impossible, so a failed connect holds only
-# when it is a no-route failure (a timeout, EHOSTUNREACH, ENETUNREACH; never ECONNREFUSED, which proves a route) and
+# when the OS answers no route (EHOSTUNREACH, ENETUNREACH; never a timeout, which a slow or busy controller also gives,
+# and never ECONNREFUSED, which proves a route) and
 # this mini's own Tailscale lists the controller's node Online, so the controller is up and the path from here is
 # what is broken. Any other answer (no CLI, the node offline or not listed, a controller off the tailnet's 100.64/10)
 # never holds. It shares the tailnet look's GATE_TAILNET_CONFIRM count and its GLAEDA_RUNNER_GATE_TAILNET=off switch.
 CONTROLLER_REACH_S = 5.0
-CONTROLLER_NO_ROUTE_ERRNOS = (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT)
+CONTROLLER_NO_ROUTE_ERRNOS = (errno.EHOSTUNREACH, errno.ENETUNREACH)
 
 
 def controller_refusal(failure: str | None, online: bool | None) -> str | None:
@@ -5027,9 +5027,7 @@ def controller_look() -> tuple[str | None, bool | None]:
     try:
         socket.create_connection((host, port), timeout=CONTROLLER_REACH_S).close()
         return None, None
-    except socket.timeout:
-        failure = f"connect timed out after {CONTROLLER_REACH_S:g} s"
-    except OSError as error:
+    except OSError as error:  # socket.timeout too: no errno here, never held
         if error.errno not in CONTROLLER_NO_ROUTE_ERRNOS:
             return None, None
         failure = os.strerror(error.errno) if error.errno else type(error).__name__
