@@ -295,8 +295,9 @@ jobs:
       - name: Move canary to the newest release
         run: |
           set -euo pipefail
-          # Releases of later pushes may be newer than this run's commit.
-          git fetch --quiet origin main
+          # Releases of later pushes may be newer than this run's commit. The checkout keeps no credential, and a
+          # private repository's fetch needs one: gh hands git the job token for this one command only.
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --quiet origin main
           main=$(git rev-parse FETCH_HEAD)
           mkdir -p channels
           if ! gh release view ota-channels >/dev/null 2>&1; then
