@@ -18,6 +18,12 @@ impl Drop for ChildGuard {
     }
 }
 
+/// libproc reports a vanished PID as ESRCH ("errno = 3, message = 'No such
+/// process'"); only that error means the managed runner reaped the child.
+fn child_is_gone(err: &str) -> bool {
+    err.contains("errno = 3,") || err.contains("No such process")
+}
+
 fn fixture(root: &Path, id: &str) -> RunnerEnrollmentReceipt {
     fs::create_dir_all(root.join("_diag")).expect("diag");
     fs::write(root.join(".glaeda-cmux-runner"), format!("{id}\n")).expect("marker");
@@ -79,24 +85,41 @@ fn libproc_worker_busy_and_open_identity_are_independent() {
     );
     assert!(worker.0.try_wait().unwrap().is_none());
     let pid = worker.0.id() as i32;
-    let observed_path = libproc::libproc::proc_pid::pidpath(pid).unwrap();
-    assert_eq!(
-        PathBuf::from(&observed_path),
-        worker_path,
-        "actual pidpath={observed_path:?}"
-    );
-    let info =
-        libproc::libproc::proc_pid::pidinfo::<libproc::libproc::bsd_info::BSDInfo>(pid, 0).unwrap();
-    assert_eq!(info.pbi_uid, rustix::process::geteuid().as_raw());
+    // Managed runners may reap a disposable child at any moment, even
+    // between spawn and the first libproc read (job 142476524011: pidpath
+    // returned errno 3). A reaped child is not a fixture failure: skip the
+    // identity asserts and require the fail-closed observation below. Any
+    // other libproc error still fails the test.
+    let mut reaped = false;
+    match libproc::libproc::proc_pid::pidpath(pid) {
+        Ok(observed_path) => assert_eq!(
+            PathBuf::from(&observed_path),
+            worker_path,
+            "actual pidpath={observed_path:?}"
+        ),
+        Err(err) if child_is_gone(&err) => reaped = true,
+        Err(err) => panic!("pidpath({pid}): {err}"),
+    }
+    if !reaped {
+        match libproc::libproc::proc_pid::pidinfo::<libproc::libproc::bsd_info::BSDInfo>(pid, 0) {
+            Ok(info) => assert_eq!(info.pbi_uid, rustix::process::geteuid().as_raw()),
+            Err(err) if child_is_gone(&err) => reaped = true,
+            Err(err) => panic!("pidinfo({pid}): {err}"),
+        }
+    }
     let policy = Policy::new(MIN_RUNNER_LOG_RECLAIM_IDLE_SECONDS, 4).unwrap();
     let busy = observe(&first, &first_receipt, policy).unwrap();
+    if reaped {
+        assert_eq!(busy.process.busy_processes_observed, 0, "{busy:?}");
+    }
     if busy.process.busy_processes_observed > 0 {
         assert_eq!(busy.items[0].reason, "runner_process_busy", "{busy:?}");
         assert_eq!(busy.process.busy_processes_observed, 1, "{busy:?}");
     } else {
-        // Managed runners may reap disposable children. The direct pidpath
-        // and UID assertions above still prove the fixture; after reaping,
-        // the observer must fail closed rather than claim a busy veto.
+        // Managed runners may reap disposable children. When the child was
+        // still live, the direct pidpath and UID assertions above proved the
+        // fixture; after reaping, the observer must fail closed rather than
+        // claim a busy veto.
         assert!(!busy.complete, "{busy:?}");
         assert_eq!(busy.items[0].decision, ItemDecision::Unknown, "{busy:?}");
     }
