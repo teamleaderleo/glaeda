@@ -7332,11 +7332,22 @@ go_direct() {  # $1: why. This attempt, the rest and the job's later git calls s
 if [ -n "$proxy" ] && [ -s "$log.direct" ]; then
   route=(-c "http.proxy=" -c "http.https://github.com/.proxy=")
   say "the github.com proxy $proxy failed earlier in this job ($(tail -1 "$log.direct")); going direct to github.com"
+elif [[ $proxy == "$tunnel"* ]] && [ -s "$log.tunnel" ]; then
+  # a token's direct fetch failed earlier in this job (go_tunnel): actions/checkout's own retry takes the tunnel too
+  say "github.com direct failed earlier in this job ($(tail -1 "$log.tunnel")); this fetch goes through the tunnel $proxy"
 elif [[ $proxy == "$tunnel"* ]] && [ "$kind" != submodule ] && authed; then
   # not a submodule update: its clones are other repositories, with no token, and -c reaches them
   route=(-c "http.proxy=" -c "http.https://github.com/.proxy=")
+  token_direct=1
   say "this fetch carries the job's token, so it goes direct to github.com (the tunnel $proxy is for anonymous fetches)"
 fi
+go_tunnel() {  # $1: why. A token's direct fetch failed: the next tries, and the job's later github.com git calls,
+  # take the tunnel (the reverse of go_direct; its mark in RUNNER_TEMP reaches actions/checkout's own retry)
+  route=()
+  token_direct=
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $1" >> "$log.tunnel" 2>/dev/null
+  say "github.com direct $1; the next try goes through the tunnel $proxy"
+}
 probe_proxy() {  # one CONNECT through the proxy, bounded; any HTTP answer from github.com means the path works
   [ -n "$proxy" ] && [ ${#route[@]} -eq 0 ] && command -v curl >/dev/null 2>&1 || return 0
   curl -sS -o /dev/null --head -m "$probe_s" -x "$proxy" https://github.com/ 2>/dev/null && return 0
@@ -7449,6 +7460,13 @@ while :; do
   if [ -n "$ctl_ok" ] && [ -n "$refused" ]; then
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) direct exit $rc${stopped:+, stopped at $bound s}" >> "$log.ctl" 2>/dev/null
     from_ctl
+  fi
+  # if the controller's proxy did not serve it either:
+  # cmux checks-mac, 2026-12-01 04:01-05:22Z (runs 46572748545, 46574703378, 46582166625 on glaeda-10, -1, -13):
+  # github.com direct disconnected or went silent while it built the pack of a pull request's head, every try, and
+  # nothing tried another path until actions/checkout's 10 min step timeout. A token's fetch is allowed on the tunnel.
+  if [ -n "$token_direct" ] && [ -n "$refused" ] && [ "$try" -lt "$tries" ]; then
+    go_tunnel "failed this attempt (exit $rc${stopped:+, stopped at $bound s})"
   fi
   if [ -z "$refused" ] || [ "$try" -ge "$tries" ]; then
     say "github.com git fetches this job: $(count); this one failed (exit $rc)"
@@ -9576,7 +9594,7 @@ def simulator_host(state_dir: Path) -> bool:
 
 
 def step_fits(capacity_dir: Path, total: int, compile_slots: int, roots: int, host_lock: str, reservation: str,
-              state_dir: Path, now: float) -> list[str] | Unknown:
+              state_dir: Path, now: float, why_out: dict[str, str] | None = None) -> list[str] | Unknown:
     """The STEP_CLASSES this mini could admit right now, or UNKNOWN when an admission held admission.lock
     throughout. The listener gate's probe (mini_full): the host is not the fleet's (host_held) and no fleet
     build waits for it (host_waiters, which admission refuses for too, so a worker never leases a step it
@@ -9585,10 +9603,25 @@ def step_fits(capacity_dir: Path, total: int, compile_slots: int, roots: int, ho
     free copy of each token are free (an idle catch-up's locks count as free: it yields them to the next job), and
     no job admitted here waits for one of those tokens (CAPACITY_WAIT: it goes first), nor for units it could take
     now or has waited STEP_BACKFILL_S for (STEP_BACKFILL: a step takes units a waiter cannot use). The units an idle gui
-    runner reserves (GUI_RESERVE) are not free to a step."""
-    if total <= 0 or host_drain(Path.home(), now) or host_held(host_lock, reservation, now, state_dir) \
-            or host_waiters(host_lock, state_dir):
+    runner reserves (GUI_RESERVE) are not free to a step.
+    why_out, when given, gets each class left out and the one term that left it out (FITS_WHY): the controller's
+    "ledger has no simulator room (runners' hook: its units beside PR jobs, or no simulator copy under its measured
+    line)" could not say which, so 10 busy minis' refusals (2026-12-01 05:0xZ, 116 simulator steps queued, oldest
+    7 h past their SLO) named no term to fix."""
+    why = why_out if why_out is not None else {}
+
+    def nothing(term: str) -> list[str]:
+        why.update({klass: term for klass in STEP_CLASSES})
         return []
+
+    if total <= 0:
+        return nothing("no capacity units")
+    if host_drain(Path.home(), now):
+        return nothing("host drain")
+    if host_held(host_lock, reservation, now, state_dir):
+        return nothing("host held (fleet host lock or reservation)")
+    if host_waiters(host_lock, state_dir):
+        return nothing("a fleet build waits for the host lock")
     try:
         admission: int | None = open_ledger(capacity_dir / "admission.lock", os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
@@ -9622,24 +9655,46 @@ def step_fits(capacity_dir: Path, total: int, compile_slots: int, roots: int, ho
         mem_left = mem_free(capacity_dir, mem_total, yielding=yielding)
         for klass in STEP_CLASSES:
             if klass == SIMULATOR_STEP_CLASS and not simulators:
+                why[klass] = "not a simulator host"
                 continue
             cost = STEP_COST_CLASS.get(klass, klass)
             step_need, tokens = class_need(cost), CLASS_COST[cost][1]
             need = min(step_need.cores, total)
-            if units < need + reserve_for(reserved, need, total) or waited & set(tokens):  # fair_turn
+            held_back = reserve_for(reserved, need, total)
+            if units < need + held_back:  # fair_turn
+                why[klass] = f"units: {units} of {total} free < {need} needed + {held_back} reserved"
+                continue
+            if waited & set(tokens):
+                why[klass] = f"a waiting job wants {', '.join(sorted(waited & set(tokens)))}"
                 continue
             step_mem = min(mem_chunks(step_need.mib), mem_total)
             if mem_left < step_mem:  # CAPACITY_ARITHMETIC: its RAM too
+                why[klass] = f"memory: {mem_left} of {mem_total} chunks free < {step_mem} needed"
                 continue
-            if step_backfill_refusal(waiters, units, mem_left, need, step_mem, now):  # STEP_BACKFILL
+            if backfill := step_backfill_refusal(waiters, units, mem_left, need, step_mem, now):  # STEP_BACKFILL
+                why[klass] = f"backfill: {backfill}"
                 continue
             # SIM_DYNAMIC: a simulator copy past the first fits only with headroom for it, as take_capacity admits it
             copies = {"persistent-dd": max(1, compile_slots), "root": max(1, roots),
                       SIM_TOKEN: sim_copies(capacity_dir)}
-            if all(any(free((f"root-{c + 1}" if token == "root" else token if c == 0 else f"{token}-{c}") + ".token")
-                       and not (token == SIM_TOKEN and sim_copy_room(c, step_need.mib, capacity_dir))
-                       for c in range(copies.get(token, 1))) for token in tokens):
-                fits.append(klass)
+            missing = []
+            for token in tokens:
+                terms = []
+                for c in range(copies.get(token, 1)):
+                    name = f"root-{c + 1}" if token == "root" else token if c == 0 else f"{token}-{c}"
+                    if not free(name + ".token"):
+                        terms.append(f"{name} taken")
+                    elif token == SIM_TOKEN and (room := sim_copy_room(c, step_need.mib, capacity_dir)):
+                        terms.append(f"{name}: {room}")
+                    else:
+                        terms = []
+                        break
+                if terms or not copies.get(token, 1):
+                    missing.append(f"{token} ({'; '.join(terms) or 'no copies: simulators off'})")
+            if missing:
+                why[klass] = "token: " + ", ".join(missing)
+                continue
+            fits.append(klass)
         return fits
     finally:
         if admission is not None:
@@ -18895,14 +18950,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.phase == "fits":
         why = step_refusal() or host_drain(Path.home(), time.time())
+        fits_why: dict[str, str] = {}
         fits = [] if why else step_fits(args.capacity_dir, args.capacity_units, args.compile_slots,
                                         args.canonical_roots, args.host_lock, args.reservation, args.state_dir,
-                                        time.time())
+                                        time.time(), fits_why)
         unknown = isinstance(fits, Unknown)
         answer: dict[str, Any] = {"schema": STEP_FITS, "fits": [] if unknown else fits, "unknown": unknown,
                                   # whether simulator steps belong here at all, apart from room now: the build worker
                                   # advertises its simulator label by it, so a taken token reads as "no room"
                                   "simulator_host": simulator_host(args.state_dir)}
+        if fits_why and not unknown:
+            answer["why"] = {k: v[:300] for k, v in fits_why.items()}  # FITS_WHY: the term per class left out
         if why:
             answer["refusal"] = why[:2000]  # every tool, with its paths
             print(f"{PREFIX}: fits: {why}", file=sys.stderr, flush=True)
