@@ -102,6 +102,7 @@ STAGED = ("glaeda-cmux-runner", "glaeda-cmux-runner-hook", "glaeda_fleet_labels.
 PROMOTION_ADMIT = "glaeda-promotion-admit"
 REMOTE_DIR = "glaeda-runner"
 SOURCE_STAMP = ".glaeda-source.json"  # glaeda-cmux-runner script_source reads it
+COMMIT_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")  # a stamp's commitTime, UTC
 DEFAULT_REPO = "manaflow-ai/cmux"
 DEFAULT_MANIFEST = Path.home() / ".config/glaeda/mini-fleet.json"
 WORKLOAD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -582,10 +583,10 @@ def source_stamp() -> dict[str, Any] | None:
     except (OSError, ValueError, AttributeError):
         pass
     code, out, _ = run(["env", "TZ=UTC", "git", "-C", os.fspath(SCRIPT_DIR.parent), "log", "-1",
-                          "--format=%H %cd", "--date=format-local:%Y-%m-%d"], 30)  # UTC, like release tags
+                          "--format=%H %cd", "--date=format-local:%Y-%m-%dT%H:%M:%SZ"], 30)  # UTC, like release tags
     parts = out.split() if code == 0 else []
-    if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{40}", parts[0]):
-        return {"by": "glaeda-cmux-runner-fleet", "date": parts[1], "source": parts[0]}
+    if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{40}", parts[0]) and COMMIT_TIME_RE.fullmatch(parts[1]):
+        return {"by": "glaeda-cmux-runner-fleet", "date": parts[1][:10], "source": parts[0], "commitTime": parts[1]}
     return None
 
 
@@ -674,12 +675,13 @@ def stamp_for(head: str | None) -> dict[str, Any] | None:
 
 
 def head_stamp(head: str) -> dict[str, Any] | None:
-    """The stamp for the commit the guard checked: its UTC commit day, like source_stamp's git branch."""
+    """The stamp for the commit the guard checked: its UTC commit day and time (commitTime orders two stamps of one
+    day, glaeda-cmux-runner older_than_staged), like source_stamp's git branch."""
     code, out, _ = run(["env", "TZ=UTC", "git", "-C", os.fspath(SCRIPT_DIR.parent), "log", "-1", "--format=%cd",
-                        "--date=format-local:%Y-%m-%d", head], 30)
-    day = out.strip()
-    return {"by": "glaeda-cmux-runner-fleet", "date": day, "source": head} if code == 0 and re.fullmatch(
-        r"\d{4}-\d{2}-\d{2}", day) else None
+                        "--date=format-local:%Y-%m-%dT%H:%M:%SZ", head], 30)
+    when = out.strip()
+    return {"by": "glaeda-cmux-runner-fleet", "date": when[:10], "source": head, "commitTime": when} if (
+        code == 0 and COMMIT_TIME_RE.fullmatch(when)) else None
 
 
 def host_source(member: str, head: str | None, on_main: bool = False) -> dict[str, Any]:

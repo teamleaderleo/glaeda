@@ -5968,6 +5968,56 @@ def controller_green_rollup(doc: object, sha: str) -> list[dict] | None:
     return nodes
 
 
+# LAND_ROLLUP_SETTLED (2026-12-01). LAND_ROLLUP_READY judges a checks wait at once only on a head the controller calls
+# all green, and every cmux head carries a context that is never green while it lands: the HQ advisory status
+# `next-autoland / verdict` (pending for hours: "did not judge this head within 60m"), a cancelled `warn` or
+# `risk evidence` run, a base-red `pr pipeline / linux` land_judge excuses. So the fast path almost never fired: on
+# the land host, 2026-11-22..30, of 123 merged cmux PRs with a judgment before their last check finished, 5 were judged
+# on the check-completed event and 2 on a green rollup; 23 waited for their wait's timer (checks_woke, a median
+# 20.1 min after the last check, p90 42 min) and 46 for the copy's re-read (fp_moved, 4.7 min, p90 17 min).
+# All five timer-woken heads read back (cmux#70755, #59158, #61023, #62216, #63578) held `next-autoland / verdict`
+# pending. land_judge never waits for it (engine.py ADVISORY_STATUS_PREFIXES, OWN_STATUSES) nor for an unfinished
+# advisory run (advisory_unfinished). A settled head is one where nothing land_judge waits for is unfinished, red or
+# not: the queue asks land_judge then, on its own live read (LAND_EVENT_LIVE), and land_judge decides. It is a
+# trigger only, never a snapshot: controller_green_rollup alone is ever handed to land_judge as its rollup.
+LAND_SETTLED_STATUS_PREFIXES = ("next-autoland / ",)  # land_judge ADVISORY_STATUS_PREFIXES
+LAND_SETTLED_OWN_STATUSES = frozenset({"land-judge", "merge-hold"})  # land_judge OWN_STATUSES: its output, not input
+
+
+def controller_settled(doc: object, sha: str) -> bool | None:
+    """Whether the controller rollup DOC of SHA says nothing land_judge waits for is still unfinished there
+    (LAND_ROLLUP_SETTLED): True when every check run's newest attempt (per app, suite and name) has completed, whatever
+    its conclusion, except one still queued or running whose name is advisory (LANDABLE_ADVISORY), and no commit status
+    is pending except an HQ advisory one (LAND_SETTLED_STATUS_PREFIXES) or land_judge's own. False when another is
+    unfinished; None when the rollup cannot say (incomplete, another commit's, empty, a malformed entry)."""
+    if not isinstance(doc, dict) or doc.get("complete") is not True or str(doc.get("sha") or sha).lower() != sha:
+        return None
+    runs = (doc.get("check_runs") or {}).get("check_runs") if isinstance(doc.get("check_runs"), dict) else None
+    statuses = (doc.get("status") or {}).get("statuses") if isinstance(doc.get("status"), dict) else None
+    if not isinstance(runs, list) or not isinstance(statuses, list) or not runs + statuses:
+        return None
+    newest: dict[tuple, dict] = {}
+    for run in runs:
+        if not isinstance(run, dict) or not isinstance(run.get("id"), int) or not isinstance(run.get("name"), str):
+            return None
+        suite = run.get("check_suite") if isinstance(run.get("check_suite"), dict) else {}
+        app = run.get("app") if isinstance(run.get("app"), dict) else {}
+        key = (app.get("slug"), suite.get("id"), run["name"])
+        if key not in newest or run["id"] > newest[key]["id"]:
+            newest[key] = run
+    for run in newest.values():
+        if run.get("status") != "completed" and not LANDABLE_ADVISORY.search(run["name"]):
+            return False
+    for st in statuses:
+        if not isinstance(st, dict) or not isinstance(st.get("context"), str):
+            return None
+        context = st["context"]
+        if str(st.get("state") or "").lower() in ("pending", "expected", "") \
+                and not context.startswith(LAND_SETTLED_STATUS_PREFIXES) and context not in LAND_SETTLED_OWN_STATUSES:
+            return False
+    return True
+
+
 def suites_path(root: str, sha: str) -> str:
     return f"{root}/commits/{sha}/check-suites?per_page={PR_REST_SUITE_PAGE}"
 
@@ -11412,7 +11462,25 @@ class Daemon:
         is not stopped (and they did not just come from it); the rest go first next tick."""
         came = {e["key"] for e in spilled}
         if self.mode("graphql") == "stop":
-            return self.defer(left, f"REST {self.rest_hold()} and GraphQL is stopped (under its reserve)")
+            # The login's stop holds the login's reads only: what an App's GraphQL answers goes there this tick
+            # (batched lets an App chunk past the login's stop). read_rest hands over everything after the first
+            # entry it could not admit, so one watch no App serves (or one benched node) deferred every App-servable
+            # PR behind it. A land host, 2026-12-01 00:00Z: "344 pr reads deferred ... the login's REST latch holds
+            # until 00:07:59Z" while the host's App pools had their hour. Leo: "we litearlly have 20 fuckign quota
+            # goblis. how are our calls not getting shimed".
+            on_app: list[dict] = []
+            for kind in ("pr", "comment", "run", "head"):
+                mine = [e for e in left if e["key"].startswith(kind + ":") and e["key"] not in came]
+                picked = self.app_eligible_by_owner(kind, mine, "graphql") if mine else []
+                if picked:
+                    log({"event": "fallback", "to": "graphql-app", "kind": kind, "entries": len(picked)})
+                    on_app += picked
+                    self.defer(self.batched(kind, picked, self.graphql_fetch[kind]),
+                               f"REST {self.rest_hold()} and the App's GraphQL stopped partway")
+            sent = {e["key"] for e in on_app}
+            rest = [e for e in left if e["key"] not in sent]
+            return self.defer(rest, f"REST {self.rest_hold()} and GraphQL is stopped (under its reserve)") \
+                if rest else None
         held = [e for e in left if e["key"] in came]
         for kind in ("pr", "comment", "run", "head"):
             mine = [e for e in left if e["key"].startswith(kind + ":") and e["key"] not in came]
@@ -11775,7 +11843,7 @@ class Daemon:
                                         settle=self.land_settle,
                                         feed_quiet=self.land_feed_quiet, read_room=self.land_read_room,
                                         feed_done=self.land_feed_done, checks_done=self.land_checks_done,
-                                        rollup_nodes=self.land_rollup_nodes)
+                                        rollup_nodes=self.land_rollup_nodes, rollup_settled=self.land_rollup_settled)
         if executor is not None:
             self.land_queue.dispatch_forwards(executor)
             return
@@ -12520,8 +12588,13 @@ class Daemon:
                 to_rest += chunk
                 continue
             on_app = bool(self.app_entries_eligible(kind, chunk, "graphql"))
-            if (self.mode("graphql") == "stop" and not on_app) or self.gql_down():
+            if self.gql_down():
                 return to_rest + chunk + [e for c in queue for e in c]
+            if self.mode("graphql") == "stop" and not on_app:
+                # Only this chunk has nowhere to go: one an App answers, queued behind it, still goes this tick (the
+                # chunks are one repository each, so one repo with no App used to hand every App chunk back unread).
+                to_rest += chunk
+                continue
             # The pace is the login's (gql_minute_points counts no App point), so a chunk the App answers is never
             # held by it. One host, 2026-11-22: every PR batch went on the App (12,500 an hour, under 5% spent) while
             # the login's head and check-page queries filled the minute, and 1,242 PR reads sat deferred behind
@@ -14592,7 +14665,17 @@ class Daemon:
             # the room controller_rollup_doc asks for: a pass left too little for one rollup ask defers the row (asked
             # next pass, not cached), never caches the None the doc read would return
             raise LandRollupDeferred(sha)  # this pass's LAND_ROLLUP_BUDGET is spent: asked next pass, not cached
-        return controller_green_rollup(self.controller_rollup_doc(f"/repos/{owner}/{repo}", sha), sha)
+        doc = self.controller_rollup_doc(f"/repos/{owner}/{repo}", sha)
+        settled = getattr(self, "land_settled", None)
+        if settled is None or len(settled) > 4096:
+            settled = self.land_settled = {}
+        settled[(key, sha)] = controller_settled(doc, sha)  # the same answer, no second ask (land_rollup_settled)
+        return controller_green_rollup(doc, sha)
+
+    def land_rollup_settled(self, key: str, sha: str) -> bool | None:
+        """controller_settled of the rollup land_rollup_nodes last asked for KEY at SHA (LAND_ROLLUP_SETTLED), taken
+        once; None when it asked none."""
+        return (getattr(self, "land_settled", None) or {}).pop((key, str(sha or "").lower()), None)
 
     @contextlib.contextmanager
     def land_controller_budget(self) -> Iterator[None]:
@@ -17659,9 +17742,13 @@ LAND_WAIT_KINDS = frozenset({"wait_pr", "wait_run"})
 # fingerprint -- is the queue working as designed when a bound ran out, and redundant only when it was a change the
 # verdict provably does not depend on. Counting the two together read as waste and invited a hold that would have
 # delayed every recovery (hq#15832 Fix 120: 171 unmoved judgments, 161 of them a bound running out).
+# Judgments an event asked for, which land_judge makes on its own live read with no snapshot wait (judge). Measured on
+# the land host, 2026-11-22..30: 74 of 769 event judgments sat in a snapshot wait first (snapshot_wait to snapshot_missing:
+# p50 192 s, p90 283 s), the wait that LAND_SNAPSHOT_WAIT bounds for timer and copy judgments, which stay as they are.
+LAND_EVENT_LIVE = frozenset({"checks_done", "rollup_settled"})
 LAND_JUDGE_WHY = frozenset({"queued", "woke", "no_data", "repin", "head_moved", "head_timeout", "checks_woke",
                             "run_done", "comment_seen", "reran", "fp_moved", "data_seen", "stuck_carry", "checks_done",
-                            "rollup_ready", ""})
+                            "rollup_ready", "rollup_settled", ""})
 LAND_JUDGE_DUE = frozenset({"queued", "woke", "no_data", "repin", "head_timeout", "checks_woke", "stuck_carry"})
 LAND_WAIT_STUCK = 4 * 3600.0
 # The rest of the waits land_judge names never count toward LAND_STREAK_STOP either: a review still running
@@ -17918,6 +18005,51 @@ def land_base_update_unnamed(code: str, reason: str) -> bool:
     PR's own files. Its force and stock need then do not lift the once-per-land rule."""
     return (code == "base_update" and land_base_update_once()
             and not LAND_BASE_UPDATE_OWN_FILES.search(str(reason or "")))
+
+
+# The one base merge is spent at any head that is itself a merge, not only at the head this row's own update made.
+# manaflow-ai/cmux#70128, 2026-12-01: the land merged the base at 02:02Z (2b721c08), a merge of the base no step of
+# this row sent came at 03:19Z (3b5d2789, first parent 2b721c08), and at 03:55Z the row judged 3b5d2789 not_run (a
+# check cancelled, no check named as needing a newer base) and merged the base a third time (f9e9d5f6): each merge a
+# new head whose whole CI ran again. The row had been handed off again at 2b721c08, so its updatedHead never named
+# that chain and LAND_UPDATE_ONCE never read it. A head whose read shows two parents is a base merge already, whoever
+# made it: an unnamed update there stops update_again_unnamed as at the row's own head, but only for a refusal code
+# another base merge cannot change (LAND_MERGE_HEAD_REPEATS): not_run is a check the route skipped on a base-merge
+# head, and the next base-merge head skips it again (#70128 at f9e9d5f6 judged not_run once more). Any other code at
+# a merge head goes on: a replay of 15 such updates, 11-24..11-27, found 4 that merged on the head they made (cancelled,
+# checks_running, base_update), so stopping those turns a working land into a hand-run one. A named need, a
+# non-stock force, a refusal that named the step and a base_update whose reason names the PR's own files go on as
+# before. GLAEDA_LAND_MERGE_HEAD_ONCE=0 restores the row-only rule. Detector: test-glaeda-gh.py
+# LandTest.test_an_unnamed_update_at_a_base_merge_another_writer_made_stops_by_name
+LAND_MERGE_HEAD_REPEATS = frozenset({"not_run"})
+
+
+def land_merge_head_once() -> bool:
+    return os.environ.get("GLAEDA_LAND_MERGE_HEAD_ONCE", "1").strip() != "0"
+
+
+def land_update_again_kind(e: dict, head: str, data: dict | None) -> str:
+    """Why an update at HEAD would be a second base merge for land row E: "own" when HEAD is the head this row's own
+    update made (updatedHead), "merge" when the cache's read of HEAD (DATA) shows a two-parent commit (a base merge
+    another writer, or an earlier row, made), else ""."""
+    if not head:
+        return ""
+    if head == e.get("updatedHead"):
+        return "own"
+    if not land_merge_head_once() or str((data or {}).get("headRefOid") or "").lower() != str(head).lower():
+        return ""
+    parents = (data or {}).get("headParents")
+    return "merge" if isinstance(parents, list) and len(parents) == 2 else ""
+
+
+# Every update this queue sends is kept on its row (ownUpdates, the newest LAND_OWN_UPDATES_KEEP) and in the land
+# outcome a forwarding host and the ledger read (land_outcome_row "updates"): the head it replaced, the judgment's
+# code and reason, the needs it named, whether that head's checks were all green, and whether it was a second merge.
+# Before, the outcome carried only the last verdict's code and step, so "the queue replaced a green head with its own
+# base merge" could not be counted or read back (cmux#70128's three merges left no reason). Counted per day as
+# update_sent, update_again and update_again_green (land status).
+LAND_OWN_UPDATES_KEEP = 10
+LAND_OWN_UPDATES_SHOWN = 5
 
 
 # A stale merge is never replayed, at this land's own head too (gcp-agent-lane-1/coord-successor, 2026-11-26: "on a
@@ -18551,6 +18683,14 @@ LAND_REBUILT_DRIVERS = {
 LAND_REBUILT_WAIT = 3600.0  # one 30-min coalesce window of the catch-up, its 20-min job, and slack
 LAND_UNION_URL = "https://github.com/{repo}.git"
 LAND_MERGE_OWNERS = frozenset({"manaflow-ai", "teamleaderleo"})
+# LAND_PIN_SKEW_REPIN: land_judge's pin_skew refusal (a leo-workspace head that merged with main breaks a frozen pin
+# main changed after the PR's base) is a hash of a file main moved, so it is mechanical: the queue merges main into
+# the head here (base_merge_first, kind "pin_skew": union_plan), recomputes each machines/twins/NAME.json "sha256"
+# that no longer matches tools/NAME in the merged tree (union_repin), and pushes it as the base merge; ws-check then
+# runs on the new head. Leo, 2026-12-01: "stop stopping on arbitaryry bulhit" (lw#16906 and #17303 and a third PR
+# stopped pin_skew three times in 12 h, each a hand merge and repin). The review gate stays where the pin is one:
+# a PR whose own edit of a pinned file or its pin conflicts with main's, or a merge with no pin left to repin, keeps
+# the stop ("pin_skew") with the conflicted files and hunks, for its owner to resolve.
 LAND_UNION_DEADLINE = 120.0
 # The push of a base merge this queue made (union_push) runs the host's pre-push hook, and leo-workspace
 # tools/git-hooks/pre-push gives pr-owner's GitHub read up to PR_OWNER_CAP (150 s) before it lets the push through: a
@@ -21037,6 +21177,7 @@ class LandQueue:
                  feed_done: Callable[[str, str], float | None] | None = None,
                  checks_done: Callable[[str, str], bool | None] | None = None,
                  rollup_nodes: Callable[[str, str], list[dict] | None] | None = None,
+                 rollup_settled: Callable[[str, str], bool | None] | None = None,
                  create_pause: Callable[[float], float] = land_create_pause_until,
                  settle: Callable[[str, str, float], None] | None = None) -> None:
         # (key, merge sha, when) -> write MERGED into the PR's cache entry at this queue's own merge (LAND_MERGE_SETTLES_CACHE)
@@ -21046,6 +21187,9 @@ class LandQueue:
         # (key, head) -> the controller's green rollup of the head as land_judge's nodes, else None (LAND_ROLLUP_JUDGE)
         self.rollup_nodes = rollup_nodes or (lambda key, sha: None)
         self.rollup_seen: dict[tuple[str, str], tuple[float, list[dict] | None]] = {}
+        # (key, head) -> whether the rollup rollup_nodes just asked is settled (LAND_ROLLUP_SETTLED); kept beside it
+        self.rollup_settled = rollup_settled or (lambda key, sha: None)
+        self.settled_seen: dict[tuple[str, str], bool | None] = {}
         # (key, head) -> when the feed last said a check finished at the head, and whether the controller's rollup
         # shows every check run there completed (LAND_EVENT_JUDGE). None: no feed here, so no event judges.
         self.feed_done = feed_done or (lambda key, sha: None)
@@ -24287,7 +24431,10 @@ class LandQueue:
                     log({"event": "land-unlabel-kept", "key": key, "added": added, "ended": ended})
                     continue
                 argv = land_unlabel_args(str(e["repo"]), str(e["number"]), self.broker_client())
-                got = self.call([gh, *argv], LAND_GH_DEADLINE, None)
+                # The row's lane, as every land write names one: a lane VM's lane-gh refuses a lane-less pr_edit before
+                # the broker sees it ("lease acquisition requires a lane session"). Sent with none, a lane VM's queue failed
+                # every removal (2026-12-01; the stored why kept only the error's tail, lane-gh's tool list). Detector: test_unlabel_on_a_lane_vm_names_the_rows_lane.
+                got = self.call([gh, *argv], LAND_GH_DEADLINE, None, extra=self.lane_env(e))
                 said = f"{got.stderr or ''} {got.stdout or ''}"
                 gone = got.returncode == 0 or "404" in said or "Label does not exist" in said
                 with self.lock:
@@ -25287,6 +25434,13 @@ class LandQueue:
                     self.count("rollup_ready")
                     self.history(e, "rollup_ready", head=head[:12])
                     self.save(e)
+            elif kind == "pr" and self.rollup_settled_ready(e, head):
+                # not green, but nothing land_judge waits for is unfinished (LAND_ROLLUP_SETTLED): it judges live now
+                if self.judge(e, head, fp, counts=False, why="rollup_settled"):
+                    e["rollupReady"] = {"head": head, "at": self.now}
+                    self.count("rollup_settled")
+                    self.history(e, "rollup_settled", head=head[:12])
+                    self.save(e)
             elif kind != "pr" or w.get("sha") != head:
                 self.wait_running(e, head, fp)
             elif w.get("rerun"):
@@ -25669,6 +25823,21 @@ class LandQueue:
             return False
         return self.rollup_green(e["key"], head) is not None
 
+    def rollup_settled_ready(self, e: dict, head: str) -> bool:
+        """rollup_ready's ask, for a head the controller does not call green but whose rollup is settled: nothing
+        land_judge waits for is unfinished there (LAND_ROLLUP_SETTLED). The same bounds: once per head per
+        LAND_VERDICT_KEEP (rollupReady), and only after the feed showed something for the PR since the last verdict.
+        No ask of its own: it reads what rollup_green's last ask said (settled_seen)."""
+        last = e.get("rollupReady") or {}
+        if not head or (last.get("head") == head and self.now - float(last.get("at") or 0) < LAND_VERDICT_KEEP):
+            return False
+        at = (e.get("explain") or {}).get("at")
+        if isinstance(at, (int, float)) and not isinstance(at, bool) and self.feed_quiet(e["key"], head, at):
+            return False
+        if self.rollup_green(e["key"], head) is not None:
+            return False  # rollup_ready's
+        return self.settled_seen.get((e["key"], str(head).lower())) is True
+
     def feed_holds(self, e: dict, head: str) -> bool:
         """True while E's last wait verdict at HEAD (feedVerdict) still stands because the webhook feed delivered nothing
         for the PR, its head or its branch since that judgment started (feed_quiet), within LAND_FEED_QUIET_MAX of it:
@@ -26029,6 +26198,14 @@ class LandQueue:
         if len(self.rollup_seen) > 4096:
             self.rollup_seen = {kk: v for kk, v in self.rollup_seen.items() if self.now - v[0] < LAND_ROLLUP_SEEN_TTL}
         self.rollup_seen[k] = (self.now, nodes)
+        settled_seen = getattr(self, "settled_seen", None)  # (a stand-in queue may keep none)
+        if settled_seen is not None:
+            if len(settled_seen) > 4096:
+                settled_seen.clear()
+            try:
+                settled_seen[k] = True if nodes is not None else self.rollup_settled(key, k[1])
+            except Exception:  # noqa: BLE001  a trigger only: the timer and the copy paths stand
+                settled_seen[k] = None
         return nodes
 
     def github_snapshot(self, key: str, sha: str) -> tuple[dict | None, str]:
@@ -26871,7 +27048,13 @@ class LandQueue:
                       f"glaeda-gh land {e['repo']}#{e['number']} --sha {sha}")
             return False
         mine = (e.get("snapshotWait") or {}).get("sha") == sha
-        if not mine and not room:
+        if why in LAND_EVENT_LIVE:
+            # an event says the checks just finished: land_judge reads them live now, rather than after a snapshot
+            # wait (LAND_SNAPSHOT_WAIT) for a read that shows the same thing (LAND_EVENT_JUDGE, LAND_ROLLUP_SETTLED)
+            if e.pop("snapshotWait", None) is not None:
+                self.save(e)
+            self.snapshot_waiting.discard(e["key"])
+        elif not mine and not room:
             waits = self.snapshot(e["key"], sha)[1] == "wait"
             if free and waits and self.room_starved(e, sha):
                 waits = False  # judged live on the free worker, as a wait that ran out is (snapshot_wait)
@@ -26965,11 +27148,14 @@ class LandQueue:
                         if k not in LAND_ENV_TAGS and k != LAND_NOMINATED_ENV})
         env.update(LAND_ENV_TAGS)
         if e is not None:
-            lane = land_lane(e) or (LAND_QUEUE_LANE if self.broker_client() else "")
-            if lane:
-                env[LAND_LANE_ENV] = lane
+            env.update(self.lane_env(e))
             env.update(land_nominated_env(e))  # every step's gh (the merge's land_judge) judges under the nominating path
         return env
+
+    def lane_env(self, e: dict) -> dict[str, str]:
+        """{LAND_LANE_ENV: the lane E's writes name} (land_lane; on a broker host, else the queue's own), or {}."""
+        lane = land_lane(e) or (LAND_QUEUE_LANE if self.broker_client() else "")
+        return {LAND_LANE_ENV: lane} if lane else {}
 
     @staticmethod
     def _run_real(argv: list[str], timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess:
@@ -27431,6 +27617,32 @@ class LandQueue:
         e["updateSent"] = {"head": head, "at": self.now, "by": "land_judge"}
         self.history(e, "update_by_judge", head=head[:12])
 
+    def note_update(self, e: dict, head: str, again: str, data: dict | None, needs: list[str] | None, code: str = "",
+                    force: bool = False, named: bool = False) -> None:
+        """Under the lock: the update about to be sent at HEAD, kept on E (ownUpdates, LAND_OWN_UPDATES_KEEP's comment)
+        and counted; AGAIN (land_update_again_kind) says it is a second base merge, also kept in history."""
+        x = e.get("explain") if isinstance(e.get("explain"), dict) else {}
+        judged = str(x.get("head") or "").lower() == str(head or "").lower()
+        green = check_verdict(data or {}, "green", self.now) == EXIT_OK \
+            if str((data or {}).get("headRefOid") or "").lower() == str(head or "").lower() else None
+        rec = {"at": round(self.now, 3), "head": str(head or "")[:12], "again": again,
+               "code": str(code or (x.get("code") if judged else "") or ""), "green": green,
+               "needs": [land_trim(str(n), 120) for n in needs or [] if str(n)][:4], "named": bool(named),
+               "force": bool(force), "reason": land_trim(str(x.get("reason") or ""), 300) if judged else ""}
+        keep = e.get("ownUpdates") if isinstance(e.get("ownUpdates"), list) else []
+        e["ownUpdates"] = [*keep, rec][-LAND_OWN_UPDATES_KEEP:]
+        self.count("update_sent")
+        if not again:
+            return
+        self.count("update_again")
+        if green:
+            self.count("update_again_green")
+        self.history(e, "update_again", head=rec["head"],
+                     why="the base moved during this update's CI" if again == "own"
+                     else "the head is already a merge another step made",
+                     kind=again, code=rec["code"], green="yes" if green else "no" if green is False else "unread",
+                     needs=", ".join(rec["needs"])[:200], reason=rec["reason"][:200])
+
     def unjudgeable_here(self, e: dict, answer: dict, act: dict, head: str) -> str:
         """Under the lock: why this lane VM should hand E at HEAD to the broker host's land queue instead of judging it
         again here, or "". A judgment that read nothing about the PR (LAND_HANDOFF_UNREAD) on a broker
@@ -27815,6 +28027,9 @@ class LandQueue:
             if (str(answer.get("code") or "") == "conflicts_base" or cls == "conflict") and self.base_merge_first(
                     e, head, "base", land_reason(why), land_trim(nxt or answer.get("next"))):
                 return  # LAND_BASE_MERGE_FIRST's comment: merged here and waiting, or stopped naming the hunks
+            if (str(answer.get("code") or "") == "pin_skew" or cls == "pin_skew") and self.base_merge_first(
+                    e, head, "pin_skew", land_reason(why), land_trim(nxt or answer.get("next"))):
+                return  # LAND_PIN_SKEW_REPIN's comment: merged and repinned here, or stopped as before
             if cls == "ci_never_ran" and land_own_head_at(e, head) is None and self.base_merge_first(
                     e, head, "ci_start", land_reason(why), land_trim(nxt or answer.get("next"))):
                 return  # a head nothing of this land made (a retarget's): a pushed base merge starts its CI
@@ -28477,6 +28692,12 @@ class LandQueue:
                       f"start that run on its own; no base merge pushed here to start it: {union_why})",
                       str(tried.get("next") or ""))
             return
+        if kind == "pin_skew":
+            # LAND_PIN_SKEW_REPIN's comment: the merge conflicted (the PR's own edit of a pinned file or its pin) or no
+            # pin was left to repin: the old stop, the PR's owner merges main and repins by hand.
+            self.stop(e, "pin_skew", f"{said}; not merged and repinned here: {union_why}",
+                      str(tried.get("next") or ""), detail=detail)
+            return
         if kind == "update_noop" and not tried.get("conflicts"):
             # LAND_UPDATE_LOCAL's comment: the local base merge after an update-branch that made no new head could
             # not be made or pushed here (another lane's branch, a refused push): the old stop, with that reason.
@@ -28747,6 +28968,10 @@ class LandQueue:
         tree, why = self.union_one_key(gitdir, tree, paths, head, base_sha)
         if why:
             return "", "", "", why
+        if str(e["unionMerge"].get("kind") or "") == "pin_skew":
+            tree, why = self.union_repin(gitdir, tree, base_sha)
+            if why:
+                return "", "", "", why
         base_tree = (self.union_git(gitdir, "rev-parse", f"{base_sha}^{{tree}}").stdout or "").strip()
         if SHA40.fullmatch(base_tree) and base_tree == tree:
             # LAND_ZERO_DIFF: the merge resolves to the base's own tree, so the merge commit (and the land after it)
@@ -28760,7 +28985,8 @@ class LandQueue:
         why_here = {"base": "land_judge read the PR as conflicting with its base",
                     "ci_start": "the repo's own CI never ran at the head (a retarget or a push no workflow saw)",
                     "merge": "GitHub's merge refused a merge conflict",
-                    "update_noop": "GitHub's update-branch made no new head (LAND_UPDATE_LOCAL)"}.get(
+                    "update_noop": "GitHub's update-branch made no new head (LAND_UPDATE_LOCAL)",
+                    "pin_skew": "land_judge refused a frozen pin main changed (LAND_PIN_SKEW_REPIN)"}.get(
             kind, "GitHub's update-branch refused a merge conflict")
         msg = (f"Merge branch '{base}' into {branch}\n\nglaeda land: {why_here}; "
                + (f"git's merge conflicted only in {LAND_HOOK_PIN_DISK}'s hook pins, settled as {base}'s pins then "
@@ -28769,6 +28995,10 @@ class LandQueue:
                   f"({land_trim(', '.join(paths), 300)}), merged here honoring them."
                   if paths else "git merges the two cleanly, so it was merged here."))
         parents = ["-p", head, "-p", base_sha]
+        if kind == "pin_skew" and self.union_git(gitdir, "merge-base", "--is-ancestor", base_sha, head).returncode == 0:
+            parents = ["-p", head]  # the head already holds the base: one commit on its own tree, the repin
+            msg = (f"Repin after merging {base} into {branch}\n\nglaeda land: {why_here}; the head already holds "
+                   f"{base} {base_sha[:12]}, so this commit only recomputes the pins of the pinned files it changes.")
         if kind == "ci_start" and self.union_git(gitdir, "merge-base", "--is-ancestor", base_sha, head).returncode == 0:
             # The head already holds the base: a merge would be a no-op, so one commit on the head's own tree is what
             # starts the repo's CI (the step ci_never_ran names, an empty commit, made here).
@@ -28807,6 +29037,57 @@ class LandQueue:
             return ""
         out, why = self.union_write(gitdir, tree, {LAND_HOOK_PIN_DISK: text})
         return "" if why else out
+
+    def union_repin(self, gitdir: str, tree: str, base: str) -> tuple[str, str]:
+        """(TREE with every pin in machines/twins/NAME.json recomputed to the sha256 of tools/NAME in TREE, "") or
+        ("", why not) (LAND_PIN_SKEW_REPIN). Only a pin whose hash no longer matches its file is rewritten, and only
+        its "sha256" value: a pin is a hash of bytes, and the merge of main left the pinned file's merged bytes here
+        under the old hash. A file the PR itself changed (its merged blob is not BASE's) is never repinned: that pin is
+        the review gate on the PR's own edit. Writes only objects into this host's union mirror, through a scratch index."""
+        listed = self.union_git(gitdir, "ls-tree", "-r", "--name-only", tree, "--", "machines/twins/")
+        if listed.returncode != 0:
+            return "", f"git ls-tree of machines/twins failed: {land_trim(listed.stderr or '', 160)}"
+        fixed: dict[str, str] = {}
+        for pin in sorted(p for p in (listed.stdout or "").splitlines() if p.endswith(".json")):
+            doc = self.union_git(gitdir, "cat-file", "blob", f"{tree}:{pin}")
+            name = f"tools/{pin.rpartition('/')[2][:-5]}"
+            body = self.union_git(gitdir, "cat-file", "blob", f"{tree}:{name}")
+            mine = self.union_git(gitdir, "rev-parse", f"{tree}:{name}", f"{base}:{name}")
+            if mine.returncode != 0 or len(set((mine.stdout or "").split())) != 1:
+                continue  # the PR's own edit of the pinned file (or no copy on the base): the pin stays its gate
+            if doc.returncode != 0 or body.returncode != 0 or "\r" in (body.stdout or ""):
+                continue  # a twin with no tools/ copy (homed elsewhere) or bytes this read cannot hash: not ours
+            try:
+                old = json.loads(doc.stdout or "").get("sha256")
+            except (ValueError, AttributeError):
+                continue
+            new = hashlib.sha256((body.stdout or "").encode("utf-8")).hexdigest()
+            if isinstance(old, str) and re.fullmatch(r"[0-9a-f]{64}", old) and old != new \
+                    and (doc.stdout or "").count(f'"sha256": "{old}"') == 1:
+                fixed[pin] = (doc.stdout or "").replace(f'"sha256": "{old}"', f'"sha256": "{new}"')
+        if not fixed:
+            return "", "no pin in machines/twins is out of step with its file in the merged tree"
+        with tempfile.TemporaryDirectory(prefix="glaeda-union-pin-") as tmp:
+            index = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+            got = self.union_git(gitdir, "read-tree", tree, extra=index)
+            if got.returncode != 0:
+                return "", f"git read-tree {tree[:12]} failed: {land_trim(got.stderr or '', 160)}"
+            for n, (path, text) in enumerate(sorted(fixed.items())):
+                blob_file = os.path.join(tmp, f"blob-{n}")
+                with open(blob_file, "w", encoding="utf-8") as f:
+                    f.write(text)
+                blob = self.union_git(gitdir, "hash-object", "-w", blob_file)
+                oid = (blob.stdout or "").strip()
+                if blob.returncode != 0 or not SHA40.fullmatch(oid):
+                    return "", f"git hash-object of {path} failed: {land_trim(blob.stderr or '', 160)}"
+                got = self.union_git(gitdir, "update-index", "--cacheinfo", f"100644,{oid},{path}", extra=index)
+                if got.returncode != 0:
+                    return "", f"git update-index of {path} failed: {land_trim(got.stderr or '', 160)}"
+            wrote = self.union_git(gitdir, "write-tree", extra=index)
+            out = (wrote.stdout or "").strip()
+            if wrote.returncode != 0 or not SHA40.fullmatch(out):
+                return "", f"git write-tree failed: {land_trim(wrote.stderr or '', 160)}"
+        return out, ""
 
     def union_one_key(self, gitdir: str, tree: str, paths: list[str], head: str, base: str) -> tuple[str, str]:
         """(TREE with each of PATHS naming each frontmatter key once (land_one_line_per_key), "") or ("", why not)
@@ -29733,17 +30014,21 @@ class LandQueue:
                 self.history(e, "update_past_stuck", head=head[:12],
                              why=f"checks still running {LAND_WAIT_DEFAULT:.0f} s after the update was deferred")
         e.pop("updateDeferred", None)
-        if head and head == e.get("updatedHead"):
+        again = land_update_again_kind(e, head, data)
+        # LAND_MERGE_HEAD_REPEATS: at a merge another writer made, only a code a base merge cannot change is spent
+        if again == "own" or (again == "merge" and code in LAND_MERGE_HEAD_REPEATS):
             # STOCK: a base_update whose force and stock need name no check (land_base_update_unnamed)
             checked = [n for n in needs or [] if not str(n).startswith(LAND_BASE_UPDATE_STOCK_NEED)] if stock else needs
             if land_update_once() and not checked and not (force and not stock) and not named:
                 # LAND_UPDATE_ONCE's comment: this land's one base merge is spent and no check is named as needing a
-                # newer one
+                # newer one (at a merge another writer made too: land_update_again_kind)
                 with self.lock:
                     self.count("update_again_unnamed")
                     self.stop(e, "update_again_unnamed",
-                              f"land_judge named a second base merge at {head[:12]}, the head this land's own update "
-                              f"made, for its refusal code {code or '?'}"
+                              f"land_judge named a second base merge at {head[:12]}, "
+                              + ("the head this land's own update made" if again == "own" else
+                                 "a head that is itself a merge (two parents)")
+                              + f", for its refusal code {code or '?'}"
                               + (" (a forced base_update: its need is the stock 'land-judge base update', and its reason "
                                  "names no changed file the PR also changes)" if force or stock else "")
                               + ", and named no check that needs a newer base; one base merge per land ("
@@ -29752,8 +30037,8 @@ class LandQueue:
                               f"{key_name(e['key'])} --sha {head} once it has; a base fix it needs: gh pr "
                               f"update-branch {number} -R {repo}, then land the new head)")
                 return
-            with self.lock:
-                self.history(e, "update_again", head=head[:12], why="the base moved during this update's CI")
+        with self.lock:
+            self.note_update(e, head, again, data, needs, code=code, force=bool(force and not stock), named=named)
         self.push_step(e, "update_branch", head,
                        land_update_branch_args(repo, number, head, list(needs or []), self.broker_client(), force))
 
@@ -33144,6 +33429,7 @@ def land_outcome_row(e: Any) -> dict | None:
     return {"state": e["state"], "updated": float(e.get("updated") or 0), "created": float(e.get("created") or 0),
             "mergeSha": str(e.get("mergeSha") or ""), "requestId": str(e.get("requestId") or ""),
             "forwardedTo": str(e.get("forwardedTo") or ""), "judged": land_outcome_judged(e),
+            "updates": [u for u in e.get("ownUpdates") or [] if isinstance(u, dict)][-LAND_OWN_UPDATES_SHOWN:],
             "stop": {"code": str(stop.get("code") or ""), "reason": land_trim(str(stop.get("reason") or ""), 300),
                      "next": land_trim(str(stop.get("next") or ""), 200)} if stop else None}
 

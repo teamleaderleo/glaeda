@@ -153,6 +153,10 @@ fleet="${XDG_CONFIG_HOME:-$HOME/.config}/glaeda/cmux-fleet"
 [ -f "$fleet/enrollment.json" ] && e pf_enroll_state "$(plutil -extract state raw "$fleet/enrollment.json" 2>/dev/null)"
 [ -f "$fleet/enrollment.json" ] && e pf_enroll_generation "$(plutil -extract glaedaGeneration raw "$fleet/enrollment.json" 2>/dev/null)"
 [ -f "$fleet/enrollment.json" ] && e pf_enroll_reason "$(plutil -extract quarantineReason raw "$fleet/enrollment.json" 2>/dev/null)"
+# The class receipt the enrollment rests on ("none" when it names none), which the runner hook compares with the
+# class receipt on disk: an eligible node naming another receipt is refused every job.
+[ -f "$fleet/enrollment.json" ] && \
+  e pf_enroll_class_sha "$(plutil -extract classAcceptanceSha256 raw "$fleet/enrollment.json" 2>/dev/null || echo none)"
 [ -f "$fleet/acceptance/cmux_macos_native_build.json" ] && \
   e pf_acceptance "$(plutil -extract result raw "$fleet/acceptance/cmux_macos_native_build.json" 2>/dev/null)"
 # A node that adopted a class receipt cannot export one (class acceptance does not chain).

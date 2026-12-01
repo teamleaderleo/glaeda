@@ -2867,9 +2867,17 @@ class HookTest(unittest.TestCase):
         self.assertEqual(hook.learned_job_peaks(records)[self.PEAK_KEY], (60.0, "p90 of 3 runs here"),
                          "the warning's peak is unchanged")
         self.assertNotIn(self.PEAK_KEY, hook.learned_job_peaks(records, alone_only=True),
-                         "JOB_DISK_OWN_NEED's refusal reads no own-writes peak")
+                         "alone_only reads no own-writes peak")
         self.assertEqual(hook.learned_job_peaks(records, own_writes=True)[self.PEAK_KEY],
                          (30.0, "p90 of 3 runs here, its own writes"))
+        # OWN_NEED_OWN_WRITES: JOB_DISK_OWN_NEED refuses on the own-writes peak (10 margin + 30 = 40 GiB need)
+        state = self.dir / "own-need-state"
+        with mock.patch.object(hook, "free_gib", return_value=30.5):
+            why = hook.job_disk_own_refusal(os.fspath(self.dir), self.PEAK_KEY, log, state) or ""
+        self.assertIn("30.5 GiB free after the reclaim pass, under this job's own need of 40 GiB", why)
+        self.assertIn("p90 of 3 runs here, its own writes", why)
+        with mock.patch.object(hook, "free_gib", return_value=41.0):
+            self.assertIsNone(hook.job_disk_own_refusal(os.fspath(self.dir), self.PEAK_KEY, log, state))
         table = {**self.peak_runner("actions-runner-a", "mini-a", 4001),
                  **self.peak_runner("actions-runner-b", "mini-b", 4002)}
         running = [("actions-runner-a", 4001), ("actions-runner-b", 4002)]
@@ -3743,6 +3751,67 @@ class HookTest(unittest.TestCase):
                              "only a job holding the whole mini is told it does")
         finally:
             self.finish("s3")
+
+    def test_measured_signing_jobs_pack_on_one_mini(self) -> None:
+        """SIGNING_PACK (Leo, 2026-11-30: stop holding single minis for jobs when they can pack more without affecting
+        others): a signing job with its own measured row takes its measured cores and RAM, not all 14 units. The first
+        one still waits for the mini to drain; then sibling signing jobs join it, and no other job is admitted beside
+        them, so nothing untrusted runs beside the key. GLAEDA_SIGNING_PACK=0 gives the whole mini back."""
+        self.fleet()
+        capacity = self.dir / "capacity"
+        capacity.mkdir(parents=True, exist_ok=True)
+        row = {"n": 90, "cores_p50": 0.3, "cores_p90": 0.57, "mem_peak_mib_p90": 586, "mem_peak_mib_max": 700,
+               "wall_s_p50": 300, "wall_s_p90": 1000}
+        doc = {"schema": hook.JOB_NEEDS_SCHEMA, "generated_at": datetime.datetime.now(datetime.timezone.utc)
+               .strftime("%Y-%m-%dT%H:%M:%SZ"), "window": {"from": "2026-11-08", "to": "2026-11-21"},
+               "min_samples": 20, "jobs": {"nightly.yml/publish-nightly": row,
+                                           "nightly.yml/keep-published-dsyms": row},
+               "classes": {}}
+        needs = self.dir / "needs.json"
+        needs.write_text(json.dumps(doc))
+        base = {hook.HOST_CORES_ENV: "14", hook.HOST_MEM_ENV: str(48 * 1024), hook.JOB_NEEDS_ENV: os.fspath(needs),
+                "GITHUB_WORKFLOW_REF": "manaflow-ai/cmux/.github/workflows/nightly.yml@refs/heads/nightly-next"}
+        with mock.patch.dict(os.environ, base):
+            self.assertEqual(hook.packed_signing_need("publish-nightly", "manaflow-ai/cmux", workflow="nightly.yml"),
+                             hook.Need(1, 586, "job", True))
+            self.assertIsNone(hook.packed_signing_need("sign-nightly-identity-legacy", "manaflow-ai/cmux",
+                                                       workflow="nightly.yml"), "no row of its own: the whole mini")
+            self.assertIsNone(hook.packed_signing_need("swift-package-tests", "manaflow-ai/cmux",
+                                                       workflow="nightly.yml"), "not a signing job")
+        github_env = self.dir / "github-env"
+        first = {**base, "GITHUB_ENV": os.fspath(github_env)}
+        busy = hook.lock_file(capacity / "unit-13", fcntl.LOCK_EX)  # one unit of a PR job still running
+        self.assertIsNotNone(busy)
+        try:
+            refused = self.job("publish-nightly", "s0", 14, None, "--gui-wait", "0", env=first)
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertIn("waits for this mini to drain (SIGNING_PACK)", refused.stdout)
+        finally:
+            os.close(busy)
+        try:
+            admitted = self.job("publish-nightly", "s0", 14, None, "--gui-wait", "0", env=first)
+            self.assertEqual(admitted.returncode, 0, admitted.stdout + admitted.stderr)
+            self.assertIn("holding 1/14 units+signer for publish-nightly (exclusive", admitted.stdout)
+            self.assertIn("GLAEDA_JOB_CLAIM=exclusive\n", github_env.read_text(), "the key's guard still holds")
+            self.assertEqual(hook.exclusive_claim(capacity), hook.SIGNER_PACK_HOLDS)
+            self.assertIsNone(hook.exclusive_claim(capacity, packable=True), "a signing listener joins it")
+            sibling = self.job("keep-published-dsyms", "s1", 14, None, "--gui-wait", "0", env=base)
+            self.assertEqual(sibling.returncode, 0, sibling.stdout + sibling.stderr)
+            self.assertIn("holding 1/14 units+signer for keep-published-dsyms (exclusive", sibling.stdout)
+            beside = self.job("swift-package-tests", "s2", 14, None, "--gui-wait", "0")
+            self.assertEqual(beside.returncode, 1, beside.stdout + beside.stderr)
+            self.assertIn(hook.SIGNER_PACK_HOLDS, beside.stdout)
+        finally:
+            self.finish("s1")
+            self.finish("s0")
+        self.assertIsNone(hook.exclusive_claim(capacity), "the last signer gone, the mini is free again")
+        whole = self.job("publish-nightly", "s0", 14, None, "--gui-wait", "0",
+                         env={**base, hook.SIGNING_PACK_ENV: "0"})
+        try:
+            self.assertEqual(whole.returncode, 0, whole.stdout + whole.stderr)
+            self.assertIn("holding 14/14 units+", whole.stdout)
+        finally:
+            self.finish("s0")
 
     def test_nightly_promotion_holds_the_whole_mini_before_credentials(self) -> None:
         """The Release App job needs the same exclusive admission as certificate signing."""
@@ -11685,10 +11754,11 @@ class GateOffTheTailnet(unittest.TestCase):
         self.gate = hook.Gate(self.runner, os.fspath(self.tmp / "host.lock"), os.fspath(self.tmp / "none.json"),
                               self.state)
 
-    def look(self, state, via) -> str | None:
-        """One off_tailnet() poll whose look is due and reads (state, via), waited for."""
+    def look(self, state, via, controller=(None, None)) -> str | None:
+        """One off_tailnet() poll whose look is due and reads (state, via) and the controller look, waited for."""
         self.gate.tailnet_at -= hook.GATE_TAILNET_EVERY_S
-        with mock.patch.object(hook, "tailnet_look", return_value=(state, via)):
+        with mock.patch.object(hook, "tailnet_look", return_value=(state, via)), \
+                mock.patch.object(hook, "controller_look", return_value=controller):
             self.gate.off_tailnet()
             self.gate.tailnet_thread.join(120)
         return self.gate.off_tailnet()
@@ -11715,6 +11785,41 @@ class GateOffTheTailnet(unittest.TestCase):
         self.look("Stopped", None)
         self.assertIsNotNone(self.look("Stopped", None))
         self.assertIsNone(self.look(None, None), "no Tailscale CLI, or no answer: never held on a guess")
+
+    def test_no_route_to_the_controller_holds_only_while_its_node_is_online(self) -> None:
+        """A runner on the tailnet by both signals yet with no route to the controller takes jobs that each fail in
+        fleet-client. The look's controller connect holds it; a controller that is itself down (its node offline) or
+        a probe that cannot say never holds the fleet."""
+        self.assertIsNone(hook.controller_refusal(None, True))
+        self.assertIsNone(hook.controller_refusal("No route to host", False), "a controller that is down")
+        self.assertIsNone(hook.controller_refusal("No route to host", None), "no CLI or not listed")
+        self.assertIn("no route to the build-fleet controller",
+                      hook.controller_refusal("No route to host", True) or "")
+        no_route = ("No route to host", True)
+        self.assertIsNone(self.look("Running", "utun4", no_route), "one look never holds")
+        self.assertIn("no route to the build-fleet controller", self.look("Running", "utun4", no_route) or "")
+        self.assertIn("no route to the build-fleet controller", self.gate.claimed() or "")
+        self.assertIsNone(self.look("Running", "utun4", ("No route to host", False)), "its node went offline: listen")
+        self.assertIsNone(self.look("Running", "utun4"), "a clear connect listens")
+
+    def test_controller_look_judges_only_no_route_failures(self) -> None:
+        import socket
+        status = mock.Mock(stdout=json.dumps({"Peer": {"k": {"TailscaleIPs": ["100.89.225.106"], "Online": True}}}))
+        cli = mock.patch.object(hook.os.path, "exists", side_effect=lambda p: p == hook.TAILSCALE_APP)
+        with cli, mock.patch.object(hook, "load_cap_controller", return_value="http://100.89.225.106:18765"), \
+                mock.patch.object(hook.subprocess, "run", return_value=status):
+            for error, want in ((socket.timeout(), (None, None)),
+                                (OSError(errno.ETIMEDOUT, "x"), (None, None)),
+                                (OSError(errno.EHOSTUNREACH, "x"), (os.strerror(errno.EHOSTUNREACH), True)),
+                                (OSError(errno.ENETUNREACH, "x"), (os.strerror(errno.ENETUNREACH), True)),
+                                (ConnectionRefusedError(errno.ECONNREFUSED, "x"), (None, None))):
+                with mock.patch.object(socket, "create_connection", side_effect=error):
+                    self.assertEqual(hook.controller_look(), want, error)
+            with mock.patch.object(socket, "create_connection"):
+                self.assertEqual(hook.controller_look(), (None, None), "it connected")
+        with mock.patch.object(hook, "load_cap_controller", return_value="https://ci.example.com"), \
+                mock.patch.object(socket, "create_connection", side_effect=AssertionError("never dialed")):
+            self.assertEqual(hook.controller_look(), (None, None), "a controller off the tailnet is not judged")
 
     def test_a_broken_look_never_holds(self) -> None:
         self.gate.tailnet_at -= hook.GATE_TAILNET_EVERY_S
@@ -14779,6 +14884,28 @@ class GateTest(unittest.TestCase):
         with mock.patch.object(hook, "MEASURE_DRAIN_MAX_S", 0):
             write(by=hook.CMUX_CI_DRAIN_BY, since=now - 10 * 3600)
             self.assertIsNotNone(gate.draining(), "0 turns the bound off")
+
+    def test_a_hidden_account_runner_ignores_the_measurement_drain(self) -> None:
+        """HIDDEN_ACCOUNT_NO_MEASURE_DRAIN: a runner under /Users/cmuxci-gui-N runs in its own GUI session, so cmux-ci's
+        drain marker (its own or the host's) holds it off for nothing (cmux12s hq-app-probe, 2026-12-01); a hand
+        drain still holds it, and the build user's runners still drain."""
+        hidden = Path("/Users/cmuxci-gui-03/actions-runner-glaeda-hq-app-probe")
+        self.assertTrue(hook.hidden_account_runner_dir(hidden))
+        for other in ("/Users/cmux/actions-runner-glaeda", "/Users/cmuxci-gui-03/x/actions-runner-glaeda",
+                      "/Users/cmuxci-gui-x/actions-runner-glaeda", "/tmp/cmuxci-gui-03/actions-runner-glaeda"):
+            self.assertFalse(hook.hidden_account_runner_dir(Path(other)), other)
+        lend = {"reason": "cmux-ci lend drain: a measurement waits for this mini", "until": time.time() + 600,
+                "by": hook.CMUX_CI_DRAIN_BY, "since": time.time()}
+        now = time.time()
+        with mock.patch.object(hook, "runner_drain_doc", return_value=lend), \
+                mock.patch.object(hook, "gateway_runner_dir", return_value=False):
+            self.assertIsNone(hook.runner_drain(hidden, now), "a hidden account's runner takes no lend drain")
+            self.assertIn("draining for cmux-ci lend drain",
+                          hook.runner_drain(Path("/Users/cmux/actions-runner-glaeda"), now) or "")
+        hand = {"reason": "a repair", "until": time.time() + 600, "by": "operator"}
+        with mock.patch.object(hook, "runner_drain_doc", return_value=hand), \
+                mock.patch.object(hook, "gateway_runner_dir", return_value=False):
+            self.assertEqual(hook.runner_drain(hidden, now), "draining for a repair", "a hand drain still holds it")
 
     def test_a_gateway_runner_ignores_the_measurement_drain_and_fleet_builds(self) -> None:
         """GATEWAY_NO_MEASURE_DRAIN: a gateway runner's client takes no host.lock (GATEWAY_NO_HOST_LOCK), so a
@@ -21101,6 +21228,34 @@ print(json.dumps({{"actions": [{{"kind": "register", "labels": {labels!r}}}]}}))
         with self.sources(None):
             self.assertEqual(self.invoke()["scriptCopy"]["against"], "staged")
 
+    def test_two_stamps_of_one_day_are_ordered_by_commit_time(self) -> None:
+        # Xcode 27.2, 2026-12-01: `fleet runner relabel` staged main 2ea06b4 (04:35Z) beside a copy runner-apply had
+        # staged from an earlier commit that day, and preflight scriptCopy refused every label plan on those hosts.
+        self.staged_copy(["self-hosted"], source="f" * 40)
+        stamp = self.home / cr.STAGED_DIR / cr.SOURCE_STAMP
+        stamp.write_text(json.dumps({"by": "glaeda-cmux-runner-fleet", "date": "2026-11-29", "source": "f" * 40,
+                                     "commitTime": "2026-11-29T04:11:40Z"}))
+        newer = {"date": "2026-11-29", "source": "b" * 40, "tag": None, "via": "stamp by fleet runner",
+                 "commitTime": "2026-11-29T04:35:01Z"}
+        with self.sources(newer):
+            self.assertNotIn("scriptCopy", self.invoke())
+        older = {**newer, "commitTime": "2026-11-29T03:00:00Z"}
+        with self.sources(older):
+            self.assertEqual(self.invoke()["scriptCopy"]["state"], "stale")
+        untimed = {**newer, "commitTime": None}
+        with self.sources(untimed):
+            self.assertEqual(self.invoke()["scriptCopy"]["state"], "stale")
+
+    def test_script_source_reads_a_stamps_commit_time(self) -> None:
+        staged = Path(self.tmp.name) / "timed/scripts"
+        staged.mkdir(parents=True)
+        (staged / cr.SOURCE_STAMP).write_text(json.dumps({"date": "2026-12-01", "source": "d" * 40,
+                                                          "commitTime": "2026-12-01T04:35:01Z"}))
+        self.assertEqual(cr.script_source(staged)["commitTime"], "2026-12-01T04:35:01Z")
+        (staged / cr.SOURCE_STAMP).write_text(json.dumps({"date": "2026-12-01", "source": "d" * 40,
+                                                          "commitTime": "noon"}))
+        self.assertIsNone(cr.script_source(staged)["commitTime"])
+
     def test_the_staged_copy_itself_or_an_unstamped_one_is_never_checked(self) -> None:
         scripts = self.home / cr.STAGED_DIR
         scripts.mkdir(parents=True)
@@ -25791,6 +25946,41 @@ class StepBackfillTest(unittest.TestCase):
         self.assertIn("light", self.fits())
         self.assertEqual(self.admit()[0], 0)
 
+    def test_fits_why_names_the_term_per_class_left_out(self) -> None:
+        """FITS_WHY: each class left out carries the one term that left it out (2026-12-01 05:0xZ: 10 busy minis read
+        "units beside PR jobs, or no simulator copy" and nothing said which)."""
+        self.hold_units(14 - self.light)  # room for a light step only
+        why: dict[str, str] = {}
+        fits = hook.step_fits(self.capacity, 14, 1, 1, os.fspath(self.dir / "fleet" / "host.lock"),
+                              os.fspath(self.dir / "no-reservation"), self.state, time.time(), why)
+        self.assertIn("light", fits)
+        self.assertNotIn("light", why)
+        self.assertIn(hook.SIMULATOR_STEP_CLASS, why)
+        self.assertEqual(why[hook.SIMULATOR_STEP_CLASS], "not a simulator host")
+        self.assertRegex(why["isolated"], rf"^units: {self.light} of 14 free < \d+ needed \+ \d+ reserved$")
+        self.waiter(8, hook.STEP_BACKFILL_S + 60)
+        why.clear()
+        self.assertEqual(hook.step_fits(self.capacity, 14, 1, 1, os.fspath(self.dir / "fleet" / "host.lock"),
+                                        os.fspath(self.dir / "no-reservation"), self.state, time.time(), why), [])
+        self.assertIn("no step takes a unit until it is admitted", why["light"])
+        self.assertTrue(why["light"].startswith("backfill: "))
+
+    def test_fits_why_names_a_simulator_copy_refusal(self) -> None:
+        with mock.patch.object(hook, "simulator_host", return_value=True), \
+                mock.patch.object(hook, "sim_copies", return_value=2), \
+                mock.patch.object(hook, "sim_copy_room", side_effect=lambda c, *a: "load1 12.0 >= 0.8 x 14 cores"
+                                  if c else None):
+            (self.capacity / f"{hook.SIM_TOKEN}.token").touch()
+            fd = hook.lock_file(self.capacity / f"{hook.SIM_TOKEN}.token", fcntl.LOCK_EX)
+            self.assertIsNotNone(fd)
+            self.held.append(fd)
+            why: dict[str, str] = {}
+            fits = hook.step_fits(self.capacity, 14, 1, 1, os.fspath(self.dir / "fleet" / "host.lock"),
+                                  os.fspath(self.dir / "no-reservation"), self.state, time.time(), why)
+        self.assertNotIn(hook.SIMULATOR_STEP_CLASS, fits)
+        self.assertEqual(why[hook.SIMULATOR_STEP_CLASS],
+                         f"token: {hook.SIM_TOKEN} ({hook.SIM_TOKEN} taken; {hook.SIM_TOKEN}-1: load1 12.0 >= 0.8 x 14 cores)")
+
     def test_old_markers_and_nightly_jobs_keep_the_old_turn(self) -> None:
         self.hold_units(14 - self.light)
         self.waiter(None, 60)  # a hook before STEP_BACKFILL names no need
@@ -26056,7 +26246,8 @@ class GitShimTest(unittest.TestCase):
                     "GIT_CONFIG_GLOBAL": os.fspath(self.gitconfig), "TMPDIR": os.fspath(self.dir),
                     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
                     "GIT_COMMITTER_EMAIL": "t@example.com", "GLAEDA_GIT_SHIM_POLL_S": "1",
-                    "GLAEDA_GIT_SHIM_BACKOFF_S": "1", "GLAEDA_GIT_SHIM_WAIT_S": "0"}
+                    "GLAEDA_GIT_SHIM_BACKOFF_S": "1", "GLAEDA_GIT_SHIM_WAIT_S": "0",
+                    "GLAEDA_GIT_SHIM_CTL": "off"}  # the controller proxy failover has its own tests
         src = self.dir / "src"
         src.mkdir()
         self.git(src, "init", "-q", "-b", "main")
@@ -26387,6 +26578,96 @@ class GitShimTest(unittest.TestCase):
         self.assertIn("-c http.lowSpeedLimit=1 -c http.lowSpeedTime=60", argv.read_text())
         self.assertEqual(self.log(), ["github"])
 
+    def stalled_direct_with_controller(self) -> tuple[Path, dict]:
+        """github.com (the direct fetch) never answers; the build controller's git proxy (a local repository at
+        ctl, as the proxy serves any commit GitHub does) has the pull request's merge commit."""
+        self.install()
+        ctl = self.dir / "ctl" / "manaflow-ai" / "cmux"
+        ctl.parent.mkdir(parents=True)
+        self.git(self.dir, "clone", "-q", "--bare", os.fspath(self.github), os.fspath(ctl))
+        self.git(ctl, "config", "uploadpack.allowAnySHA1InWant", "true")
+        argv = self.dir / "argv"
+        fake = self.dir / "fake-git"
+        fake.write_text("#!/bin/bash\n"
+                        f"if [[ \" $* \" == *' fetch '* ]]; then echo \"$*\" >> {argv};"
+                        f" [[ \" $* \" == *'.insteadOf='* ]] || sleep 300; fi\n"
+                        'exec /usr/bin/git "$@"\n')
+        fake.chmod(0o755)
+        shim = self.temp / hook.GIT_SHIM_DIR / "git"
+        shim.write_text(shim.read_text().replace("real=/usr/bin/git", f"real={fake}", 1))
+        return argv, {"GLAEDA_GIT_SHIM_CTL": f"file://{ctl}", "GLAEDA_GIT_SHIM_FIRST_S": "2",
+                      "GLAEDA_GIT_SHIM_BUDGET_S": "40"}
+
+    def test_a_stalled_pull_request_fetch_fails_over_to_the_controller_proxy(self) -> None:
+        # cmux#69596 run 46566484552 (2026-12-01, glaeda-20): six direct fetches of the PR merge commit stalled to the
+        # watchdog, the mirror (branches only) could serve none, and the job died 12.5 min in
+        argv, env = self.stalled_direct_with_controller()
+        started = time.monotonic()
+        result = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertIn("asking github.com (try 1 of 3; at most 2 s;", result.stderr)
+        self.assertIn("github.com did not finish within 2 s; stopped it", result.stderr)
+        self.assertIn(f"asking the build controller's git proxy {env['GLAEDA_GIT_SHIM_CTL']}", result.stderr)
+        self.assertIn("served by the build controller's git proxy; github.com git fetches this job: 1", result.stderr)
+        self.assertEqual(self.log(), ["github", "ctl"])
+        self.assertEqual(self.git(self.ws, "rev-parse", "refs/remotes/origin/main"), self.pr_sha)
+        self.assertIn("http.proxy=", argv.read_text().splitlines()[-1])
+        # the job's next fetch (actions/checkout fetches again, a later step) asks the proxy first: no second stall
+        started = time.monotonic()
+        again = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIn("asking the build controller's git proxy first", again.stderr)
+        self.assertEqual(self.log(), ["github", "ctl", "ctl"])
+
+    def test_the_controller_proxy_failing_too_leaves_the_direct_retries(self) -> None:
+        argv, env = self.stalled_direct_with_controller()
+        env["GLAEDA_GIT_SHIM_CTL"] = f"file://{self.dir}/no-such-proxy"
+        result = self.checkout_fetch(self.pr_sha, env={**env, "GLAEDA_GIT_SHIM_ATTEMPT_S": "2",
+                                                       "GLAEDA_GIT_SHIM_BUDGET_S": "40"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the build controller's git proxy failed too", result.stderr)
+        self.assertIn("asking github.com (try 2 of 3; at most 2 s;", result.stderr)
+        self.assertEqual(self.log()[:3], ["github", "ctl", "github"])
+
+    def test_a_proxy_that_failed_once_is_not_asked_again_this_job(self) -> None:
+        _, env = self.stalled_direct_with_controller()
+        env = {**env, "GLAEDA_GIT_SHIM_CTL": f"file://{self.dir}/no-such-proxy", "GLAEDA_GIT_SHIM_ATTEMPT_S": "2",
+               "GLAEDA_GIT_SHIM_BUDGET_S": "40"}
+        self.checkout_fetch(self.pr_sha, env=env)
+        first = self.log()
+        self.assertIn("ctl", first)
+        result = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertIn("the build controller's git proxy failed earlier in this job", result.stderr)
+        self.assertNotIn("ctl", self.log()[len(first):])
+
+    def test_a_controller_that_is_down_costs_a_connect_not_the_budget(self) -> None:
+        _, env = self.stalled_direct_with_controller()
+        port = socket.socket()
+        port.bind(("127.0.0.1", 0))
+        dead = port.getsockname()[1]
+        port.close()  # nothing listens: a refused connect, as a controller host that is down answers
+        env["GLAEDA_GIT_SHIM_CTL"] = f"http://127.0.0.1:{dead}/v1/git/manaflow-ai/cmux"
+        result = self.checkout_fetch(self.pr_sha, env={**env, "GLAEDA_GIT_SHIM_ATTEMPT_S": "2"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"the build controller's git proxy http://127.0.0.1:{dead} did not answer a connect in 3 s",
+                      result.stderr)
+        self.assertNotIn("ctl", self.log())
+
+    def test_a_fetch_the_mirror_holds_never_asks_the_controller_proxy(self) -> None:
+        _, env = self.stalled_direct_with_controller()
+        result = self.checkout_fetch(self.main_sha, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("controller", result.stderr)
+        self.assertEqual(self.log(), ["mirror"])
+
+    def test_the_shim_carries_the_controller_proxy_url(self) -> None:
+        self.install()
+        text = (self.temp / hook.GIT_SHIM_DIR / "git").read_text()
+        self.assertIn(f"ctl={hook.git_shim_controller()}\n", text)
+        self.assertTrue(hook.git_shim_controller().endswith("/v1/git/manaflow-ai/cmux"))
+
     def proxied(self, curl_exit: int, first_fetch_error: str = "", port: int = 18434) -> tuple[Path, Path, dict]:
         """A mini's setup: github.com through a loopback CONNECT proxy (mini-rollout.sh's http.<url>.proxy), a curl
         whose CONNECT probe exits curl_exit, and a git that logs its argv (and fails its first fetch with
@@ -26459,6 +26740,37 @@ class GitShimTest(unittest.TestCase):
         # a lazy blob fetch from any other command in the same repository skips it too
         other = self.shim("config", "--get-urlmatch", "http.proxy", "https://github.com/", env=env)
         self.assertEqual(other.stdout.strip(), "", other.stderr)
+
+    def test_a_token_fetch_that_fails_direct_tries_the_tunnel_next(self) -> None:
+        # cmux checks-mac, 2026-12-01 04:01-05:22Z (runs 46572748545, 46574703378, 46582166625): github.com direct
+        # disconnected while it built a pull request head's pack on every try, the tunnel was never tried, and
+        # actions/checkout timed out at 10 min on three minis
+        argv, curl_argv, env = self.proxied(curl_exit=0, first_fetch_error="fatal: early EOF")
+        self.git(self.ws, "config", "http.https://github.com/.extraheader", "AUTHORIZATION: basic dG9rZW4=")
+        result = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("this fetch carries the job's token, so it goes direct to github.com", result.stderr)
+        self.assertIn("the next try goes through the tunnel http://127.0.0.1:18434", result.stderr)
+        tries = argv.read_text().splitlines()
+        self.assertEqual(len(tries), 2, tries)
+        self.assertIn("-c http.proxy= -c http.https://github.com/.proxy=", tries[0])
+        self.assertNotIn(".proxy=", tries[1])
+        self.assertTrue(curl_argv.exists())  # the tunnel is probed before its try
+        self.assertTrue((self.temp / f"{hook.GIT_SHIM_LOG}.tunnel").exists())
+        self.assertEqual(self.git(self.ws, "rev-parse", "refs/remotes/origin/main"), self.pr_sha)
+        # actions/checkout's own retry in the same job starts on the tunnel
+        again = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("github.com direct failed earlier in this job", again.stderr)
+        self.assertNotIn(".proxy=", argv.read_text().splitlines()[-1])
+
+    def test_a_token_fetch_that_fails_for_good_is_not_retried_on_the_tunnel(self) -> None:
+        argv, curl_argv, env = self.proxied(curl_exit=0, first_fetch_error="fatal: couldn't find remote ref nope")
+        self.git(self.ws, "config", "http.https://github.com/.extraheader", "AUTHORIZATION: basic dG9rZW4=")
+        result = self.checkout_fetch(self.pr_sha, env=env)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("through the tunnel", result.stderr)
+        self.assertEqual(len(argv.read_text().splitlines()), 1)
 
     def test_a_token_fetch_skips_any_loopback_tunnel_not_only_18434(self) -> None:
         # mini-rollout.sh writes 18435 or 18436 when the cp forward is down; the shim matched 18434 alone, so a token
