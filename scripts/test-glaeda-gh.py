@@ -37239,19 +37239,17 @@ class LandTest(Base):
     def test_land_takes_the_callers_land_judge_override_as_its_override(self):
         """hq#18032, 2026-11-22: the rulebook's override is LAND_JUDGE_OVERRIDE="<why>"; `glaeda-gh land` read only its
         flags, so a helper that set it queued with no override and every merge try was refused as if none was given."""
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(gg.land_override_given(None, None, {"LAND_JUDGE_OVERRIDE": "base red, run 1 job 2"}),
-                             ("base red, run 1 job 2", gg.LAND_OVERRIDE_ENV_RECEIPT))
-        self.assertIn("LAND_JUDGE_OVERRIDE is set", err.getvalue())
         both = {"LAND_JUDGE_OVERRIDE": "why", "LAND_JUDGE_OVERRIDE_RECEIPT": "run 9"}
-        with contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(gg.land_override_given(None, None, both), ("why", "run 9"))
+        self.assertIn("LAND_JUDGE_OVERRIDE and LAND_JUDGE_OVERRIDE_RECEIPT are set", err.getvalue())
         self.assertEqual(gg.land_override_given(None, None, {"LAND_JUDGE_OVERRIDE": "  "}), (None, None))
         self.assertEqual(gg.land_override_given(None, None, {}), (None, None))
         self.assertEqual(gg.land_override_given("flag", "t", both), ("flag", "t"))  # a flag given wins
         self.assertEqual(gg.land_override_given("flag", None, both), ("flag", None))  # and is refused alone, as before
         # end to end: the env alone queues an override that rides every merge try
-        with mock.patch.dict(gg.os.environ, {"LAND_JUDGE_OVERRIDE": "the base's red is not this PR's"}), \
+        with mock.patch.dict(gg.os.environ, {"LAND_JUDGE_OVERRIDE": "the base's red is not this PR's",
+                                             "LAND_JUDGE_OVERRIDE_RECEIPT": "run 1 job 2"}), \
                 mock.patch.object(gg, "daemon_running", return_value=True), \
                 mock.patch.object(gg, "say_waiting", lambda *_: None), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -37259,6 +37257,33 @@ class LandTest(Base):
         # `land` read its row back (land_row_check), so the request is applied: the override is on the row
         rows = [json.loads(p.read_text()) for p in gg.LandQueue.entries_dir().glob("*.json")]
         self.assertEqual([r.get("override", {}).get("reason") for r in rows], ["the base's red is not this PR's"])
+
+    def test_a_reason_alone_in_the_callers_environment_is_no_override(self):
+        """glaeda#3348: a LAND_JUDGE_OVERRIDE left in the caller's shell, with no receipt, rode a later `land` as its
+        override and its merge waived a hold. A reason alone in the environment is ignored and said so; the explicit
+        ways (both flags, or both variables) are kept, and with no override nothing changes."""
+        alone = {"LAND_JUDGE_OVERRIDE": "an old merge's reason"}
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(gg.land_override_given(None, None, alone), (None, None))
+        self.assertIn("no LAND_JUDGE_OVERRIDE_RECEIPT: ignored", err.getvalue())
+        self.assertIn("--override-receipt", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gg.land_override_given(None, None, {**alone, "LAND_JUDGE_OVERRIDE_RECEIPT": "  "}),
+                             (None, None))  # a blank receipt is none
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(gg.land_override_given("flag", "run 3 job 4", alone), ("flag", "run 3 job 4"))
+            self.assertEqual(gg.land_override_given(None, None, {}), (None, None))
+        self.assertEqual(err.getvalue(), "", "explicit flags and no override say nothing")
+        # end to end: the reason alone queues a row with no override
+        with mock.patch.dict(gg.os.environ, alone), \
+                mock.patch.object(gg, "daemon_running", return_value=True), \
+                mock.patch.object(gg, "say_waiting", lambda *_: None), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            gg.os.environ.pop("LAND_JUDGE_OVERRIDE_RECEIPT", None)
+            gg.main(["land", "o/r#1"])
+        rows = [json.loads(p.read_text()) for p in gg.LandQueue.entries_dir().glob("*.json")]
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0].get("override"))
 
     def test_a_reason_is_fitted_to_one_line_and_never_cut(self):
         """2026-11-26 12:3xZ (a lane's win-wine-smoke land): reason and receipt were cut at 200 and 240, so the broker

@@ -31017,23 +31017,32 @@ def land_override(reason: str | None, receipt: str | None) -> dict | None:
 # The landing rulebook's override is the environment (`LAND_JUDGE_OVERRIDE="<why>"` before the pinned merge), and
 # helpers set it before `glaeda-gh land` too; the land command read only its flags, so on hq#18032 (2026-11-22) a land
 # run with LAND_JUDGE_OVERRIDE set queued with no override and its merge was refused as if none was given. With
-# neither flag, a non-empty LAND_JUDGE_OVERRIDE is the reason and LAND_JUDGE_OVERRIDE_RECEIPT (else
-# LAND_OVERRIDE_ENV_RECEIPT) the receipt; a flag given wins over the environment.
+# neither flag, a non-empty LAND_JUDGE_OVERRIDE is the reason and LAND_JUDGE_OVERRIDE_RECEIPT the receipt; a flag given
+# wins over the environment. A reason with no receipt in the environment is ignored (glaeda#3348). An older request
+# can still carry LAND_OVERRIDE_ENV_RECEIPT, which land_receipted_base_red never counts as a receipt.
 LAND_OVERRIDE_ENV_RECEIPT = "none given: LAND_JUDGE_OVERRIDE from the caller's environment"
 
 
 def land_override_given(reason: str | None, receipt: str | None,
                         env: "dict[str, str] | os._Environ[str] | None" = None) -> tuple[str | None, str | None]:
     """The (reason, receipt) `land` queues: its --override-reason / --override-receipt flags, else the caller's
-    LAND_JUDGE_OVERRIDE (and LAND_JUDGE_OVERRIDE_RECEIPT) as land-judge itself reads them."""
+    LAND_JUDGE_OVERRIDE and LAND_JUDGE_OVERRIDE_RECEIPT, both set; a reason alone in the environment is none."""
     if reason is not None or receipt is not None:
         return reason, receipt
     env = os.environ if env is None else env
     why = str(env.get("LAND_JUDGE_OVERRIDE") or "")
     if not why.strip():
         return None, None
-    print("glaeda-gh land: LAND_JUDGE_OVERRIDE is set: queued with it as --override-reason", file=sys.stderr)
-    return why, str(env.get("LAND_JUDGE_OVERRIDE_RECEIPT") or "").strip() or LAND_OVERRIDE_ENV_RECEIPT
+    receipt = str(env.get("LAND_JUDGE_OVERRIDE_RECEIPT") or "").strip()
+    if not receipt:
+        # glaeda#3348: a reason left in the caller's shell from an earlier merge, with no receipt, rode a later land
+        # as its override and waived a hold nobody measured. A reason alone in the environment is not an override.
+        print("glaeda-gh land: LAND_JUDGE_OVERRIDE is set with no LAND_JUDGE_OVERRIDE_RECEIPT: ignored, queued with no "
+              "override (give --override-reason and --override-receipt, or set both variables)", file=sys.stderr)
+        return None, None
+    print("glaeda-gh land: LAND_JUDGE_OVERRIDE and LAND_JUDGE_OVERRIDE_RECEIPT are set: queued with them as the "
+          "override", file=sys.stderr)
+    return why, receipt
 
 
 def land_request_override(req: dict) -> dict | None:
