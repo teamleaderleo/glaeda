@@ -41,12 +41,12 @@ jobs:
   promote:
     # a status event counts only for a canary's own report, not every CI context's
     if: >-
-      github.repository == 'teamleaderleo/glaeda' && github.ref == 'refs/heads/main'
+      (github.repository == 'teamleaderleo/glaeda' || github.repository == 'manaflow-ai/cmux-ci') && github.ref == 'refs/heads/main'
       && (github.event_name != 'status' || startsWith(github.event.context, 'glaeda-ota/'))
     concurrency:
       group: ota-stable
       cancel-in-progress: false
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.repository == 'manaflow-ai/cmux-ci' && 'cmux-linux' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     env:
       GH_TOKEN: ${{ github.token }}

@@ -58,6 +58,10 @@ import tarfile
 from pathlib import Path
 
 REPOSITORY = "teamleaderleo/glaeda"
+# glaeda's private home since 2026-12-01 (glaeda-update PRIVATE): a release built there names it, and is signed
+PRIVATE = "manaflow-ai/cmux-ci"
+# the repository this run publishes for: GITHUB_REPOSITORY in a workflow, else the public one
+HOME_REPOSITORY = PRIVATE if os.environ.get("GITHUB_REPOSITORY") == PRIVATE else REPOSITORY
 CHANNELS_TAG = "ota-channels"
 CHANNEL_SCHEMA = "glaeda-ota-channel/v1"
 CONTROL_SCHEMA = "glaeda-ota-control/v1"
@@ -114,6 +118,14 @@ ANCESTRY_MAX = 5000
 # release from that branch installed then read as newer, so no later release replaced it (2026-10-28: every mini
 # kept #1716's hook aa68db0113a4 after sync merge 81f4721 took manaflow-ai's side, and #1722 never rolled out).
 HOOK_HISTORY = "hook-history.json"
+SMOKE_PY_ALIASES = ("cmux-daemon-heal", "cmux-fleet-cas-prune", "cmux-fleet-status", "cmux-git-mirror", "cmux-idle-warm",
+                    "cmux-linux-vm-base", "cmux-linux-vm-rollout", "cmux-linux-vm-serve", "cmux-macos-vm",
+                    "cmux-mini-enroll", "cmux-mini-fleet", "cmux-mini-setup", "cmux-nightly-only-admit", "cmux-projects",
+                    "cmux-route", "cmux-runner", "cmux-runner-fleet", "cmux-runner-hook", "cmux-runner-hook-lag",
+                    "cmux-runner-hygiene", "cmux-runner-log-handoff", "cmux-seed-archive", "cmux-seed-lan",
+                    "cmux-seed-prefetch", "cmux-seed-serve", "cmux-sync-main", "cmux-worktree")
+SMOKE_SH_ALIASES = ("cmux-gh",)  # #!/bin/sh
+SMOKE_BASH_ALIASES = ("cmux-fleet", "cmux-fleet-bootstrap-linux", "cmux-fleet-bootstrap-macos")  # #!/usr/bin/env bash
 HOOK_FILES = ("glaeda-cmux-runner-hook", "glaeda_reservation.py")
 # glaeda-update installs ~/.local/bin/glaeda-promotion-admit on runner minis by the same never-downgrade rule
 HISTORY_FILES = (*HOOK_FILES, "glaeda-promotion-admit")
@@ -165,11 +177,19 @@ def smoke(archive: Path, target: str, source: str, python: str = sys.executable)
         env = {"HOME": str(home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
         runs = [[python, str(scripts / name), "--help"]
                 for name in ("glaeda-disk", "glaeda-worktree", "glaeda-projects", "glaeda-gh", "glaeda-mini-health",
-                             "cmux-disk", "cmux-procs", "cmux-disk-registry", "cmux-idle-repair", "cmux-mini-health", "cmux-local-guard", "cmux-update")]
+                             "cmux-disk", "cmux-procs", "cmux-disk-registry", "cmux-idle-repair", "cmux-mini-health", "cmux-local-guard",
+                             "cmux-update")]
+        # every cmux-* primary name (glaeda-mini-setup TOOL_ALIASES) whose --help prints usage without side effects
+        # (Leo, 2026-11-30: "we can start transitioning to cmux-aliased names and whatnot"); the shims left out
+        # ignore --help (wallpaper-rotate, tour-floor-check), need root or arguments (runner-daemon-root, lan-fetch,
+        # capture/promotion-admit, fleet-cas, fleet-cas-rollout) or run a built binary (worktree-reclaim)
+        runs += [[python, str(scripts / name), "--help"] for name in SMOKE_PY_ALIASES]
+        runs += [["/bin/sh", str(scripts / name), "--help"] for name in SMOKE_SH_ALIASES]
+        runs += [["/bin/bash", str(scripts / name), "--help"] for name in SMOKE_BASH_ALIASES]
         runs += [[str(root / "gen/bin/glaeda-worktree-reclaim"), "--help"],
                  [python, str(scripts / "glaeda-update"), "--channel-dir", str(channel)]]
         for argv in runs:
-            name = Path(argv[1] if argv[0] == python else argv[0]).name
+            name = Path(argv[1] if argv[0] in (python, "/bin/sh", "/bin/bash") else argv[0]).name
             result = subprocess.run(argv, capture_output=True, text=True, timeout=120, env=env,
                                     stdin=subprocess.DEVNULL)
             if result.returncode != 0:
@@ -278,7 +298,7 @@ def parse_policy(value: object, *, legacy: bool = False) -> dict:
 def release_manifest(source: str, tag: str, assets: dict[str, bytes], policy: dict | None = None,
                      committed: str | None = None) -> dict:
     out = {
-        "schema": RELEASE_SCHEMA, "repository": REPOSITORY, "tag": tag, "source": source,
+        "schema": RELEASE_SCHEMA, "repository": HOME_REPOSITORY, "tag": tag, "source": source,
         "assets": {name: {"sha256": sha256(raw), "size": len(raw)} for name, raw in sorted(assets.items())},
     }
     if policy is not None:
@@ -302,7 +322,7 @@ def parse_release(raw: bytes, expected_sha256: str) -> dict:
     if sha256(raw) != expected_sha256:
         raise ReleaseError("release.json does not match the channel's digest")
     doc = json.loads(raw)
-    if (doc.get("schema") != RELEASE_SCHEMA or doc.get("repository") != REPOSITORY
+    if (doc.get("schema") != RELEASE_SCHEMA or doc.get("repository") not in (REPOSITORY, PRIVATE)
             or not TAG_RE.fullmatch(str(doc.get("tag"))) or not SHA_RE.fullmatch(str(doc.get("source")))):
         raise ReleaseError("release.json is malformed")
     doc["policy"] = parse_policy(doc.get("policy"), legacy=doc.get("policy") is None)
