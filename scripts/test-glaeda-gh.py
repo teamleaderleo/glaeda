@@ -48901,6 +48901,78 @@ class StragglerTest(unittest.TestCase):
                          [("overflow-16vcpu-linux", "open"), ("overflow-8vcpu-linux", "open")])
 
 
+def wf_check(name: str, workflow: str, status: str = "COMPLETED", conclusion: str | None = "SUCCESS",
+             required: bool = False) -> dict:
+    return {**check_run(name, status, conclusion), "isRequired": required,
+            "checkSuite": {"workflowRun": {"workflow": {"name": workflow}}}}
+
+
+class LandableWaitTest(unittest.TestCase):
+    """2026-12-01: five cmux heads with 0 required and 0 failed checks held `wait --until done` 35 to 60 minutes, one
+    to its 3300 s ceiling (232 passed, 0 failed, 3 pending), on advisory checks queued with no runner or cancelled by a
+    second event at the head: `warn`, `PR checks (advisory)`, `risk evidence`. land_judge never waits for those.
+    `--until landable` is done without them, and names them."""
+
+    HEAD = StragglerTest.HEAD
+    setUp, tearDown, head = StragglerTest.setUp, StragglerTest.tearDown, StragglerTest.head
+    STRAGGLERS = (("warn", 134322701364, "Familiar intent review warning (advisory)", "jit-x64"),
+                  ("PR checks (advisory)", 134322701365, "PR checks", "jit-x64"),
+                  ("risk evidence", 134319923131, "risk tier", "jit-x64"))
+
+    def page(self, *extra: dict) -> dict:
+        shown = [wf_check(f"c{i}", "CI") for i in range(5)] + list(extra)
+        return gg.parse_pr(pr_node(70727, rollup="PENDING", checks=shown))
+
+    def advisory(self) -> list[dict]:
+        return [wf_check("warn", "Familiar intent review warning (advisory)", "QUEUED", None),
+                wf_check("PR checks (advisory)", "PR checks", "COMPLETED", "CANCELLED"),
+                wf_check("risk evidence", "risk tier", "IN_PROGRESS", None)]
+
+    def test_only_advisory_checks_left_is_landable_and_named(self) -> None:
+        data = self.page(*self.advisory())
+        self.assertIsNone(gg.check_verdict(data, "done", self.now))
+        self.assertEqual(gg.check_verdict(data, "landable", self.now), gg.EXIT_OK)
+        said = gg.summary("pr:o/r#70727", {"data": data}, "landable")
+        self.assertIn("not waited for (advisory", said)
+        self.assertIn("PR checks (advisory), risk evidence, warn", said)
+
+    def test_a_compile_check_still_running_holds_it(self) -> None:
+        data = self.page(*self.advisory(), wf_check("compile", "cmux-next", "IN_PROGRESS", None))
+        self.assertIsNone(gg.check_verdict(data, "landable", self.now))
+
+    def test_a_red_still_fails_it(self) -> None:
+        data = self.page(*self.advisory(), wf_check("tests", "cmux-next", "COMPLETED", "FAILURE"))
+        self.assertEqual(gg.check_verdict(data, "landable", self.now), gg.EXIT_FAIL)
+
+    def test_a_required_check_is_never_advisory(self) -> None:
+        data = self.page(wf_check("gate (advisory)", "gate", "QUEUED", None, required=True))
+        self.assertIsNone(gg.check_verdict(data, "landable", self.now))
+
+    def test_advisory_runs_queued_past_page_one_end_a_landable_wait_at_once(self) -> None:
+        # the cmux shape: hundreds of contexts, the advisory runs queued past page 1, 3 minutes old
+        data, get = self.head(queued_ago=3 * 60)
+        for _ in range(3):
+            data = gg.straggler_pass("pr:o/r#45147", data, self.now, get, read_bound=0)
+        self.assertIsNone(gg.verdict("pr", data, "done", now=self.now))
+        self.assertEqual(gg.verdict("pr", data, "landable", now=self.now), gg.EXIT_OK)
+
+    def test_a_non_advisory_run_queued_past_page_one_holds_it(self) -> None:
+        self.STRAGGLERS = (*self.STRAGGLERS[:2], ("web / react-apps-check", 134319923131, "CI", "jit-x64"))
+        data, get = self.head(queued_ago=3 * 60)
+        for _ in range(3):
+            data = gg.straggler_pass("pr:o/r#45147", data, self.now, get, read_bound=0)
+        self.assertIsNone(gg.verdict("pr", data, "landable", now=self.now))
+
+    def test_the_head_runs_of_advisory_workflows_do_not_hold_it(self) -> None:
+        cut = gg.landable_cut(self.page(*self.advisory()), self.now)
+        self.assertEqual(gg.landable_runs(["Familiar intent review warning (advisory)", "PR checks", "risk tier",
+                                           "cmux-next"], cut), ["cmux-next"])
+
+    def test_the_cli_takes_it(self) -> None:
+        for argv in (["--until", "landable"], ["--landable"]):
+            self.assertEqual(gg.parser().parse_args(["wait", "pr", "o/r#1", *argv]).until, "landable")
+
+
 class FleetOnceStragglerTest(unittest.TestCase):
     """2026-11-20/21: "N job(s) on runner label X queued with no runner past 30 min" reached claude-sr2-coord from about
     12 hosts, one per host, for the same labels. A label with no runner is a fleet-wide fact: one host (the fleet
