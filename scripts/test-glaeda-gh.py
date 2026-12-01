@@ -34246,6 +34246,18 @@ class LandTest(Base):
         self.tick(gg.LAND_UNLABEL_AFTER)
         self.assertEqual(len(self.w.gh_calls("pr", "edit")), 1)  # once per ended land
 
+    def test_unlabel_on_a_lane_vm_names_the_rows_lane(self):
+        # 2026-12-01: the removal ran with no lane, so lane-gh refused every one before the broker ("lease acquisition
+        # requires a lane session"), none removed on a lane VM. It names a lane as any land write does: the row's own, else the queue's (LAND_QUEUE_LANE).
+        self.broker = True
+        self.stopped_on("block")
+        self.tick(gg.LAND_UNLABEL_AFTER + 10)
+        edit = ["pr", "edit", "1", "-R", "o/r", "--remove-label", "ready-to-land"]
+        call = next(c for c in self.w.calls if c[1:] == edit)
+        env = self.w.envs[self.w.calls.index(call)]
+        e = self.q.entries[next(iter(self.q.entries))]
+        self.assertEqual(env.get(gg.LAND_LANE_ENV), gg.land_lane(e) or gg.LAND_QUEUE_LANE)
+
     def test_unlabel_on_a_lane_vm_leaves_a_row_handed_to_its_host(self):
         self.broker = True
         e = self.stopped_on("block")
