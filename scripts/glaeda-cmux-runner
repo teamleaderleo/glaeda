@@ -584,8 +584,46 @@ def api_token() -> str | None:
     return None
 
 
+# GitHub reads through the build controller (cmuxterm-hq build-fleet/cmd/controller/github_api_read.go): it reads
+# GitHub with an installation token, so a mini's public REST read no longer spends the 60/h anonymous limit of the
+# address it leaves from (the office's, WARP's shared exit: cmux14 had 0 of 60 left on 2026-11-30, hq#44388). The
+# minis hold no GitHub credential by design. The old anonymous read stays the fallback when the controller cannot
+# answer (an older controller without the route says 404, an unreachable one nothing).
+CONTROLLER_READ_S = 15
+
+
+def controller_github_read(endpoint: str, home: Path | None = None) -> tuple[int, str] | None:
+    """(GitHub's status, body) for REST `endpoint` (no leading slash; a query allowed) read by the build controller,
+    or None when the controller cannot answer it (unreachable, no route, no token there)."""
+    import urllib.error
+    import urllib.request
+    base = sign_hold_controller(home or Path.home())
+    if base is None:
+        return None
+    request = urllib.request.Request(f"{base}/v1/github/api/{endpoint.lstrip('/')}",
+                                     headers={"Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(request, timeout=CONTROLLER_READ_S) as response:
+            return response.status, response.read(1 << 22).decode("utf-8", "replace")
+    except urllib.error.HTTPError as error:
+        # A GitHub status the controller passed on carries its marker; a 404/502 of the route itself does not.
+        if error.headers.get("X-Cmux-GitHub-Read"):
+            return error.code, error.read(1 << 20).decode("utf-8", "replace")
+        return None
+    except Exception:  # noqa: BLE001 - an unreachable controller: the caller reads as before
+        return None
+
+
 def gh_json(ctx: Context, endpoint: str, public: bool = False) -> Any:
     if ctx.gh is None and public:
+        via = controller_github_read(endpoint)
+        if via is not None:
+            if via[0] != 200:
+                return None
+            try:
+                return json.loads(via[1])
+            except ValueError:
+                return None
         argv = [CURL, "-fsSL", "--retry", "3", "-H", "Accept: application/vnd.github+json"]
         token = api_token()
         if token:  # on curl's stdin as a config line, never in argv or a file
@@ -3073,7 +3111,12 @@ def sign_hold_fetch(url: str, protocols: str = "=https", status: bool = False) -
 
 
 def sign_hold_read(url: str) -> str | None:
-    """One anonymous read for the hold (sign_hold_blockers' whole pass is what is retried)."""
+    """One read for the hold (sign_hold_blockers' whole pass is what is retried): through the build controller's
+    authenticated read first (controller_github_read), anonymously only when the controller cannot answer."""
+    if url.startswith(PUBLIC_API):
+        via = controller_github_read(url[len(PUBLIC_API):])
+        if via is not None:
+            return via[1] if via[0] == 200 else None
     return sign_hold_fetch(url)
 
 
