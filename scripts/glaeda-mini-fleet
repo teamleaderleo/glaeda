@@ -4855,7 +4855,7 @@ def missing_class_acceptance(manifest: dict[str, Any], name: str,
     for nodes that were renewed with --acceptance node or lost the class link during an older renewal.
 
     A class-derived acceptance whose enrollment names another receipt than the recorded one (or none) is the same
-    refusal: 2026-12-01, cmux12s-mac-mini, eligible on the pinned candidate with a class acceptance, was refused on
+    refusal: 2026-12-01, a fleet mini, eligible on the pinned candidate with a class acceptance, was refused on
     every runner with "the enrollment does not reference the m4pro-48 class receipt", and repair called it ok.
     """
     enrollment = result.get("enrollment") or {}
