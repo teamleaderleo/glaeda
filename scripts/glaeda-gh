@@ -5972,7 +5972,7 @@ def controller_green_rollup(doc: object, sha: str) -> list[dict] | None:
 # all green, and every cmux head carries a context that is never green while it lands: the HQ advisory status
 # `next-autoland / verdict` (pending for hours: "did not judge this head within 60m"), a cancelled `warn` or
 # `risk evidence` run, a base-red `pr pipeline / linux` land_judge excuses. So the fast path almost never fired: on
-# cmux-cp-1, 2026-11-22..30, of 123 merged cmux PRs with a judgment before their last check finished, 5 were judged
+# the land host, 2026-11-22..30, of 123 merged cmux PRs with a judgment before their last check finished, 5 were judged
 # on the check-completed event and 2 on a green rollup; 23 waited for their wait's timer (checks_woke, a median
 # 20.1 min after the last check, p90 42 min) and 46 for the copy's re-read (fp_moved, 4.7 min, p90 17 min).
 # All five timer-woken heads read back (cmux#70755, #59158, #61023, #62216, #63578) held `next-autoland / verdict`
@@ -17720,7 +17720,7 @@ LAND_WAIT_KINDS = frozenset({"wait_pr", "wait_run"})
 # verdict provably does not depend on. Counting the two together read as waste and invited a hold that would have
 # delayed every recovery (hq#15832 Fix 120: 171 unmoved judgments, 161 of them a bound running out).
 # Judgments an event asked for, which land_judge makes on its own live read with no snapshot wait (judge). Measured on
-# cmux-cp-1, 2026-11-22..30: 74 of 769 event judgments sat in a snapshot wait first (snapshot_wait to snapshot_missing:
+# the land host, 2026-11-22..30: 74 of 769 event judgments sat in a snapshot wait first (snapshot_wait to snapshot_missing:
 # p50 192 s, p90 283 s), the wait that LAND_SNAPSHOT_WAIT bounds for timer and copy judgments, which stay as they are.
 LAND_EVENT_LIVE = frozenset({"checks_done", "rollup_settled"})
 LAND_JUDGE_WHY = frozenset({"queued", "woke", "no_data", "repin", "head_moved", "head_timeout", "checks_woke",

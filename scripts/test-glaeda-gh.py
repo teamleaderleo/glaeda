@@ -43630,7 +43630,7 @@ class LandTest(Base):
         self.assert_merged_at(LA)
 
     def test_a_check_completed_event_judges_live_with_no_snapshot_wait(self):
-        """LAND_EVENT_LIVE. cmux-cp-1, 2026-11-22..30: 74 of 769 event judgments sat in a snapshot wait first (p50
+        """LAND_EVENT_LIVE. The land host, 2026-11-22..30: 74 of 769 event judgments sat in a snapshot wait first (p50
         192 s); cmux#69854's checks_done_event at 04:02Z was judged at 04:26Z. The event's judgment reads live now."""
         self.feed()
         done, _, _ = self.event_feed()
