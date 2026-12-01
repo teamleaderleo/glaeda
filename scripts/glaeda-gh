@@ -47225,7 +47225,7 @@ class Parser(argparse.ArgumentParser):
 CHOICE_SYNONYMS = {
     "done": ("checks-done", "checks", "complete", "completed", "finished", "finish", "all-done", "settled",
              "terminal", "ended", "end", "over", "checks-finished", "checks-complete", "ci-done"),
-    "landable": ("land-ready", "can-land", "landable-checks", "mergeable-checks", "merge-ready"),
+    "landable": ("land-ready", "can-land", "landable-checks"),  # no merge- words: `merg` stays `merged`
     "green": ("pass", "passed", "passing", "passes", "success", "succeeded", "successful", "ok", "okay",
               "all-green", "checks-green", "checks-pass", "checks-passed", "ci-green", "good"),
     "required": ("req", "required-checks", "requires", "require", "must", "needed", "mandatory",
